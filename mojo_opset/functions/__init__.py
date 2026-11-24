@@ -14,6 +14,7 @@ from .flex_attention import flex_attention
 from .flex_attention_v2 import flex_attention_v2
 from .flex_attention_v2 import flex_attention_v2_bwd
 from .flex_attention_v2 import flex_attention_v2_fwd
+from .fused_inv_rope_fp8_quant import fused_inv_rope_fp8_quant
 from .fused_quantization import dequant_swiglu_quant
 from .fused_quantization import layer_norm_quant
 from .fused_quantization import moe_dynamic_quant
@@ -89,6 +90,7 @@ __all__ = [
     "flex_attention_v2",
     "flex_attention_v2_bwd",
     "flex_attention_v2_fwd",
+    "fused_inv_rope_fp8_quant",
     "gelu",
     "group_gemm",
     "group_rms_norm_infer",
