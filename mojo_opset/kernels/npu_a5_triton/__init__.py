@@ -22,6 +22,7 @@ OPS = {
     "indexer_k_norm_rope_store": "indexer_k_norm_rope_store",
     "store_lowrank": "store_lowrank",
     "store_paged_kv_cache": "kv_cache",
+    "get_compressed_slot_mapping": "get_compressed_slot_mapping",
     "rope_infer": "rope",
     "rope_quant_insert": "rope_quant_insert",
     "vision_rope_2d_infer": "vision_rope",

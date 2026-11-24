@@ -48,6 +48,7 @@ OPS = {
     "apply_penalties_temperature": "sampling",
     "group_gemm": "gemm",
     "group_gemm_wgrad": "gemm",
+    "get_compressed_slot_mapping": "get_compressed_slot_mapping",
     "quant_gemm": "gemm",
     "hc_collapse": "hc_collapse",
     "static_quant": "quantization",
