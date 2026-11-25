@@ -53,6 +53,7 @@ OPS = {
     "layer_norm_infer": "layernorm",
     "rms_norm_infer": "rmsnorm",
     "rms_norm_indexed_scale_shift": "rms_norm_indexed_scale_shift",
+    "indexed_gate_rms_norm_scale_shift_infer": "indexed_gate_rms_norm_scale_shift",
     "group_rms_norm_infer": "group_rmsnorm",
     "residual_add_layer_norm_infer": "fused_add_layernorm",
     "residual_add_rms_norm_infer": "fused_add_rmsnorm",
