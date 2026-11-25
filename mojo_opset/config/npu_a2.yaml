@@ -17,6 +17,7 @@ npu.a2:
   group_rms_norm_infer: triton
   hc_collapse: triton
   indexed_gate_infer: triton
+  indexed_gate_rms_norm_scale_shift_infer: triton
   join_prob_reject_sampling: triton
   layer_norm_infer: triton
   layer_norm_quant: torch_npu

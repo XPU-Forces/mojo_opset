@@ -36,6 +36,7 @@ from .kv_cache import store_paged_kv_cache
 from .mhc_post import mhc_post
 from .multimodal_rope_infer import multimodal_rope_infer
 from .normalization import group_rms_norm_infer
+from .normalization import indexed_gate_rms_norm_scale_shift_infer
 from .normalization import layer_norm_infer
 from .normalization import residual_add_layer_norm_infer
 from .normalization import residual_add_rms_norm_infer
@@ -78,7 +79,6 @@ __all__ = [
     "gemm",
     "mxfp8_dequant_gemm",
     "mxfp4_gemm",
-
     "apply_penalties_temperature",
     "causal_conv1d",
     "causal_conv1d_update_state_infer",
@@ -100,6 +100,7 @@ __all__ = [
     "hc_collapse",
     "indexed_gate_infer",
     "indexer",
+    "indexed_gate_rms_norm_scale_shift_infer",
     "join_prob_reject_sampling",
     "layer_norm_infer",
     "layer_norm_quant",
