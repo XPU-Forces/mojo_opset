@@ -40,6 +40,7 @@ from .mhc_post import mhc_post
 from .moe_finalize_routing import moe_finalize_routing
 from .multimodal_rope_infer import multimodal_rope_infer
 from .normalization import group_rms_norm_infer
+from .normalization import indexed_gate_rms_norm_scale_shift_infer
 from .normalization import layer_norm_infer
 from .normalization import residual_add_layer_norm_infer
 from .normalization import residual_add_rms_norm_infer
@@ -83,7 +84,6 @@ __all__ = [
     "gemm",
     "mxfp8_dequant_gemm",
     "mxfp4_gemm",
-
     "apply_penalties_temperature",
     "causal_conv1d",
     "causal_conv1d_update_state_infer",
@@ -106,6 +106,7 @@ __all__ = [
     "group_rms_norm_infer",
     "hc_collapse",
     "indexed_gate_infer",
+    "indexed_gate_rms_norm_scale_shift_infer",
     "indexer",
     "indexer_k_norm_rope_store",
     "join_prob_reject_sampling",

@@ -29,6 +29,7 @@ supported shapes, dtypes and options.
 | `group_rms_norm_infer` | triton, torch_npu | triton, torch_npu |
 | `hc_collapse` | triton | triton |
 | `indexed_gate_infer` | triton | triton |
+| `indexed_gate_rms_norm_scale_shift_infer` | triton | triton |
 | `indexer` | triton components | triton components |
 | `indexer_k_norm_rope_store` | — | triton |
 | `join_prob_reject_sampling` | triton | triton |
