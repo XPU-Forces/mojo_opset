@@ -18,6 +18,7 @@ OPS = {
     "over_encoding_decode": "over_encoding.fused_over_encoding",
     "indexed_gate_infer": "indexed_gate",
     "lightning_indexer": "lightning_indexer",
+    "indexer_k_norm_rope_store": "indexer_k_norm_rope_store",
     "store_lowrank": "store_lowrank",
     "store_paged_kv_cache": "kv_cache",
     "rope_infer": "rope",
