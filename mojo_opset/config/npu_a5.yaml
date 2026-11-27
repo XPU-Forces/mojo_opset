@@ -24,6 +24,7 @@ npu.a5:
   indexed_gate_infer: triton
   indexer_k_norm_rope_store: triton
   join_prob_reject_sampling: triton
+  kpool_seed_tail_cache: triton
   layer_norm_gated: triton
   layer_norm_infer: triton
   layer_norm_quant: torch_npu
