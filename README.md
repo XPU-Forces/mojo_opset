@@ -122,6 +122,9 @@ to device detection and config; override with `--mojo-target npu.a2` and
 `--mojo-implementation triton` when needed.
 
 ```sh
+# Framework and operator CPU contract tests (no accelerator required).
+pytest tests/framework tests/cpu
+
 # Accuracy and training bitwise checks (inference runs accuracy only).
 pytest tests/functions tests/modules
 
