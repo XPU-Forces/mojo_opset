@@ -22,6 +22,7 @@ OPS = {
     "indexed_gate_infer": "indexed_gate",
     "lightning_indexer": "lightning_indexer",
     "store_lowrank": "store_lowrank",
+    "kpool_compress_and_write_cache": "kpool_compress_and_write_cache",
     "store_paged_kv_cache": "kv_cache",
     "rope_infer": "rope",
     "rope_quant_insert": "rope_quant_insert",
