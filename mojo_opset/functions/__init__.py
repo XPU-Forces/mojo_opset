@@ -34,6 +34,7 @@ from .hc_collapse import hc_collapse
 from .indexed_gate import indexed_gate_infer
 from .indexer import indexer
 from .indexer import lightning_indexer
+from .indexer import triton_convert_req_index_to_global_index
 from .layernorm_gated import layer_norm_gated
 from .indexer_k_norm_rope_store import indexer_k_norm_rope_store
 from .kv_cache import store_paged_kv_cache
@@ -163,6 +164,7 @@ __all__ = [
     "topk_infer",
     "top_p_filter",
     "top_p_sampling",
+    "triton_convert_req_index_to_global_index",
     "varlen_fa_infer",
     "vision_pos_embed_interp",
     "vision_pos_embed_interp_batch",
