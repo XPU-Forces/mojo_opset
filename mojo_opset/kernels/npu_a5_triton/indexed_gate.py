@@ -15,7 +15,7 @@ def _vector_cores(device_index):
     return driver.active.utils.get_device_properties(device_index)["num_vectorcore"]
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["TOTAL"])
 def _indexed_gate_kernel(
     out,
     x,
@@ -23,7 +23,7 @@ def _indexed_gate_kernel(
     other,
     indices,
     H: tl.constexpr,
-    TOTAL: tl.constexpr,
+    TOTAL,
     SX: tl.constexpr,
     SG: tl.constexpr,
     SO: tl.constexpr,
