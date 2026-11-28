@@ -39,21 +39,21 @@ def _row_address(ids, lane, start, C: tl.constexpr, GC: tl.constexpr):
 
 
 @triton.jit
-def _dense(x, other, rows, cols, R: tl.constexpr, H: tl.constexpr, SX: tl.constexpr, SO: tl.constexpr):
+def _dense(x, other, rows, cols, R, H: tl.constexpr, SX: tl.constexpr, SO: tl.constexpr):
     mask = (rows[:, None] < R) & (cols[None, :] < H)
     a = tl.load(x + rows[:, None] * SX + cols[None, :], mask, other=0)
     b = tl.load(other + rows[:, None] * SO + cols[None, :], mask, other=0)
     return a, b
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["R"])
 def _indexed_gate_kernel(
     out,
     x,
     gate,
     other,
     indices,
-    R: tl.constexpr,
+    R,
     H: tl.constexpr,
     C: tl.constexpr,
     SX: tl.constexpr,
@@ -71,12 +71,13 @@ def _indexed_gate_kernel(
     row_core, col_core = pid // NC, pid % NC
     row_lanes = tl.arange(0, BR)
     col_lanes = tl.arange(0, BC)
+    row_tiles = (R - 1) // BR + 1
     for col_tile in range(col_core, tl.cdiv(H, BC), NC):
         cols = col_tile * BC + col_lanes
         first = _load_gate(gate, cols, 0, H, C, SG, GC)
         initial_rows = (row_core * BR + row_lanes).to(tl.int64)
         a, b = _dense(x, other, initial_rows, cols, R, H, SX, SO)
-        for row_tile in range(row_core, tl.cdiv(R, BR), NR):
+        for row_tile in range(row_core, row_tiles, NR):
             rows = (row_tile * BR + row_lanes).to(tl.int64)
             valid_rows = rows < R
             ids = tl.load(indices + rows * SI, valid_rows, other=0)
