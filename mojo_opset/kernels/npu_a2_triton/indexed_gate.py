@@ -17,10 +17,16 @@ def _vector_cores(device):
 
 
 @triton.jit
-def _load_gate(gate, cols, start, H: tl.constexpr, C: tl.constexpr, SG: tl.constexpr, GC: tl.constexpr):
+def _gate_window_rows(start, C: tl.constexpr, GC: tl.constexpr):
     lane = tl.arange(0, GC)
-    row = (start + lane).to(tl.int64)
-    active = (lane[:, None] < GC - 1) & (row[:, None] < C) & (cols[None, :] < H)
+    row = tl.cast(start, tl.int64) + lane.to(tl.int64)
+    return row, lane < tl.minimum(GC - 1, C - start)
+
+
+@triton.jit
+def _load_gate(gate, cols, start, H: tl.constexpr, C: tl.constexpr, SG: tl.constexpr, GC: tl.constexpr):
+    row, valid_row = _gate_window_rows(start, C, GC)
+    active = valid_row[:, None] & (cols[None, :] < H)
     return tl.load(gate + row[:, None] * SG + cols[None, :], active, other=0)
 
 
@@ -79,7 +85,9 @@ def _indexed_gate_kernel(
                 address, _ = _row_address(ids, lane, 0, C, GC)
                 value = al.extract_slice(first, (address, 0), (1, BC), (1, 1))
                 selected = al.insert_slice(selected, value, (lane, 0), (1, BC), (1, 1))
-            for start in range(GC - 1, C, GC - 1):
+            # Step over window numbers so the terminating step does not overflow a row offset.
+            for window in range(1, (C - 1) // (GC - 1) + 1):
+                start = window.to(tl.int64) * (GC - 1)
                 table = _load_gate(gate, cols, start, H, C, SG, GC)
                 for lane in range(BR):
                     address, active = _row_address(ids, lane, start, C, GC)
