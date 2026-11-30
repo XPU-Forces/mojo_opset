@@ -10,6 +10,7 @@ from .attention import swa_infer
 from .attention import varlen_fa_infer
 from .convolution import causal_conv1d
 from .convolution import causal_conv1d_update_state_infer
+from .expand_pools_and_append_tail import expand_pools_and_append_tail
 from .flex_attention import flex_attention
 from .flex_attention_v2 import flex_attention_v2
 from .fused_quantization import dequant_swiglu_quant
@@ -79,6 +80,7 @@ __all__ = [
     "diffusion_attention",
     "dynamic_quant",
     "embedding_nf4_dequant",
+    "expand_pools_and_append_tail",
     "flash_attention",
     "flash_attention_infer",
     "flex_attention",
