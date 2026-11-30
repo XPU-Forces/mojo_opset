@@ -7,6 +7,8 @@ import struct
 import pytest
 import torch
 
+from torch._subclasses.fake_tensor import FakeTensorMode
+
 from mojo_opset import functions
 from mojo_opset import preload
 from mojo_opset.functions._dispatch import load_impl
@@ -301,8 +303,8 @@ def test_condition_index_above_63(accuracy_backend):
     _check_output(_call(args, implementation), args)
 
 
-def _strided_inputs(device):
-    rows, hidden = 7, 512
+def _strided_inputs(device, hidden=512):
+    rows = 7
     x = torch.randn((rows, hidden + 16), dtype=torch.bfloat16, device=device)[:, 16:]
     weight = torch.randn(hidden, dtype=torch.bfloat16, device=device)
     parent = torch.randn((3, 6 * hidden), dtype=torch.bfloat16, device=device)
@@ -332,18 +334,29 @@ def test_boundaries(accuracy_backend, mode):
     _check_output(_call(args, implementation), args)
 
 
-def test_feature_stride(accuracy_backend):
+@pytest.mark.parametrize("hidden", (6160, 8176))
+def test_unit_feature_stride_with_tail(accuracy_backend, hidden):
+    implementation, _, device = accuracy_backend
+    args = _strided_inputs(device, hidden)
+    _check_output(_call(args, implementation), args)
+
+
+@pytest.mark.parametrize("hidden", (512, 6160, 8176))
+@pytest.mark.parametrize("operand", range(4), ids=("x", "weight", "shift", "scale"))
+def test_feature_stride(accuracy_backend, hidden, operand):
     implementation, target, device = accuracy_backend
-    args = _strided_inputs(device)
-    tensors = []
-    for tensor in args[:4]:
-        view = torch.empty((*tensor.shape, 2), dtype=tensor.dtype, device=device)[..., 0]
-        view.copy_(tensor)
-        tensors.append(view)
-    args = (*tensors, *args[4:])
-    if target.startswith("npu.a5") and implementation != "torch":
+    args = list(_strided_inputs(device, hidden))
+    tensor = args[operand]
+    view = torch.empty((*tensor.shape, 2), dtype=tensor.dtype, device=device)[..., 0]
+    view.copy_(tensor)
+    args[operand] = view
+    if target.startswith(("npu.a2", "npu.a5")) and implementation in (None, "triton"):
         with pytest.raises(ValueError, match="unit stride"):
             _call(args, implementation)
+        with FakeTensorMode() as mode:
+            fake_args = (*(mode.from_tensor(tensor) for tensor in args[:5]), args[5])
+            with pytest.raises(ValueError, match="unit stride"):
+                _call(fake_args, implementation)
     else:
         _check_output(_call(args, implementation), args)
 

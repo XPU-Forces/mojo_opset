@@ -32,8 +32,9 @@ def rms_norm_indexed_scale_shift(
 
     Indices are int64 [rows] with values in [0, conditions), a caller
     precondition. Row strides, index strides and shared condition-table
-    storage are supported. A5 requires unit feature stride. Empty rows are
-    supported. This API is forward-only.
+    storage are supported. A2 and A5 Triton require unit feature stride
+    for x, weight, shift and scale. Empty rows are supported. This API is
+    forward-only.
     """
     if x.ndim != 2 or not 16 <= x.shape[1] <= 16384 or x.shape[1] % 16:
         raise ValueError("x must be [rows, hidden] with hidden a multiple of 16 in [16, 16384]")

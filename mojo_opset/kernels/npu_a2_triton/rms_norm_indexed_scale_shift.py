@@ -26,28 +26,24 @@ def _rms_norm_indexed_scale_shift_kernel(
     CORES: tl.constexpr,
     EPS: tl.constexpr,
     SX: tl.constexpr,
-    XC: tl.constexpr,
-    SW: tl.constexpr,
     SS: tl.constexpr,
-    CS: tl.constexpr,
     SC: tl.constexpr,
-    CC: tl.constexpr,
     SI: tl.constexpr,
 ):
     pid = tl.program_id(0).to(tl.int32)
     col = tl.arange(0, N).to(tl.int32)
     valid = col < H
-    weight = tl.load(W + col * SW, valid, 0).to(tl.float32)
+    weight = tl.load(W + col, valid, 0).to(tl.float32)
     cached_idx = tl.full((), -1, tl.int64)
     cached_shift = tl.zeros((N,), tl.float32)
     cached_scale_factor = tl.zeros((N,), tl.float32)
 
     for row in range(pid, R, CORES):
-        x = tl.load(X + row * SX + col * XC, valid, 0).to(tl.float32)
+        x = tl.load(X + row * SX + col, valid, 0).to(tl.float32)
         idx = tl.load(Index + row * SI)
         if idx != cached_idx:
-            cached_shift = tl.load(Shift + idx * SS + col * CS, valid, 0).to(tl.float32)
-            scale = tl.load(Scale + idx * SC + col * CC, valid, 0).to(tl.float32)
+            cached_shift = tl.load(Shift + idx * SS + col, valid, 0).to(tl.float32)
+            scale = tl.load(Scale + idx * SC + col, valid, 0).to(tl.float32)
             cached_scale_factor = 1.0 + scale
             cached_idx = idx
         rstd = 1.0 / tl.sqrt(tl.sum(x * x, 0) / H + EPS)
@@ -85,20 +81,18 @@ def _launch(
         CORES=cores,
         EPS=eps,
         SX=x.stride(0),
-        XC=x.stride(1),
-        SW=weight.stride(0),
         SS=shift.stride(0),
-        CS=shift.stride(1),
         SC=scale.stride(0),
-        CC=scale.stride(1),
         SI=indices.stride(0),
     )
     return out
 
 
-def _validate_layout(x):
+def _validate_layout(x, weight, shift, scale):
     if x.shape[1] > _MAX_TILE_COLUMNS:
         raise ValueError(f"A2 Triton supports hidden sizes up to {_MAX_TILE_COLUMNS}")
+    if x.stride(1) != 1 or weight.stride(0) != 1 or shift.stride(1) != 1 or scale.stride(1) != 1:
+        raise ValueError("A2 requires unit stride in the feature dimension of x, weight, shift, and scale")
 
 
 @torch.library.custom_op("mojo_npu_triton_a2::rms_norm_indexed_scale_shift_fwd", mutates_args=())
@@ -110,7 +104,7 @@ def rms_norm_indexed_scale_shift_fwd(
     indices: torch.Tensor,
     eps: float,
 ) -> torch.Tensor:
-    _validate_layout(x)
+    _validate_layout(x, weight, shift, scale)
     if x.shape[0] == 0:
         return torch.empty_like(x, memory_format=torch.contiguous_format)
     with torch.npu.device(x.device):
@@ -119,5 +113,5 @@ def rms_norm_indexed_scale_shift_fwd(
 
 @rms_norm_indexed_scale_shift_fwd.register_fake
 def _rms_norm_indexed_scale_shift_fake(x, weight, shift, scale, indices, eps):
-    _validate_layout(x)
+    _validate_layout(x, weight, shift, scale)
     return torch.empty_like(x, memory_format=torch.contiguous_format)
