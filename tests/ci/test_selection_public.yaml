@@ -1566,6 +1566,49 @@ operators:
             - tests/performance/functions/test_quantization.py
           950/performance:
             - tests/performance/functions/test_quantization.py
+  moe_finalize_routing:
+    rules:
+      - paths:
+          - mojo_opset/functions/moe_finalize_routing.py
+          - mojo_opset/kernels/_npu_triton_utils.py
+          - mojo_opset/kernels/torch/moe_finalize_routing.py
+        jobs:
+          910b/performance:
+            - tests/performance/functions/test_moe_finalize_routing.py
+          910b/triton:
+            - tests/functions/test_moe_finalize_routing.py
+          950/performance:
+            - tests/performance/functions/test_moe_finalize_routing.py
+          950/triton:
+            - tests/functions/test_moe_finalize_routing.py
+      - paths:
+          - mojo_opset/kernels/npu_a2_triton/moe_finalize_routing.py
+        jobs:
+          910b/performance:
+            - tests/performance/functions/test_moe_finalize_routing.py
+          910b/triton:
+            - tests/functions/test_moe_finalize_routing.py
+      - paths:
+          - mojo_opset/kernels/npu_a5_triton/moe_finalize_routing.py
+        jobs:
+          950/performance:
+            - tests/performance/functions/test_moe_finalize_routing.py
+          950/triton:
+            - tests/functions/test_moe_finalize_routing.py
+      - paths:
+          - tests/functions/test_moe_finalize_routing.py
+        jobs:
+          910b/triton:
+            - tests/functions/test_moe_finalize_routing.py
+          950/triton:
+            - tests/functions/test_moe_finalize_routing.py
+      - paths:
+          - tests/performance/functions/test_moe_finalize_routing.py
+        jobs:
+          910b/performance:
+            - tests/performance/functions/test_moe_finalize_routing.py
+          950/performance:
+            - tests/performance/functions/test_moe_finalize_routing.py
   multimodal_rope_infer:
     rules:
       - paths:
