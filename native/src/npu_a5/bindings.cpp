@@ -23,6 +23,10 @@
 #include "moe_dispatch_combine/host.h"
 #endif
 
+#ifdef MOJO_NATIVE_WITH_MOE_SCATTER
+#include "moe_scatter/host.h"
+#endif
+
 // The module loads registrations; C++ dispatcher operators enter through torch.ops.
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
 #ifdef MOJO_NATIVE_WITH_MOE_DISPATCH_COMBINE
@@ -72,5 +76,12 @@ TORCH_LIBRARY(mojo_native_a5, m) {
           "bool rtz=True) "
           "-> (Tensor, Tensor, Tensor, Tensor)",
           &vwn_depth_connection_backward_partials_npu);
+#endif
+#ifdef MOJO_NATIVE_WITH_MOE_SCATTER
+    m.def("scatter_forward(Tensor input, Tensor? logits, Tensor offsets, int output_rows, bool zero_unused=True) "
+          "-> Tensor",
+          &mojo::native::a5::ScatterForward);
+    m.def("scatter_backward(Tensor input, Tensor? logits, Tensor offsets) -> Tensor",
+          &mojo::native::a5::ScatterBackward);
 #endif
 }

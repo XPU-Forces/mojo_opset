@@ -66,13 +66,10 @@ def check_swa_case(backend, *, dtype=torch.bfloat16, dim=128, interleave=False, 
 
 
 def check_moe_scatter_case(backend, *, weighted=False, dropped_routes=False):
-    """A5 native only implements unweighted, complete route permutations."""
+    """Resolve the selected moe_scatter provider."""
     implementation, target, _ = backend
     target = Target.parse(target)
-    selected = implementation or _dispatch.resolve_implementation("moe_scatter", target)
-    if target.arch_key == "npu.a5" and selected == "native" and (weighted or dropped_routes):
-        pytest.skip("A5 native moe_scatter requires unweighted, complete route permutations")
-    return selected
+    return implementation or _dispatch.resolve_implementation("moe_scatter", target)
 
 
 @pytest.fixture(autouse=True)
