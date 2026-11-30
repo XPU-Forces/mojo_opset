@@ -230,7 +230,8 @@ def flex_attention_kernel(
             tl.maximum(tl.cdiv(KV_LEN, BLOCK_N), 1, propagate_nan=True),
             propagate_nan=tl.PropagateNan.ALL,
         )
-        for start_n in range(0, block_n_end):
+        for step_n in range(0, block_n_end):
+            start_n = block_n_end - 1 - step_n
             blk_idx_in_list = start_n // SPARSE_KV_MULTIPLE
             kv_block = tl.load(kv_indices + blk_idx_in_list)
             kv_start = kv_block * SPARSE_KV_BLOCK_SIZE + (start_n % SPARSE_KV_MULTIPLE) * BLOCK_N
@@ -309,7 +310,8 @@ def flex_attention_kernel(
                 propagate_nan=tl.PropagateNan.ALL,
             )
 
-            for start_n in range(0, block_n_end):
+            for step_n in range(0, block_n_end):
+                start_n = block_n_end - 1 - step_n
                 blk_idx_in_list = start_n // SPARSE_KV_MULTIPLE
                 kv_block = tl.load(kv_indices + blk_idx_in_list)
                 kv_start = kv_block * SPARSE_KV_BLOCK_SIZE + (start_n % SPARSE_KV_MULTIPLE) * BLOCK_N
@@ -485,10 +487,9 @@ def bwd_dq_block_mn(
     p = tl.math.exp(qk - lse[:, None])
     dp = tl.dot(do, tl.trans(v), input_precision="ieee")
     ds = p * (dp - delta[:, None])
-    ds *= SM_SCALE
 
     dq = tl.dot(ds.to(MATMUL_PRECISION), k, input_precision="ieee")
-    return dq
+    return dq * SM_SCALE
 
 
 @triton.jit(
@@ -688,7 +689,6 @@ def flex_attention_backward_dq_kernel(
                     )
                     dp = tl.where(keep, dp * DROPOUT_SCALE, 0.0)
                 ds = p * (dp - delta[:, None])
-                ds *= SM_SCALE
                 dq += tl.dot(ds.to(MATMUL_PRECISION), k, input_precision="ieee")
 
         if HAS_FULL_BLOCKS:
@@ -727,12 +727,11 @@ def flex_attention_backward_dq_kernel(
                         )
                         dp = tl.where(keep, dp * DROPOUT_SCALE, 0.0)
                     ds = p * (dp - delta[:, None])
-                    ds *= SM_SCALE
                     dq += tl.dot(ds.to(MATMUL_PRECISION), k, input_precision="ieee")
 
         tl.store(
             DQ_ptr + offs_m[:, None] * stride_dqm + offs_k[None, :] * stride_dqk,
-            dq,
+            dq * SM_SCALE,
             mask=(offs_m[:, None] < Q_LEN) & (offs_k[None, :] < QK_HEAD_DIM),
         )
 
@@ -1000,6 +999,8 @@ def flex_attention_backward_dkdv_kernel(
                 dv_valid = (offs_n[:, None] < KV_LEN) & (offs_v[None, :] < V_HEAD_DIM)
                 if off_g > 0:
                     dk_acc += tl.load(dk_dst, mask=dk_valid, other=0.0)
+                if not SPLIT_DKV and off_g == GQA_SHARED_HEADS - 1:
+                    dk_acc *= SM_SCALE
                 tl.store(dk_dst, dk_acc, mask=dk_valid)
                 if off_g > 0:
                     dv_acc += tl.load(dv_dst, mask=dv_valid, other=0.0)
@@ -1105,7 +1106,6 @@ def bwd_dkdv_block_mn(
     if HAS_DROPOUT:
         dp = tl.where(keep, dp * DROPOUT_SCALE, 0.0)
     ds = (p * (dp - Di[:, None]))
-    ds *= SM_SCALE
 
     dk = tl.dot(tl.trans(ds.to(MATMUL_PRECISION)), q, input_precision="ieee")
     return dk, dv
@@ -1450,6 +1450,7 @@ def _compute_delta(output, grad_output):
 @triton.jit
 def _merge_dkv_partials(
     DK_PART, DV_PART, DK, DV, RANGES,
+    SM_SCALE: tl.constexpr,
     GROUPS: tl.constexpr, KV_LEN: tl.constexpr, PART_ROWS: tl.constexpr,
     D: tl.constexpr, DV_DIM: tl.constexpr, BLOCK_R: tl.constexpr,
 ):
@@ -1473,6 +1474,7 @@ def _merge_dkv_partials(
                               mask=valid[:, None] & (dk_cols[None, :] < D), other=0)
             dv_acc += tl.load(DV_PART + src[:, None] * DV_DIM + dv_cols[None, :],
                               mask=valid[:, None] & (dv_cols[None, :] < DV_DIM), other=0)
+        dk_acc *= SM_SCALE
         dst = group.to(tl.int64) * KV_LEN + kb * 128 + row
         tl.store(DK + dst[:, None] * D + dk_cols[None, :], dk_acc,
                  mask=valid[:, None] & (dk_cols[None, :] < D))
@@ -1482,18 +1484,18 @@ def _merge_dkv_partials(
 
 @torch.library.custom_op("mojo_npu_triton_a5::flex_attention_merge_dkv", mutates_args=("outputs",))
 def _flex_attention_merge_dkv_leaf(
-    partials: list[torch.Tensor], outputs: list[torch.Tensor], ranges: torch.Tensor,
+    partials: list[torch.Tensor], outputs: list[torch.Tensor], ranges: torch.Tensor, sm_scale: float,
 ) -> None:
     z, h, n, d = outputs[0].shape
     dv_dim = outputs[1].shape[-1]
     grid = (min(get_num_cores("vector"), z * h * triton.cdiv(n, 128) * 8),)
     _merge_dkv_partials[grid](
-        *partials, *outputs, ranges, z * h, n, partials[0].shape[2], d, dv_dim, BLOCK_R=16,
+        *partials, *outputs, ranges, sm_scale, z * h, n, partials[0].shape[2], d, dv_dim, BLOCK_R=16,
     )
 
 
 @_flex_attention_merge_dkv_leaf.register_fake
-def _flex_attention_merge_dkv_leaf_fake(partials, outputs, ranges):
+def _flex_attention_merge_dkv_leaf_fake(partials, outputs, ranges, sm_scale):
     return None
 
 
@@ -1717,7 +1719,7 @@ def flex_attention_bwd_impl(
     if split_dkv:
         dk_result = torch.empty(k.shape, dtype=k.dtype, device=k.device)
         dv_result = torch.empty(v.shape, dtype=v.dtype, device=v.device)
-        _flex_attention_merge_dkv_leaf([dk, dv], [dk_result, dv_result], split_ranges)
+        _flex_attention_merge_dkv_leaf([dk, dv], [dk_result, dv_result], split_ranges, sm_scale)
         return dq.to(q.dtype), dk_result, dv_result
     return dq.to(q.dtype), dk.to(k.dtype), dv.to(v.dtype)
 

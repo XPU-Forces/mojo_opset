@@ -130,7 +130,8 @@ def flex_attention_kernel(
         kv_indices = KV_IDX + sparse_kv_idx_offset
         kv_num_blocks = tl.load(KV_NUM_BLKS + sparse_kv_num_blks_offset)
         block_n_end = tl.minimum(kv_num_blocks * SPARSE_KV_MULTIPLE, tl.maximum(tl.cdiv(KV_LEN, BLOCK_N), 1, propagate_nan=True), propagate_nan=tl.PropagateNan.ALL)
-        for start_n in range(0, block_n_end):
+        for step_n in range(0, block_n_end):
+            start_n = block_n_end - 1 - step_n
             blk_idx_in_list = start_n // SPARSE_KV_MULTIPLE
             kv_block = tl.load(kv_indices + blk_idx_in_list)
             kv_start = kv_block * SPARSE_KV_BLOCK_SIZE + (start_n % SPARSE_KV_MULTIPLE) * BLOCK_N
@@ -196,7 +197,8 @@ def flex_attention_kernel(
             kv_num_blocks = tl.load(FULL_KV_NUM_BLKS + sparse_kv_num_blks_offset)
             block_n_end = tl.minimum(kv_num_blocks * SPARSE_KV_MULTIPLE, tl.maximum(tl.cdiv(KV_LEN, BLOCK_N), 1, propagate_nan=True), propagate_nan=tl.PropagateNan.ALL)
 
-            for start_n in range(0, block_n_end):
+            for step_n in range(0, block_n_end):
+                start_n = block_n_end - 1 - step_n
                 blk_idx_in_list = start_n // SPARSE_KV_MULTIPLE
                 kv_block = tl.load(kv_indices + blk_idx_in_list)
                 kv_start = kv_block * SPARSE_KV_BLOCK_SIZE + (start_n % SPARSE_KV_MULTIPLE) * BLOCK_N
@@ -357,7 +359,7 @@ def bwd_dq_block_mn(
     ds = p * (dp - delta[:, None])
 
     dq = tl.dot(ds.to(MATMUL_PRECISION), k, input_precision="ieee")
-    return dq
+    return dq * SM_SCALE
 
 
 
@@ -544,7 +546,6 @@ def flex_attention_backward_dq_kernel(
                 p = tl.math.exp(qk - lse[:, None])
                 dp = tl.dot(do, tl.trans(v), input_precision="ieee")
                 ds = p * (dp - delta[:, None])
-                ds *= SM_SCALE
                 dq += tl.dot(ds.to(MATMUL_PRECISION), k, input_precision="ieee")
 
         if HAS_FULL_BLOCKS:
@@ -575,12 +576,11 @@ def flex_attention_backward_dq_kernel(
                     p = tl.math.exp(qk - lse[:, None])
                     dp = tl.dot(do, tl.trans(v), input_precision="ieee")
                     ds = p * (dp - delta[:, None])
-                    ds *= SM_SCALE
                     dq += tl.dot(ds.to(MATMUL_PRECISION), k, input_precision="ieee")
 
         tl.store(
             DQ_ptr + offs_m[:, None] * stride_dqm + offs_k[None, :] * stride_dqk,
-            dq,
+            dq * SM_SCALE,
             mask=(offs_m[:, None] < Q_LEN) & (offs_k[None, :] < QK_HEAD_DIM),
         )
 
@@ -876,10 +876,9 @@ def bwd_dkdv_block_mn(
     Di = tl.load(DELTA + offs_m, mask=offs_m < Q_LEN, other=0.0)
     dp = tl.dot(do, tl.trans(v), input_precision="ieee")
     ds = (p * (dp - Di[:, None]))
-    ds *= SM_SCALE
 
     if COMPUTE_DQ:
-        dq = tl.dot(ds.to(MATMUL_PRECISION), k, input_precision="ieee")
+        dq = tl.dot(ds.to(MATMUL_PRECISION), k, input_precision="ieee") * SM_SCALE
         tl.atomic_add(
             DQ + offs_m[:, None] * stride_dqm + offs_k[None, :] * stride_dqd,
             dq,
@@ -1997,6 +1996,7 @@ def flex_attention_bwd_impl(
             )
             _flex_attention_reduce_tasklist_leaf([dk_partial, dv_partial, split_bases_t], [dk, dv], [dk_partial.stride(0), dv_partial.stride(0), dk.stride(0), dk.stride(1), dk.stride(2), dk.stride(3), dv.stride(0), dv.stride(1), dv.stride(2), dv.stride(3), num_split_base, N, Hkv, SPARSE_KV_BLOCK_SIZE, D, Dv], [], [], [num_split_base, SPARSE_KV_BLOCK_SIZE])
 
+    dk.mul_(sm_scale)
     return dq.to(q.dtype), dk.to(k.dtype), dv.to(v.dtype)
 
 
