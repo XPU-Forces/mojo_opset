@@ -147,6 +147,126 @@ def test_rope_accuracy(accuracy_backend, case, dtype, cache, q_transposed, k_tra
 
 
 @pytest.mark.api("functions.rope")
+@pytest.mark.accuracy
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+def test_rope_fused_qkv_wide_stride(accuracy_backend, dtype):
+    """Fused-QKV slices carry a wider sequence stride than compact [B,S,H,D].
+
+    Production callers pass q/k that are slices of a packed fused-QKV
+    projection directly to Mojo RoPE. The kernel reads such wide-stride views
+    with their input strides while writing into compact output buffers using
+    dedicated output strides; the wide-stride path must match the compact-input
+    path bit-for-bit.
+    """
+    implementation, target, device = accuracy_backend
+
+    batch, tokens, q_heads, kv_heads, dim = 2, 128, 36, 2, 128
+    generator = torch.Generator(device="cpu").manual_seed(20261130)
+    # Packed fused QKV storage: q/k are views whose sequence stride is
+    # (q_heads + 2 * kv_heads) * dim, wider than n_heads * dim.
+    packed = torch.randn(
+        batch, tokens, q_heads + 2 * kv_heads, dim, generator=generator, dtype=dtype
+    ).to(device)
+    q_wide = packed[:, :, :q_heads]
+    k_wide = packed[:, :, q_heads:q_heads + kv_heads]
+    assert not q_wide.is_contiguous() and q_wide.stride(2) == dim
+    assert not k_wide.is_contiguous() and k_wide.stride(2) == dim
+
+    angles = torch.randn(batch, tokens, dim, generator=generator, dtype=torch.float32).to(device)
+    cos = angles.cos().to(dtype)
+    sin = angles.sin().to(dtype)
+    unsqueeze_dim = 2  # cos [B, S, D] broadcasts to sequence-first [B, S, H, D]
+
+    upstream_q = torch.randn(q_wide.shape, generator=generator, dtype=dtype).to(device)
+    upstream_k = torch.randn(k_wide.shape, generator=generator, dtype=dtype).to(device)
+
+    # Wide-stride inputs passed directly (the regression scenario).
+    q_w = q_wide.detach()
+    k_w = k_wide.detach()
+    q_w.requires_grad_(True)
+    k_w.requires_grad_(True)
+    q_out_w, k_out_w = F.rope(
+        q_w, k_w, cos, sin, unsqueeze_dim=unsqueeze_dim, implementation=implementation
+    )
+    gq_w, gk_w = torch.autograd.grad((q_out_w, k_out_w), (q_w, k_w), (upstream_q, upstream_k))
+
+    # Compact control with identical values.
+    q_c = q_wide.contiguous().detach().requires_grad_(True)
+    k_c = k_wide.contiguous().detach().requires_grad_(True)
+    q_out_c, k_out_c = F.rope(
+        q_c, k_c, cos, sin, unsqueeze_dim=unsqueeze_dim, implementation=implementation
+    )
+    gq_c, gk_c = torch.autograd.grad((q_out_c, k_out_c), (q_c, k_c), (upstream_q, upstream_k))
+
+    assert torch.equal(q_out_w, q_out_c), "wide-stride q output differs from compact path"
+    assert torch.equal(k_out_w, k_out_c), "wide-stride k output differs from compact path"
+    assert torch.equal(gq_w, gq_c), "wide-stride q gradient differs from compact path"
+    assert torch.equal(gk_w, gk_c), "wide-stride k gradient differs from compact path"
+    assert q_out_w.is_contiguous() and k_out_w.is_contiguous()
+
+    expected_q, expected_k = rope_reference(q_c.detach(), k_c.detach(), cos, sin, unsqueeze_dim)
+    assert_close(q_out_w, expected_q, dtype, name="wide-stride q vs torch reference")
+    assert_close(k_out_w, expected_k, dtype, name="wide-stride k vs torch reference")
+
+
+@pytest.mark.api("functions.rope")
+@pytest.mark.accuracy
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+def test_rope_noncanonical_head_stride_fallback(accuracy_backend, dtype):
+    """A [B,N,S,D].transpose(1,2) view passed as sequence-first [B,S,N,D].
+
+    The view has head stride ``S * D`` instead of the kernel-hardcoded
+    ``head_dim`` (and a non-contiguous head axis); normalization must detect
+    the broken stride contract and fall back to a compact contiguous layout.
+    """
+    implementation, _, device = accuracy_backend
+
+    batch, seq, heads, dim = 2, 64, 8, 64
+    generator = torch.Generator(device="cpu").manual_seed(20261201)
+    # Compact head-first [B, N, S, D], transposed to a [B, S, N, D] view whose
+    # head axis (dim 2) stride is seq * dim rather than dim.
+    q_headfirst = torch.randn(batch, heads, seq, dim, generator=generator, dtype=dtype).to(device)
+    k_headfirst = torch.randn(batch, heads, seq, dim, generator=generator, dtype=dtype).to(device)
+    q_bad = q_headfirst.transpose(1, 2)
+    k_bad = k_headfirst.transpose(1, 2)
+    assert q_bad.shape == (batch, seq, heads, dim)
+    assert q_bad.stride(-2) == seq * dim and q_bad.stride(-1) == 1
+    assert not q_bad.is_contiguous()
+
+    angles = torch.randn(batch, seq, dim, generator=generator, dtype=torch.float32).to(device)
+    cos = angles.cos().to(dtype)
+    sin = angles.sin().to(dtype)
+    unsqueeze_dim = 2  # cos [B, S, D] -> sequence-first [B, S, H, D]
+
+    upstream_q = torch.randn(q_bad.shape, generator=generator, dtype=dtype).to(device)
+    upstream_k = torch.randn(k_bad.shape, generator=generator, dtype=dtype).to(device)
+
+    q_b = q_bad.detach().requires_grad_(True)
+    k_b = k_bad.detach().requires_grad_(True)
+    q_out_b, k_out_b = F.rope(
+        q_b, k_b, cos, sin, unsqueeze_dim=unsqueeze_dim, implementation=implementation
+    )
+    gq_b, gk_b = torch.autograd.grad((q_out_b, k_out_b), (q_b, k_b), (upstream_q, upstream_k))
+
+    q_good = q_bad.contiguous().detach().requires_grad_(True)
+    k_good = k_bad.contiguous().detach().requires_grad_(True)
+    q_out_g, k_out_g = F.rope(
+        q_good, k_good, cos, sin, unsqueeze_dim=unsqueeze_dim, implementation=implementation
+    )
+    gq_g, gk_g = torch.autograd.grad((q_out_g, k_out_g), (q_good, k_good), (upstream_q, upstream_k))
+
+    assert torch.equal(q_out_b, q_out_g), "head-stride fallback q differs from compact path"
+    assert torch.equal(k_out_b, k_out_g), "head-stride fallback k differs from compact path"
+    assert torch.equal(gq_b, gq_g), "head-stride fallback q grad differs from compact path"
+    assert torch.equal(gk_b, gk_g), "head-stride fallback k grad differs from compact path"
+    assert q_out_b.is_contiguous() and k_out_b.is_contiguous()
+
+    expected_q, expected_k = rope_reference(q_bad, k_bad, cos, sin, unsqueeze_dim)
+    assert_close(q_out_b, expected_q, dtype, name="head-stride fallback q vs torch reference")
+    assert_close(k_out_b, expected_k, dtype, name="head-stride fallback k vs torch reference")
+
+
+@pytest.mark.api("functions.rope")
 @pytest.mark.parametrize("batch,tokens,q_heads,k_heads,head_first,dim,rotary_dim", ROPE_CASES)
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
 @pytest.mark.bitwise
