@@ -199,9 +199,11 @@ def test_candidate_blocks_custom_op_check(accuracy_backend):
     `test_faketensor` pins the register_fake metadata.
     """
     implementation, target, device = accuracy_backend
-    if implementation == "torch":
-        pytest.skip("opcheck targets the registered Triton custom ops")
-    namespace = f"mojo_npu_triton_{target.split('.')[-1]}"
+    if implementation == "torch" or not target.startswith("npu."):
+        pytest.skip("opcheck targets the registered NPU Triton custom ops")
+    # Target keys are "npu.<arch>.<sku>" (e.g. npu.a5.950pr) and the custom-op
+    # namespaces are "mojo_npu_triton_<arch>" — same rule as test_gelu.py.
+    namespace = f"mojo_npu_triton_{target.split('.')[1]}"
     logits, row_ks, row_ke, out, row_repeat = _packed_case(256, 8, 32, False, device)
     logits[2, 5] = 0.0
     # Importing the backend module is what registers the custom ops.
