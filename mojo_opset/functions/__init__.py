@@ -15,6 +15,7 @@ from .flex_attention import flex_attention
 from .flex_attention_v2 import flex_attention_v2
 from .flex_attention_v2 import flex_attention_v2_bwd
 from .flex_attention_v2 import flex_attention_v2_fwd
+from .fused_engram_gate import fused_engram_gate
 from .fused_quantization import dequant_swiglu_quant
 from .fused_quantization import layer_norm_quant
 from .fused_quantization import moe_dynamic_quant
@@ -94,6 +95,7 @@ __all__ = [
     "flex_attention_v2",
     "flex_attention_v2_bwd",
     "flex_attention_v2_fwd",
+    "fused_engram_gate",
     "gelu",
     "group_gemm",
     "group_rms_norm_infer",
