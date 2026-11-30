@@ -6,6 +6,13 @@ import torch
 import torch_npu
 
 
+def _prepare_3d_weight(weight: torch.Tensor, trans_weight: bool) -> torch.Tensor:
+    w_3d = weight.transpose(1, 2) if trans_weight else weight
+    if not (w_3d.is_contiguous() or w_3d.transpose(1, 2).is_contiguous()):
+        w_3d = w_3d.contiguous()
+    return w_3d
+
+
 @torch.library.custom_op("mojo_npu_torch_npu::group_gemm", mutates_args=())
 def group_gemm_fwd(
     input: torch.Tensor, weight: torch.Tensor, group_list: torch.Tensor, trans_weight: bool
@@ -14,56 +21,34 @@ def group_gemm_fwd(
         raise NotImplementedError("NPU grouped matmul does not support float32")
     # The M-split vendor kernel rejects a transposed input layout.
     input = input.contiguous()
-    if trans_weight:
-        weight = weight.transpose(1, 2).contiguous()
-    num_experts = weight.shape[0]
+    w_3d = _prepare_3d_weight(weight, trans_weight)
+    num_experts = w_3d.shape[0]
     if group_list.ndim != 1 or group_list.numel() != num_experts:
         raise ValueError("group_list must contain one count per expert")
     # Routing-produced device counts partition input; validate CPU metadata and
     # opt-in debug runs, without imposing a host sync on every NPU GEMM.
     device_counts = group_list.device.type in ("npu", "privateuseone")
-    if num_experts <= 128 and device_counts and os.getenv("MOJO_NPU_VALIDATE_GROUP_COUNTS", "0") != "1":
-        if input.shape[0] == 0:
-            return input.new_empty((0, weight.shape[-1]))
-        if num_experts == 0:
-            raise ValueError("nonempty input requires at least one expert")
-        weights = [weight.contiguous()] if num_experts == 1 else [w.contiguous() for w in weight.unbind(0)]
-        outputs = torch_npu.npu_grouped_matmul(
-            [input], weights,
-            group_list=group_list.to(device=input.device, dtype=torch.int64).cumsum(0),
-            split_item=2, group_type=0,
-        )
-        if len(outputs) != 1:
-            raise RuntimeError("expected one M-split grouped matmul output")
-        return outputs[0]
-    counts = group_list.to(device="cpu", dtype=torch.int64).tolist()
-    if any(size < 0 for size in counts) or sum(counts) != input.shape[0]:
-        raise ValueError("group_list must contain nonnegative row counts summing to M")
-    group_list = group_list.to(device=input.device, dtype=torch.int64)
-    outputs = []
-    token_start = 0
-    # CANN accepts at most 128 weight tensors per grouped matmul.
-    for start in range(0, len(counts), 128):
-        end = min(start + 128, len(counts))
-        token_end = token_start + sum(counts[start:end])
-        if token_end != token_start:
-            # With split_item=2, CANN treats a single weight as a stacked
-            # [groups, K, N] tensor, including a one-group final chunk.
-            chunk = weight[start:end]
-            weights = [chunk.contiguous()] if end - start == 1 else [w.contiguous() for w in chunk.unbind(0)]
-            outputs.extend(
-                torch_npu.npu_grouped_matmul(
-                    [input[token_start:token_end]],
-                    weights,
-                    group_list=group_list[start:end].cumsum(0),
-                    split_item=2,
-                    group_type=0,
-                )
-            )
-        token_start = token_end
-    if len(outputs) == 1:
-        return outputs[0]
-    return torch.cat(outputs, dim=0) if outputs else input.new_empty((0, weight.shape[-1]))
+    if not device_counts or os.getenv("MOJO_NPU_VALIDATE_GROUP_COUNTS", "0") == "1":
+        counts = group_list.to(device="cpu", dtype=torch.int64).tolist()
+        if any(size < 0 for size in counts) or sum(counts) != input.shape[0]:
+            raise ValueError("group_list must contain nonnegative row counts summing to M")
+    if input.shape[0] == 0:
+        return input.new_empty((0, w_3d.shape[2]))
+    if num_experts == 0:
+        raise ValueError("nonempty input requires at least one expert")
+    # CANN split_item=3 (aclnnGroupedMatmulV5) accepts a single stacked 3D
+    # [G, K, N] weight tensor (contiguous or transposed inner dims) for any G,
+    # avoiding per-expert unbind/contiguous copies and >128-expert chunk loops.
+    outputs = torch_npu.npu_grouped_matmul(
+        [input],
+        [w_3d],
+        group_list=group_list.to(device=input.device, dtype=torch.int64).cumsum(0),
+        split_item=3,
+        group_type=0,
+    )
+    if len(outputs) != 1:
+        raise RuntimeError("expected one M-split grouped matmul output")
+    return outputs[0]
 
 
 @group_gemm_fwd.register_fake
@@ -72,36 +57,51 @@ def _group_fake(input, weight, group_list, trans_weight):
 
 
 @torch.library.custom_op("mojo_npu_torch_npu::group_gemm_wgrad", mutates_args=())
-def _group_wgrad(dy: torch.Tensor, input: torch.Tensor, counts: torch.Tensor) -> torch.Tensor:
-    gradient = torch.zeros(
-        (counts.numel(), input.shape[-1], dy.shape[-1]),
-        device=input.device,
-        dtype=torch.float32,
+def _group_wgrad(
+    dy: torch.Tensor, input: torch.Tensor, counts: torch.Tensor, trans_weight: bool = False
+) -> torch.Tensor:
+    num_experts = counts.numel()
+    out_shape = (
+        (num_experts, dy.shape[-1], input.shape[-1])
+        if trans_weight
+        else (num_experts, input.shape[-1], dy.shape[-1])
     )
+    if num_experts == 0:
+        return input.new_empty(out_shape)
     if input.shape[0] == 0:
-        return gradient.to(input.dtype)
-    torch_npu.npu_grouped_matmul_add_(
-        gradient,
-        input.contiguous(),
-        dy.contiguous(),
-        counts.to(device=input.device, dtype=torch.int64).cumsum(0),
-        transpose_x=True,
-        transpose_weight=False,
+        return input.new_zeros(out_shape)
+    # CANN split_item=3 + group_type=2 accumulates in FP32 on Cube cores and
+    # directly writes contiguous [G, out, in] / [G, in, out] in input.dtype,
+    # eliminating the separate FP32 zero-allocation, cast, and transpose copies.
+    lhs, rhs = (
+        (dy.contiguous().T, input.contiguous())
+        if trans_weight
+        else (input.contiguous().T, dy.contiguous())
+    )
+    outputs = torch_npu.npu_grouped_matmul(
+        [lhs],
+        [rhs],
+        group_list=counts.to(device=input.device, dtype=torch.int64).cumsum(0),
+        split_item=3,
         group_type=2,
     )
-    return gradient.to(input.dtype)
+    return outputs[0]
 
 
 @_group_wgrad.register_fake
-def _group_wgrad_fake(dy, input, counts):
-    return input.new_empty((counts.numel(), input.shape[-1], dy.shape[-1]))
+def _group_wgrad_fake(dy, input, counts, trans_weight=False):
+    num_experts = counts.numel()
+    out_shape = (
+        (num_experts, dy.shape[-1], input.shape[-1])
+        if trans_weight
+        else (num_experts, input.shape[-1], dy.shape[-1])
+    )
+    return input.new_empty(out_shape)
 
 
 def group_gemm_bwd(dy, input, weight, group_list, trans_weight, need_input, need_weight):
     dx = group_gemm_fwd(dy.contiguous(), weight, group_list, not trans_weight) if need_input else None
-    dw = _group_wgrad(dy, input, group_list) if need_weight else None
-    if dw is not None and trans_weight:
-        dw = dw.transpose(-1, -2).contiguous()
+    dw = _group_wgrad(dy, input, group_list, trans_weight) if need_weight else None
     return dx, dw
 
 
