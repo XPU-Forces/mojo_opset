@@ -515,13 +515,14 @@ def top_k_sampling_impl(
     batch_size = logits.numel() // vocab_size
     logits_2d = logits.reshape(batch_size, vocab_size).contiguous()
     top_k = max(min(top_k, vocab_size), min_tokens_to_keep)
-    chunk_size = 128 if top_k <= 128 else triton.next_power_of_2(top_k)
+    min_chunk_size = min(512, max(128, triton.next_power_of_2(vocab_size)))
+    chunk_size = min_chunk_size if top_k <= min_chunk_size else triton.next_power_of_2(top_k)
     chunk_num = triton.cdiv(vocab_size, chunk_size)
     candidate_vals, candidate_idx = top_k_stage1(
         logits_2d, filter_value, top_k, chunk_size, bool(largest),
     )
     current_groups = chunk_num
-    max_merge_candidates = 128
+    max_merge_candidates = 512
     merge_group_chunks = max(1, max_merge_candidates // top_k)
     while merge_group_chunks > 1 and merge_group_chunks * top_k > max_merge_candidates:
         merge_group_chunks //= 2

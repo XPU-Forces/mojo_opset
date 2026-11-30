@@ -1116,6 +1116,25 @@ def _resolve_has_full_blocks(block_mask) -> bool:
     return True if has_full is None else bool(has_full)
 
 
+def _is_short_kv_loop(block_mask, num_q_blocks: int, dropout=None) -> bool:
+    """Detect ultra-sparse BlockMasks where each Q block visits <=4 KV blocks on average."""
+    if num_q_blocks <= 0:
+        return False
+    active_blocks = None
+    layout = getattr(dropout, "layout", None)
+    if layout is not None:
+        active_blocks = int(layout.num_active)
+    else:
+        cached = getattr(block_mask, "active_kv_blocks", None)
+        if cached is not None:
+            active_blocks = int(cached)
+        elif not _resolve_has_full_blocks(block_mask):
+            packed = getattr(block_mask, "packed_partial_mask", None)
+            if packed is not None:
+                active_blocks = int(packed.shape[0])
+    return active_blocks is not None and active_blocks <= 4 * num_q_blocks
+
+
 def _prepare_block_mask_attrs(
     block_mask,
     q,
@@ -1331,6 +1350,7 @@ def flex_attention_fwd_impl(
     num_q_tiles = triton.cdiv(M, BLOCK_M)
     num_tasks = num_q_tiles * Z * Hq
     grid, num_tasks = _persistent_launch_config(num_tasks)
+    short_kv_loop = _is_short_kv_loop(block_mask, num_q_blocks, dropout)
 
     _flex_attention_v2_forward_leaf(
         [
@@ -1389,7 +1409,14 @@ def flex_attention_fwd_impl(
             drop_blocks, drop_threshold,
         ],
         [sm_scale, drop_scale],
-        [bm["use_packed_partial_mask"], bm["has_full_blocks"], has_dropout, drop_bitpacked, aux_output is not None],
+        [
+            bm["use_packed_partial_mask"],
+            bm["has_full_blocks"],
+            has_dropout,
+            drop_bitpacked,
+            aux_output is not None,
+            short_kv_loop,
+        ],
         list(grid),
     )
 
@@ -1546,6 +1573,7 @@ def flex_attention_bwd_impl(
     NUM_KV_SUB_BLOCKS_VAL = SPARSE_KV_BLOCK_SIZE // BLOCK_N_DQ
     num_q_tiles_dq = triton.cdiv(M, BLOCK_M_DQ)
     grid_dq, num_tasks_dq = _persistent_launch_config(num_q_tiles_dq * Z * Hq)
+    short_kv_loop_dq = _is_short_kv_loop(block_mask, num_q_blocks, dropout)
     _flex_attention_v2_dq_leaf(
         [
             q,
@@ -1617,7 +1645,7 @@ def flex_attention_bwd_impl(
             drop_blocks, drop_threshold,
         ],
         [sm_scale, drop_scale],
-        [bm["use_packed_partial_mask"], bm["has_full_blocks"], has_dropout, drop_bitpacked],
+        [bm["use_packed_partial_mask"], bm["has_full_blocks"], has_dropout, drop_bitpacked, short_kv_loop_dq],
         list(grid_dq),
     )
 
@@ -2575,9 +2603,10 @@ def _flex_attention_v2_forward_leaf(inputs: list[torch.Tensor], outputs: list[to
         AUX_OUT=outputs[2] if flags[4] else outputs[0], WRITE_AUX_OUT=flags[4],
         limit_auto_multi_buffer_buffer='no-limit',
         hfusion_enable_multiple_consumer_fusion=True,
-        intra_cache_num=3,
-        # Legacy compilers corrupt persistent dropout outputs with double buffering.
-        inter_cache_num=_DQ_INTER_CACHE_NUM if flags[2] else 2,
+        # Avoid multi-slot CV pipeline fill/drain overhead on ultra-sparse short KV loops,
+        # and keep legacy compiler single-slot fallback for persistent dropout outputs.
+        intra_cache_num=1 if (len(flags) > 5 and flags[5]) else 3,
+        inter_cache_num=1 if (len(flags) > 5 and flags[5]) else (_DQ_INTER_CACHE_NUM if flags[2] else 2),
         enable_cross_if_fusion=True,
         enable_buffer_insert_optimization=True,
         enable_ub_refine_opt=True
@@ -2667,8 +2696,8 @@ def _flex_attention_v2_dq_leaf(inputs: list[torch.Tensor], outputs: list[torch.T
         hfusion_enable_multiple_consumer_fusion=True,
         enable_select_analysis=False,
         limit_auto_multi_buffer_of_local_buffer='no-l0c',
-        intra_cache_num=1 if flags[2] else _DQ_INTRA_CACHE_NUM,
-        inter_cache_num=_DQ_INTER_CACHE_NUM
+        intra_cache_num=1 if (flags[2] or (len(flags) > 4 and flags[4])) else _DQ_INTRA_CACHE_NUM,
+        inter_cache_num=1 if (len(flags) > 4 and flags[4]) else _DQ_INTER_CACHE_NUM,
     )
 
 @_flex_attention_v2_dq_leaf.register_fake

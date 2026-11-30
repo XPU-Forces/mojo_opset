@@ -230,6 +230,7 @@ def create_block_mask_patched(
     global_per_row_count = torch.zeros(Q_num_blocks, dtype=torch.int32, device=device)
     packed_tiles_list = []
     running_total = 0
+    running_active = 0
     has_full_blocks = False
     for qs_block in range(0, Q_num_blocks, stripe_q_blocks):
         qe_block = min(qs_block + stripe_q_blocks, Q_num_blocks)
@@ -260,6 +261,7 @@ def create_block_mask_patched(
         )
         packed_tiles_list.append(packed_tiles)
         running_total += num_partial
+        running_active += stripe_partial + stripe_full
         del stripe_mask, flags, partial_bool, per_row_count
     if running_total > 0:
         packed_partial_mask = torch.cat(packed_tiles_list, dim=0)
@@ -277,6 +279,7 @@ def create_block_mask_patched(
         KV_BLOCK_SIZE,
     )
     packed_block_mask.has_full_blocks = has_full_blocks
+    packed_block_mask.active_kv_blocks = running_active
     del block_flags, global_per_row_count
     return packed_block_mask
 
