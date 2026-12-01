@@ -577,6 +577,7 @@ operators:
           910b/triton:
             - tests/functions/test_attention.py
       - paths:
+          - mojo_opset/kernels/_philox.py
           - mojo_opset/kernels/npu_a5_triton/_attention_dropout.py
           - mojo_opset/kernels/npu_a5_triton/swa.py
           - mojo_opset/utils/attention_dropout.py
@@ -648,6 +649,7 @@ operators:
           910b/triton:
             - tests/functions/test_attention.py
       - paths:
+          - mojo_opset/kernels/_philox.py
           - mojo_opset/kernels/npu_a5_triton/_attention_dropout.py
           - mojo_opset/kernels/npu_a5_triton/swa.py
           - mojo_opset/utils/attention_dropout.py
@@ -738,6 +740,7 @@ operators:
           910b/triton:
             - tests/functions/test_flex_attention_v2.py
       - paths:
+          - mojo_opset/kernels/_philox.py
           - mojo_opset/kernels/npu_a5_triton/_attention_dropout.py
           - mojo_opset/kernels/npu_a5_triton/flex_attention_v2.py
         jobs:
@@ -2066,6 +2069,7 @@ operators:
             - tests/functions/test_paged_attention.py
             - tests/modules/test_paged_attention.py
       - paths:
+          - mojo_opset/kernels/_philox.py
           - mojo_opset/kernels/npu_a5_triton/_attention_dropout.py
           - mojo_opset/kernels/npu_a5_triton/swa.py
           - mojo_opset/utils/attention_dropout.py
@@ -2286,6 +2290,7 @@ operators:
             - tests/functions/test_paged_attention.py
             - tests/modules/test_paged_attention.py
       - paths:
+          - mojo_opset/kernels/_philox.py
           - mojo_opset/kernels/npu_a5_triton/_attention_dropout.py
           - mojo_opset/kernels/npu_a5_triton/swa.py
           - mojo_opset/utils/attention_dropout.py
@@ -3895,6 +3900,7 @@ operators:
           950/performance:
             - tests/performance/functions/test_attention.py
       - paths:
+          - mojo_opset/kernels/_philox.py
           - mojo_opset/kernels/npu_a5_triton/_attention_dropout.py
           - mojo_opset/kernels/npu_a5_triton/swa.py
           - mojo_opset/utils/attention_dropout.py
@@ -3966,6 +3972,7 @@ operators:
             - tests/functions/test_attention.py
             - tests/modules/test_attention.py
       - paths:
+          - mojo_opset/kernels/_philox.py
           - mojo_opset/kernels/npu_a5_triton/_attention_dropout.py
           - mojo_opset/kernels/npu_a5_triton/swa.py
           - mojo_opset/utils/attention_dropout.py

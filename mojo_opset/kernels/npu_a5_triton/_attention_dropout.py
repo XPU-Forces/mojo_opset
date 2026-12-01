@@ -7,24 +7,14 @@ import triton.language as tl
 
 from typing import Optional
 
-from packaging.version import Version
-
-from mojo_opset.kernels._npu_triton_utils import get_ascend_compiler_version
 from mojo_opset.kernels._npu_triton_utils import get_num_cores
+from mojo_opset.kernels._philox import philox4x32_1d
 from mojo_opset.utils.attention_dropout import SparseDropoutMask
 from mojo_opset.utils.attention_dropout import _CachedLayout
 from mojo_opset.utils.attention_dropout import _dropout_parameters
 from mojo_opset.utils.attention_dropout import _DropoutLayout
 from mojo_opset.utils.attention_dropout import _pack_random_bytes_torch
 
-
-def _use_native_philox():
-    kind, version = get_ascend_compiler_version()
-    minimum = Version("3.6.0.post1" if kind == "internal" else "3.6.0")
-    return version is not None and version >= minimum
-
-
-_NATIVE_PHILOX = tl.constexpr(_use_native_philox())
 
 
 def _build_dkv_split_schedule(backward_rows, groups, cores, chunk_size=None, *, balance_moderate_rows=False):
@@ -235,31 +225,8 @@ def allocate_dropout_mask(q, k, block_mask, dropout_p, *, bitpacked=False, dkv_c
 
 @triton.jit
 def _philox4x32(seed, counters):
-    # Older Triton randint4x selects Philox4x64 for uint64 offsets. Split the
-    # counter explicitly to keep Philox4x32 and its high counter bits on both versions.
-    c0 = counters.to(tl.uint32)
-    c1 = (counters >> 32).to(tl.uint32)
-    zero = tl.full(counters.shape, 0, tl.uint32)
-    if _NATIVE_PHILOX:
-        return tl.philox(seed, c0, c1, zero, zero)
-    else:
-        # Legacy Ascend lowers uint32 umulhi as signed mulhi. Widen only the
-        # high-product calculation; the state and low products remain uint32.
-        c2, c3 = zero, zero
-        seed64 = seed.to(tl.uint64)
-        k0, k1 = seed64.to(tl.uint32), (seed64 >> 32).to(tl.uint32)
-        for _ in tl.static_range(10):
-            old_c0, old_c2 = c0, c2
-            # Mask explicitly: legacy codegen can elide a uint64->uint32->uint64 cast.
-            a = (old_c0.to(tl.uint64) & 0xFFFFFFFF) * 0xD2511F53
-            b = (old_c2.to(tl.uint64) & 0xFFFFFFFF) * 0xCD9E8D57
-            c0 = (b >> 32).to(tl.uint32) ^ c1 ^ k0
-            c2 = (a >> 32).to(tl.uint32) ^ c3 ^ k1
-            c1 = tl.core.mul(old_c2, 0xCD9E8D57, sanitize_overflow=False)
-            c3 = tl.core.mul(old_c0, 0xD2511F53, sanitize_overflow=False)
-            k0 = tl.core.add(k0, 0x9E3779B9, sanitize_overflow=False)
-            k1 = tl.core.add(k1, 0xBB67AE85, sanitize_overflow=False)
-        return c0, c1, c2, c3
+    seed64 = seed.to(tl.uint64)
+    return philox4x32_1d(counters, seed64.to(tl.uint32), (seed64 >> 32).to(tl.uint32))
 
 
 @triton.jit(do_not_specialize=["SEED", "OFFSET", "WORDS"])
@@ -351,12 +318,11 @@ def refill_dropout_mask(dropout, *, generator=None, seed=None, offset=0):
 def _fill_packed_mask(OUT, SEED_PTR, WORDS, THRESHOLD: tl.constexpr):
     k0 = tl.load(SEED_PTR).to(tl.uint32)
     k1 = tl.load(SEED_PTR + 1).to(tl.uint32)
-    seed = k0.to(tl.uint64) | (k1.to(tl.uint64) << 32)
     lanes = tl.arange(0, 2048)
     planes = (lanes % 1024) // 128
     for block in range(tl.program_id(0), tl.cdiv(WORDS, 1024), tl.num_programs(0)):
         counters = block.to(tl.uint64) * 2048 + lanes
-        a, b, c, d = _philox4x32(seed, counters)
+        a, b, c, d = philox4x32_1d(counters, k0, k1)
         pa = tl.sum((_drop_byte_flags(a, THRESHOLD) << planes).reshape(2, 8, 128), 1).reshape(256)
         pb = tl.sum((_drop_byte_flags(b, THRESHOLD) << planes).reshape(2, 8, 128), 1).reshape(256)
         pc = tl.sum((_drop_byte_flags(c, THRESHOLD) << planes).reshape(2, 8, 128), 1).reshape(256)
