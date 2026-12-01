@@ -65,6 +65,7 @@ OPS = {
     "swa_infer": "attention",
     "native_swa_infer": "attention",
     "rope": "rope",
+    "unpack_seq": "unpack_seq",
 }
 
 

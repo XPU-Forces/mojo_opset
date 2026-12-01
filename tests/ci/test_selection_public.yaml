@@ -4376,6 +4376,48 @@ operators:
         jobs:
           950/performance:
             - tests/performance/functions/test_topk.py
+  unpack_seq:
+    rules:
+      - paths:
+          - mojo_opset/functions/unpack_seq.py
+          - mojo_opset/kernels/torch/unpack_seq.py
+        jobs:
+          910b/performance:
+            - tests/performance/functions/test_unpack_seq.py
+          910b/triton:
+            - tests/functions/test_unpack_seq.py
+          950/performance:
+            - tests/performance/functions/test_unpack_seq.py
+          950/triton:
+            - tests/functions/test_unpack_seq.py
+      - paths:
+          - mojo_opset/kernels/npu_a2_triton/unpack_seq.py
+        jobs:
+          910b/performance:
+            - tests/performance/functions/test_unpack_seq.py
+          910b/triton:
+            - tests/functions/test_unpack_seq.py
+      - paths:
+          - mojo_opset/kernels/npu_a5_triton/unpack_seq.py
+        jobs:
+          950/performance:
+            - tests/performance/functions/test_unpack_seq.py
+          950/triton:
+            - tests/functions/test_unpack_seq.py
+      - paths:
+          - tests/functions/test_unpack_seq.py
+        jobs:
+          910b/triton:
+            - tests/functions/test_unpack_seq.py
+          950/triton:
+            - tests/functions/test_unpack_seq.py
+      - paths:
+          - tests/performance/functions/test_unpack_seq.py
+        jobs:
+          910b/performance:
+            - tests/performance/functions/test_unpack_seq.py
+          950/performance:
+            - tests/performance/functions/test_unpack_seq.py
   varlen_fa_infer:
     rules:
       - paths:
