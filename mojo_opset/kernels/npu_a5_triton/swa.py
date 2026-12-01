@@ -17,6 +17,13 @@ from ._attention_dropout import generate_mask
 from ._attention_dropout import mask_row_bytes
 
 
+def _dkdv_cache_config():
+    kind, version = get_ascend_compiler_version()
+    minimum = Version("3.6.0.post1" if kind == "internal" else "3.6.0")
+    # Older/unknown compilers can corrupt dkdv and dropout forward double buffering.
+    return (3, 2) if version is not None and version >= minimum else (1, 1)
+_DKDV_INTRA_CACHE_NUM, _ = _dkdv_cache_config()
+
 def _disable_dq_dynamic_cv_pipeline():
     kind, version = get_ascend_compiler_version()
     return kind == "internal" and version >= Version("3.2.2.post1")
@@ -2752,7 +2759,7 @@ def swa_dkdv(
         hfusion_enable_multiple_consumer_fusion=True,
         unit_flag=unit_flag,
         limit_auto_multi_buffer_of_local_buffer="no-l0c",
-        intra_cache_num=1,
+        intra_cache_num=_DKDV_INTRA_CACHE_NUM,
     )
     return dk, dv
 

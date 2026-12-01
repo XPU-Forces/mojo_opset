@@ -6,10 +6,19 @@ import time
 import triton
 import triton.language as tl
 
+from packaging.version import Version
+from mojo_opset.kernels._npu_triton_utils import get_ascend_compiler_version
 from mojo_opset.kernels._npu_triton_utils import get_num_cores
 from mojo_opset.kernels._npu_triton_utils import is_910
 from mojo_opset.utils.flex_attention_mask import _create_sparse_block_from_block_mask
 
+
+def _dkdv_cache_config():
+    kind, version = get_ascend_compiler_version()
+    minimum = Version("3.6.0.post1" if kind == "internal" else "3.6.0")
+    # Older/unknown compilers can corrupt dkdv and dropout forward double buffering.
+    return (3, 2) if version is not None and version >= minimum else (2, 1)
+_DKDV_INTRA_CACHE_NUM, _DKDV_INTER_CACHE_NUM = _dkdv_cache_config()
 
 TILE_BLOCK_SIZE = 128
 
@@ -2984,8 +2993,8 @@ def _flex_attention_dkdv_leaf(inputs: list[torch.Tensor], outputs: list[torch.Te
         limit_auto_multi_buffer_buffer='no-limit',
         hfusion_enable_multiple_consumer_fusion=True,
         limit_auto_multi_buffer_of_local_buffer='no-l0c',
-        intra_cache_num=2,
-        inter_cache_num=1
+        intra_cache_num=_DKDV_INTRA_CACHE_NUM,
+        inter_cache_num=_DKDV_INTER_CACHE_NUM
     )
 
 @_flex_attention_dkdv_leaf.register_fake
@@ -3078,8 +3087,8 @@ def _flex_attention_dkdv_tasklist_leaf(inputs: list[torch.Tensor], outputs: list
         limit_auto_multi_buffer_buffer='no-limit',
         hfusion_enable_multiple_consumer_fusion=True,
         limit_auto_multi_buffer_of_local_buffer='no-l0c',
-        intra_cache_num=2,
-        inter_cache_num=1
+        intra_cache_num=_DKDV_INTRA_CACHE_NUM,
+        inter_cache_num=_DKDV_INTER_CACHE_NUM
     )
 
 @_flex_attention_dkdv_tasklist_leaf.register_fake
