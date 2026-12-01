@@ -2,10 +2,14 @@
 
 #include <ATen/ATen.h>
 #include <acl/acl.h>
+#include <torch_npu/csrc/framework/OpCommand.h>
 
 #include <cstdint>
+#include <memory>
+#include <optional>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace mojo::native {
@@ -21,6 +25,22 @@ inline void CheckAcl(aclError ret, const char *what) {
     message += recent;
   }
   throw std::runtime_error(message);
+}
+
+template <class Launch>
+inline void submit(const char *name, Launch &&launch) {
+  // Captured tensors/storages stay alive until the handler enqueues device work.
+  // Legacy OpCommand::SetCustomHandler().Run() left completed handlers in the
+  // 4096-slot ring buffer until that slot wrapped around, which previously
+  // required manual payload->reset() inside the callback. OpCommand::RunOpApiV2
+  // fixes this by moving the completed handler out of the ring buffer into
+  // ReleaseQueue for immediate destruction on release_thread, so manual reset
+  // is no longer needed.
+  at_npu::native::OpCommand::RunOpApiV2(
+      name, [launch = std::forward<Launch>(launch)]() mutable -> int {
+        launch();
+        return ACL_SUCCESS;
+      });
 }
 
 // Callers validate that cumulative lengths are contiguous int32 tensors.

@@ -16,24 +16,28 @@ std::tuple<at::Tensor, at::Tensor> SwigluBackward(const at::Tensor &grad, const 
   const auto npu_stream = c10_npu::getCurrentNPUStream(a.get_device());
   const auto stream = npu_stream.stream(false);
   const uint32_t cores = core_counts(a.get_device()).vector;
-  record(a, npu_stream);
-  record(b, npu_stream);
-  record(grad, npu_stream);
   const uint64_t elements = a.numel();
-  submit("mojo_a2_swiglu", [a, b, grad, da, db, elements, stream, cores]() {
-    aclError status;
-    if (a.scalar_type() == at::kBFloat16) {
-      status = aclrtlaunch_mojo_a2_swiglu_backward_bf16(
-          cores, stream, a.data_ptr(), b.data_ptr(), grad.data_ptr(), da.data_ptr(), db.data_ptr(), elements);
-    } else if (a.scalar_type() == at::kFloat) {
-      status = aclrtlaunch_mojo_a2_swiglu_backward_fp32(
-          cores, stream, a.data_ptr(), b.data_ptr(), grad.data_ptr(), da.data_ptr(), db.data_ptr(), elements);
-    } else {
-      status = aclrtlaunch_mojo_a2_swiglu_backward_fp16(
-          cores, stream, a.data_ptr(), b.data_ptr(), grad.data_ptr(), da.data_ptr(), db.data_ptr(), elements);
-    }
-    CheckAcl(status, "A2 SwiGLU");
-  });
+  const auto dtype = a.scalar_type();
+  void *const a_ptr = a.data_ptr();
+  void *const b_ptr = b.data_ptr();
+  void *const grad_ptr = grad.data_ptr();
+  void *const da_ptr = da.data_ptr();
+  void *const db_ptr = db.data_ptr();
+  submit("mojo_a2_swiglu",
+         [a, b, grad, da, db, a_ptr, b_ptr, grad_ptr, da_ptr, db_ptr, dtype, elements, stream, cores]() {
+           aclError status;
+           if (dtype == at::kBFloat16) {
+             status = aclrtlaunch_mojo_a2_swiglu_backward_bf16(cores, stream, a_ptr, b_ptr, grad_ptr, da_ptr, db_ptr,
+                                                               elements);
+           } else if (dtype == at::kFloat) {
+             status = aclrtlaunch_mojo_a2_swiglu_backward_fp32(cores, stream, a_ptr, b_ptr, grad_ptr, da_ptr, db_ptr,
+                                                               elements);
+           } else {
+             status = aclrtlaunch_mojo_a2_swiglu_backward_fp16(cores, stream, a_ptr, b_ptr, grad_ptr, da_ptr, db_ptr,
+                                                               elements);
+           }
+           CheckAcl(status, "A2 SwiGLU");
+         });
   return {da, db};
 }
 } // namespace mojo::native::a2

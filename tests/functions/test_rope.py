@@ -8,6 +8,10 @@ from mojo_opset import preload
 from tests._checks import assert_close
 from tests._checks import assert_repeatable
 from tests._checks import check_dual_reference
+from tests._checks import check_interleaved_streams
+from tests._checks import check_nondefault_stream_lifetime
+from tests._checks import check_queued_storage_resize
+from tests._checks import check_stream_storage_retirement
 from tests._checks import clone_with_grad
 from tests._compile import compile_fullgraph
 
@@ -360,3 +364,31 @@ def test_compiled_layout(accuracy_backend, op, backend):
             torch.testing.assert_close(grad, expected, rtol=2e-2, atol=2e-2)
     finally:
         torch._dynamo.reset()
+
+
+@pytest.mark.api("functions.rope")
+def test_rope_native_queue_and_guard(accuracy_backend, operator_test):
+    implementation, target, device = accuracy_backend
+    if operator_test["rope"] != "native" or not target.startswith("npu.a2"):
+        pytest.skip("A2 native rope queue/guard regression")
+    angles = torch.randn(1, 32, 64, device=device)
+    cos = angles.cos().bfloat16()
+    sin = angles.sin().bfloat16()
+    fn = partial(F.rope, cos=cos, sin=sin, unsqueeze_dim=1, implementation="native")
+    contiguous_inputs = (
+        torch.randn(2, 4, 32, 64, device=device, dtype=torch.bfloat16, requires_grad=True),
+        torch.randn(2, 2, 32, 64, device=device, dtype=torch.bfloat16, requires_grad=True),
+    )
+    alt_inputs = (
+        torch.randn(2, 4, 32, 64, device=device, dtype=torch.bfloat16, requires_grad=True),
+        torch.randn(2, 2, 32, 64, device=device, dtype=torch.bfloat16, requires_grad=True),
+    )
+    noncontiguous_inputs = (
+        torch.randn(2, 32, 4, 64, device=device, dtype=torch.bfloat16).transpose(1, 2).requires_grad_(),
+        torch.randn(2, 32, 2, 64, device=device, dtype=torch.bfloat16).transpose(1, 2).requires_grad_(),
+    )
+    check_nondefault_stream_lifetime(fn, noncontiguous_inputs, backward=True)
+    check_interleaved_streams(fn, contiguous_inputs, alt_inputs, backward=True)
+    check_queued_storage_resize(fn, contiguous_inputs, backward=True)
+    check_stream_storage_retirement(fn, contiguous_inputs, backward=True)
+

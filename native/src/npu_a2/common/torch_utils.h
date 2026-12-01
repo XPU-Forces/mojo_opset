@@ -7,9 +7,7 @@
 #include <cstdint>
 #include <memory>
 #include <optional>
-#include <torch_npu/csrc/core/npu/NPUCachingAllocator.h>
 #include <torch_npu/csrc/core/npu/NPUStream.h>
-#include <torch_npu/csrc/framework/OpCommand.h>
 #include <utility>
 
 namespace mojo::native::a2 {
@@ -33,24 +31,5 @@ inline void tensor(const at::Tensor &value, const char *name) {
   TORCH_CHECK(value.defined() && value.is_privateuseone(), name, " must be an NPU tensor");
   TORCH_CHECK(value.is_contiguous(), name, " must be contiguous");
 }
-inline void record(const at::Tensor &value, c10_npu::NPUStream stream) {
-  if (value.defined() && value.numel())
-    c10_npu::NPUCachingAllocator::recordStream(value.storage().data_ptr(), stream);
-}
-template <class Launch> inline void submit(const char *name, Launch launch) {
-  // Caller captures stream, inputs/outputs and workspaces by value. Tensor
-  // storage is also recorded until the device finishes after queued submission.
-  // The NPU queue may keep a completed handler in its reusable command slot.
-  // Release tensor captures when the handler runs, even if copies of the
-  // handler remain in that slot; allocator recordStream owns the subsequent
-  // device lifetime.
-  auto payload = std::make_shared<std::optional<Launch>>(std::in_place, std::move(launch));
-  at_npu::native::OpCommand::RunOpApiV2(name, [payload]() mutable -> int {
-    TORCH_CHECK(payload->has_value(), "native kernel submission handler executed twice");
-    auto execute = std::move(payload->value());
-    payload->reset();
-    execute();
-    return ACL_SUCCESS;
-  });
-}
+using mojo::native::submit;
 } // namespace mojo::native::a2

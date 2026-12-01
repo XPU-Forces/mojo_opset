@@ -10,6 +10,10 @@ from mojo_opset import preload
 from tests._checks import assert_close
 from tests._checks import assert_repeatable
 from tests._checks import check_dual_reference
+from tests._checks import check_interleaved_streams
+from tests._checks import check_nondefault_stream_lifetime
+from tests._checks import check_queued_storage_resize
+from tests._checks import check_stream_storage_retirement
 from tests._checks import clone_with_grad
 from tests._checks import comparison_dtype
 from tests._compile import compile_fullgraph
@@ -124,3 +128,28 @@ def test_swiglu_compiled_layout(accuracy_backend, backend, scale_dtype):
             torch.testing.assert_close(grad, expected, rtol=2e-2, atol=2e-2)
     finally:
         torch._dynamo.reset()
+
+
+@pytest.mark.api("functions.swiglu")
+def test_swiglu_native_queue_and_guard(accuracy_backend, operator_test):
+    implementation, target, device = accuracy_backend
+    if operator_test["swiglu"] != "native" or not target.startswith("npu.a2"):
+        pytest.skip("A2 native swiglu queue/guard regression")
+    fn = partial(F.swiglu, implementation="native")
+    contiguous_inputs = (
+        torch.randn(64, 128, device=device, dtype=torch.bfloat16, requires_grad=True),
+        torch.randn(64, 128, device=device, dtype=torch.bfloat16, requires_grad=True),
+    )
+    alt_inputs = (
+        torch.randn(64, 128, device=device, dtype=torch.float16, requires_grad=True),
+        torch.randn(64, 128, device=device, dtype=torch.float16, requires_grad=True),
+    )
+    noncontiguous_inputs = (
+        torch.randn(128, 64, device=device, dtype=torch.bfloat16).t().requires_grad_(),
+        torch.randn(128, 64, device=device, dtype=torch.bfloat16).t().requires_grad_(),
+    )
+    check_nondefault_stream_lifetime(fn, noncontiguous_inputs, backward=True)
+    check_interleaved_streams(fn, contiguous_inputs, alt_inputs, backward=True)
+    check_queued_storage_resize(fn, contiguous_inputs, backward=True)
+    check_stream_storage_retirement(fn, contiguous_inputs, backward=True)
+

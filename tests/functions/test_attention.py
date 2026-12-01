@@ -16,6 +16,10 @@ from mojo_opset.functions._dispatch import load_impl
 from tests._checks import assert_close
 from tests._checks import assert_repeatable
 from tests._checks import check_dual_reference
+from tests._checks import check_interleaved_streams
+from tests._checks import check_nondefault_stream_lifetime
+from tests._checks import check_queued_storage_resize
+from tests._checks import check_stream_storage_retirement
 from tests._checks import clone_with_grad
 from tests._compile import compile_fullgraph
 from tests._fixtures import check_swa_case
@@ -932,3 +936,54 @@ def test_flash_attention_runtime_policy(accuracy_backend, operator_test, compile
     finally:
         torch.use_deterministic_algorithms(enabled, warn_only=warn_only)
         torch._dynamo.reset()
+
+
+@pytest.mark.api("functions.flash_attention")
+def test_flash_attention_native_queue_and_guard(accuracy_backend, operator_test):
+    _, target, device = accuracy_backend
+    if operator_test["flash_attention"] != "native" or not target.startswith("npu.a2"):
+        pytest.skip("A2 native flash_attention queue/guard regression")
+    cu = torch.tensor([0, 64, 128], device=device, dtype=torch.int32)
+    fn = lambda q, k, v: F.flash_attention(
+        q, k, v, cu, cu, max_q_len=64, max_k_len=64, causal=True, implementation="native"
+    )
+    contiguous_inputs = _make_attention_inputs(device, torch.bfloat16, 128, 8, 2)
+    alt_inputs = _make_attention_inputs(device, torch.float16, 128, 8, 2)
+    noncontiguous_inputs = tuple(
+        torch.randn(heads, 128, 128, device=device, dtype=torch.bfloat16).transpose(0, 1).requires_grad_()
+        for heads in (8, 2, 2)
+    )
+    check_nondefault_stream_lifetime(fn, noncontiguous_inputs, backward=True)
+    check_interleaved_streams(fn, contiguous_inputs, alt_inputs, backward=True)
+    check_queued_storage_resize(fn, contiguous_inputs, backward=True)
+    check_stream_storage_retirement(fn, contiguous_inputs, backward=True)
+
+
+@pytest.mark.api("functions.swa")
+def test_swa_native_queue_and_guard(accuracy_backend):
+    _, target, device = accuracy_backend
+    selected = check_swa_case(accuracy_backend, dtype=torch.bfloat16, dim=128, interleave=False, output_f32=True)
+    if selected != "native" or not target.startswith("npu.a5"):
+        pytest.skip("A5 native swa queue/guard regression")
+    cu = torch.tensor([0, 64, 128], device=device, dtype=torch.int32)
+    fn = lambda q, k, v: F.swa(
+        q,
+        k,
+        v,
+        cu,
+        cu,
+        is_causal=True,
+        local_window_size=63,
+        global_window_size=4,
+        gqa_interleave=False,
+        output_f32=True,
+        implementation="native",
+    )
+    contiguous_inputs = _make_attention_inputs(device, torch.bfloat16, 128, 8, 1)
+    alt_inputs = _make_attention_inputs(device, torch.bfloat16, 128, 8, 1)
+    # AscendC SWA training requires contiguous q, k, v; Scenario 1 validates internal workspace/dq_accum lifetimes.
+    check_nondefault_stream_lifetime(fn, contiguous_inputs, backward=True)
+    check_interleaved_streams(fn, contiguous_inputs, alt_inputs, backward=True)
+    check_queued_storage_resize(fn, contiguous_inputs, backward=True)
+    check_stream_storage_retirement(fn, contiguous_inputs, backward=True)
+

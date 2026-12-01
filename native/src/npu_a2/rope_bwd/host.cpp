@@ -17,37 +17,34 @@ void RopeBackward(const at::Tensor &input, const at::Tensor &sin, const at::Tens
   const auto stream = npu_stream.stream(false);
   uint32_t cores;
   auto tiling = make_rope_tiling(input, rotary_dim, cores);
-  record(input, npu_stream);
-  record(sin, npu_stream);
-  record(cos, npu_stream);
-  submit("mojo_a2_rope_bwd", [input, sin, cos, tiling, cores, stream]() mutable {
-    if (input.scalar_type() == at::kBFloat16 && sin.scalar_type() == at::kBFloat16) {
-      CheckAcl(aclrtlaunch_mojo_a2_rope_backward_bf16(cores, stream, input.data_ptr(), sin.data_ptr(),
-                                                      cos.data_ptr(), &tiling),
+  const auto in_dtype = input.scalar_type();
+  const auto sin_dtype = sin.scalar_type();
+  void *const in_ptr = input.data_ptr();
+  void *const sin_ptr = sin.data_ptr();
+  void *const cos_ptr = cos.data_ptr();
+  submit("mojo_a2_rope_bwd", [input, sin, cos, in_ptr, sin_ptr, cos_ptr, in_dtype, sin_dtype, tiling, cores, stream]() mutable {
+    if (in_dtype == at::kBFloat16 && sin_dtype == at::kBFloat16) {
+      CheckAcl(aclrtlaunch_mojo_a2_rope_backward_bf16(cores, stream, in_ptr, sin_ptr, cos_ptr, &tiling),
                "A2 rope backward");
       return;
     }
-    if (input.scalar_type() == at::kBFloat16 && sin.scalar_type() == at::kFloat) {
-      CheckAcl(aclrtlaunch_mojo_a2_rope_backward_bf16_fp32_table(cores, stream, input.data_ptr(),
-                                                                 sin.data_ptr(), cos.data_ptr(), &tiling),
+    if (in_dtype == at::kBFloat16 && sin_dtype == at::kFloat) {
+      CheckAcl(aclrtlaunch_mojo_a2_rope_backward_bf16_fp32_table(cores, stream, in_ptr, sin_ptr, cos_ptr, &tiling),
                "A2 rope backward");
       return;
     }
-    if (input.scalar_type() == at::kHalf && sin.scalar_type() == at::kHalf) {
-      CheckAcl(aclrtlaunch_mojo_a2_rope_backward_fp16(cores, stream, input.data_ptr(), sin.data_ptr(),
-                                                      cos.data_ptr(), &tiling),
+    if (in_dtype == at::kHalf && sin_dtype == at::kHalf) {
+      CheckAcl(aclrtlaunch_mojo_a2_rope_backward_fp16(cores, stream, in_ptr, sin_ptr, cos_ptr, &tiling),
                "A2 rope backward");
       return;
     }
-    if (input.scalar_type() == at::kHalf && sin.scalar_type() == at::kFloat) {
-      CheckAcl(aclrtlaunch_mojo_a2_rope_backward_fp16_fp32_table(cores, stream, input.data_ptr(),
-                                                                 sin.data_ptr(), cos.data_ptr(), &tiling),
+    if (in_dtype == at::kHalf && sin_dtype == at::kFloat) {
+      CheckAcl(aclrtlaunch_mojo_a2_rope_backward_fp16_fp32_table(cores, stream, in_ptr, sin_ptr, cos_ptr, &tiling),
                "A2 rope backward");
       return;
     }
-    if (input.scalar_type() == at::kFloat && sin.scalar_type() == at::kFloat) {
-      CheckAcl(aclrtlaunch_mojo_a2_rope_backward_fp32(cores, stream, input.data_ptr(), sin.data_ptr(),
-                                                      cos.data_ptr(), &tiling),
+    if (in_dtype == at::kFloat && sin_dtype == at::kFloat) {
+      CheckAcl(aclrtlaunch_mojo_a2_rope_backward_fp32(cores, stream, in_ptr, sin_ptr, cos_ptr, &tiling),
                "A2 rope backward");
       return;
     }

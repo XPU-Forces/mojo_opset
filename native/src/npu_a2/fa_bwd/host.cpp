@@ -77,8 +77,6 @@ FlashAttentionBackward(const at::Tensor &q, const at::Tensor &k, const at::Tenso
   auto tiling = cpu.to(q.device(), true),
        workspace = at::empty({static_cast<int64_t>(offset)}, q.options().dtype(at::kByte));
   auto dq = at::empty_like(q), dk = at::empty_like(k), dv = at::empty_like(v);
-  for (const auto &x : {q, k, v, dy, mask, out, mx, sm, cuq, cuk, tiling, workspace})
-    record(x, ns);
   // The nonblocking copy records the pinned host buffer; release it on the submitting thread.
   // Keep storage alive without moving Python-owned Tensor metadata to the queue thread.
   const std::array<c10::Storage, 15> keep{

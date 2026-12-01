@@ -127,8 +127,6 @@ FlashAttentionForward(const at::Tensor &q, const at::Tensor &k, const at::Tensor
   auto workspace = at::empty({workspace_size}, q.options().dtype(at::kByte));
   auto output = at::empty_like(q, q.options().dtype(at::kFloat));
   auto mx = at::empty({q.size(0), n1, 8}, q.options().dtype(at::kFloat)), sm = at::empty_like(mx);
-  for (const auto &x : {q, k, v, mask, cuq, cuk, tiling, workspace})
-    record(x, ns);
   // The nonblocking copy records the pinned host buffer; release it on the submitting thread.
   // Keep storage alive without moving Python-owned Tensor metadata to the queue thread.
   const std::array<c10::Storage, 11> keep{

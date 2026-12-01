@@ -1,5 +1,7 @@
 # Native operators
 
+[中文](README.zh-CN.md)
+
 The main package contains Python/Triton code. Separate provider lib packages
 supply native binaries, built under `native/mojo_opset_lib/<provider>/`. C/C++ sources and build recipes live in `native/`.
 Here `<provider>` is an architecture or architecture/SKU path, for example
@@ -9,7 +11,9 @@ wrappers, which lazily load the matching extension; users do not import these
 extensions directly. A5 host functions are registered as C++ operators and
 called through `torch.ops`, including VWN, SWA and LightningIndexer. The
 extension module itself only loads registrations. PyTorch releases the GIL
-when entering these C++ operators; the host's NPU queue submission is unchanged.
+when entering these C++ operators; host launchers submit kernels to the NPU task
+queue via `mojo::native::submit`, extracting raw pointers before enqueueing and
+capturing tensors by value without redundant `recordStream` calls.
 
 ```text
 native/
@@ -39,12 +43,21 @@ For a new operator on an existing architecture, add
 - `kernel/`: device implementation and private headers.
 - `host.h`: declaration of the C++ host function.
 - `host.cpp`: validate dtype/device/layout/options, allocate outputs/workspace,
-  obtain the input device's current stream, and launch the selected kernel.
+  obtain the input device's current stream, extract raw tensor pointers before
+  enqueueing, and submit the selected kernel via `mojo::native::submit`.
 - `CMakeLists.txt`: kernel targets, specializations and extension linkage.
 
 Do not introduce a separate Python module entry for each operator. C++ names
 and signatures may differ across architectures; Python wrappers must align
 the public contract. Reuse `common/npu.h` only for genuinely shared NPU helpers.
+
+In `host.cpp`, current-stream compute operators must extract `data_ptr()` on the
+submitting thread before calling `mojo::native::submit` (preventing FSDP
+`untyped_storage().resize_(0)` from zeroing aliased storage pointers before the
+worker thread runs), capture all participating `at::Tensor` objects (inputs,
+outputs, internal `.contiguous()` / `.to(...)` temporaries, and workspace) plus
+`aclrtStream` by value in the callback, and omit `NPUCachingAllocator::recordStream`
+so freed blocks can be reused immediately on the same stream.
 
 An operator's `CMakeLists.txt` typically contains:
 

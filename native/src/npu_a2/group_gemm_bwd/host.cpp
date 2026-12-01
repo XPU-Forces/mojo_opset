@@ -15,23 +15,25 @@ at::Tensor GroupGemmWgrad(const at::Tensor &x, const at::Tensor &w, const at::Te
   const auto stream = ns.stream(false);
   const auto cores = core_counts(x.get_device()).cube;
   auto tiling = make_group_tiling(m, n, k, counts.numel(), x.scalar_type(), true, cores);
-  for (const auto &t : {x, w, counts, out})
-    record(t, ns);
-  submit("mojo_a2_group_wgrad", [x, w, counts, out, tiling, cores, stream]() mutable {
-    if (x.scalar_type() == at::kBFloat16) {
-      CheckAcl(aclrtlaunch_mojo_a2_group_wgrad_bf16(cores, stream, x.data_ptr(), w.data_ptr(),
-                                                    counts.data_ptr(), out.data_ptr(), &tiling),
-               "A2 grouped matmul launch");
-      return;
-    }
-    if (x.scalar_type() == at::kHalf) {
-      CheckAcl(aclrtlaunch_mojo_a2_group_wgrad_fp16(cores, stream, x.data_ptr(), w.data_ptr(),
-                                                    counts.data_ptr(), out.data_ptr(), &tiling),
-               "A2 grouped matmul launch");
-      return;
-    }
-    TORCH_CHECK(false, "unsupported grouped matmul specialization");
-  });
+  const auto dtype = x.scalar_type();
+  void *const x_ptr = x.data_ptr();
+  void *const w_ptr = w.data_ptr();
+  void *const counts_ptr = counts.data_ptr();
+  void *const out_ptr = out.data_ptr();
+  submit("mojo_a2_group_wgrad",
+         [x, w, counts, out, x_ptr, w_ptr, counts_ptr, out_ptr, dtype, tiling, cores, stream]() mutable {
+           if (dtype == at::kBFloat16) {
+             CheckAcl(aclrtlaunch_mojo_a2_group_wgrad_bf16(cores, stream, x_ptr, w_ptr, counts_ptr, out_ptr, &tiling),
+                      "A2 grouped matmul launch");
+             return;
+           }
+           if (dtype == at::kHalf) {
+             CheckAcl(aclrtlaunch_mojo_a2_group_wgrad_fp16(cores, stream, x_ptr, w_ptr, counts_ptr, out_ptr, &tiling),
+                      "A2 grouped matmul launch");
+             return;
+           }
+           TORCH_CHECK(false, "unsupported grouped matmul specialization");
+         });
   return out;
 }
 } // namespace mojo::native::a2

@@ -14,20 +14,22 @@ at::Tensor SwigluForward(const at::Tensor &a, const at::Tensor &b) {
   const auto npu_stream = c10_npu::getCurrentNPUStream(a.get_device());
   const auto stream = npu_stream.stream(false);
   const uint32_t cores = core_counts(a.get_device()).vector;
-  record(a, npu_stream);
-  record(b, npu_stream);
   const uint64_t elements = a.numel();
-  submit("mojo_a2_swiglu", [a, b, output, elements, stream, cores]() {
+  const auto dtype = a.scalar_type();
+  void *const a_ptr = a.data_ptr();
+  void *const b_ptr = b.data_ptr();
+  void *const out_ptr = output.data_ptr();
+  submit("mojo_a2_swiglu", [a, b, output, a_ptr, b_ptr, out_ptr, dtype, elements, stream, cores]() {
     aclError status;
-    if (a.scalar_type() == at::kBFloat16) {
-      status = aclrtlaunch_mojo_a2_swiglu_forward_bf16(cores, stream, a.data_ptr(), b.data_ptr(), nullptr,
-                                                       output.data_ptr(), nullptr, elements);
-    } else if (a.scalar_type() == at::kFloat) {
-      status = aclrtlaunch_mojo_a2_swiglu_forward_fp32(cores, stream, a.data_ptr(), b.data_ptr(), nullptr,
-                                                       output.data_ptr(), nullptr, elements);
+    if (dtype == at::kBFloat16) {
+      status = aclrtlaunch_mojo_a2_swiglu_forward_bf16(cores, stream, a_ptr, b_ptr, nullptr,
+                                                       out_ptr, nullptr, elements);
+    } else if (dtype == at::kFloat) {
+      status = aclrtlaunch_mojo_a2_swiglu_forward_fp32(cores, stream, a_ptr, b_ptr, nullptr,
+                                                       out_ptr, nullptr, elements);
     } else {
-      status = aclrtlaunch_mojo_a2_swiglu_forward_fp16(cores, stream, a.data_ptr(), b.data_ptr(), nullptr,
-                                                       output.data_ptr(), nullptr, elements);
+      status = aclrtlaunch_mojo_a2_swiglu_forward_fp16(cores, stream, a_ptr, b_ptr, nullptr,
+                                                       out_ptr, nullptr, elements);
     }
     CheckAcl(status, "A2 SwiGLU");
   });

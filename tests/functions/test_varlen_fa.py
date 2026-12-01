@@ -8,6 +8,10 @@ from mojo_opset import functions as F
 from mojo_opset import preload
 from tests._checks import assert_close
 from tests._checks import assert_dual_close
+from tests._checks import check_interleaved_streams
+from tests._checks import check_nondefault_stream_lifetime
+from tests._checks import check_queued_storage_resize
+from tests._checks import check_stream_storage_retirement
 from tests._compile import compile_fullgraph
 
 VARLEN_FA_CASES = [
@@ -148,3 +152,19 @@ def test_varlen_fa_infer_schema_and_compiled_leaf(accuracy_backend):
         assert any("mojo_npu_native_a2.varlen_fa_infer" in str(node.target) for node in graphs[0].graph.nodes)
     finally:
         torch._dynamo.reset()
+
+
+@pytest.mark.api("functions.varlen_fa_infer")
+def test_varlen_fa_native_queue_and_guard(accuracy_backend, operator_test):
+    _, target, device = accuracy_backend
+    if operator_test["varlen_fa_infer"] != "native" or not target.startswith("npu.a2"):
+        pytest.skip("A2 native varlen_fa_infer queue/guard regression")
+    inputs_a = make_varlen_fa_inputs(device, torch.bfloat16, ([64, 64], [64, 64]), (8, 2))
+    inputs_b = make_varlen_fa_inputs(device, torch.float16, ([64, 64], [64, 64]), (8, 2))
+    fn = lambda q, k, v, cq, ck: F.varlen_fa_infer(q, k, v, cq, ck, is_causal=True, implementation="native")
+    # varlen_fa_infer requires contiguous q, k, v; Scenario 1 validates internal workspace/softmax buffers.
+    check_nondefault_stream_lifetime(fn, inputs_a)
+    check_interleaved_streams(fn, inputs_a, inputs_b)
+    check_queued_storage_resize(fn, inputs_a)
+    check_stream_storage_retirement(fn, inputs_a)
+

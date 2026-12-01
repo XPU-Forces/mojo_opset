@@ -12,6 +12,7 @@
 #include "varlen_fa_tiling.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -253,7 +254,7 @@ at::Tensor LaunchVarlenFaCurrentStream(const at::Tensor &query, const at::Tensor
   auto workspace = at::empty({static_cast<int64_t>(workspace_bytes)}, byte_options);
   auto tiling = at::empty({static_cast<int64_t>(sizeof(host_tiling))}, byte_options);
 
-  auto stream = c10_npu::getCurrentNPUStream().stream(false);
+  auto stream = c10_npu::getCurrentNPUStream(query.device().index()).stream(false);
   if (needs_device_mask && !use_template_mask) {
     CheckAcl(aclrtMemcpy(mask.data_ptr(), mask_bytes, host_mask.data(), mask_bytes, ACL_MEMCPY_HOST_TO_DEVICE),
              "copy mask");
@@ -264,32 +265,34 @@ at::Tensor LaunchVarlenFaCurrentStream(const at::Tensor &query, const at::Tensor
                        ACL_MEMCPY_HOST_TO_DEVICE),
            "copy tiling");
 
-  if (query.scalar_type() == at::kHalf) {
-    if (is_causal) {
-      CheckAcl(ACLRT_LAUNCH_KERNEL(varlen_fa_fp16)(block_dim, stream, query.data_ptr(), key.data_ptr(),
-                                                   value.data_ptr(), mask.data_ptr(), cu_q.data_ptr(), cu_k.data_ptr(),
-                                                   output.data_ptr(), workspace.data_ptr(), tiling.data_ptr()),
-               "launch varlen_fa_fp16");
+  const std::array<at::Tensor, 9> keep{query, key, value, mask, cu_q, cu_k, output, workspace, tiling};
+  const std::array<void *, 9> args{query.data_ptr(),  key.data_ptr(),       value.data_ptr(),
+                                   mask.data_ptr(),   cu_q.data_ptr(),      cu_k.data_ptr(),
+                                   output.data_ptr(), workspace.data_ptr(), tiling.data_ptr()};
+  const bool fp16 = query.scalar_type() == at::kHalf;
+  submit("mojo_a2_varlen_fa", [keep, args, block_dim, stream, fp16, is_causal]() {
+    if (fp16) {
+      if (is_causal) {
+        CheckAcl(ACLRT_LAUNCH_KERNEL(varlen_fa_fp16)(block_dim, stream, args[0], args[1], args[2], args[3], args[4],
+                                                     args[5], args[6], args[7], args[8]),
+                 "launch varlen_fa_fp16");
+      } else {
+        CheckAcl(ACLRT_LAUNCH_KERNEL(varlen_fa_full_fp16)(block_dim, stream, args[0], args[1], args[2], args[3],
+                                                          args[4], args[5], args[6], args[7], args[8]),
+                 "launch varlen_fa_full_fp16");
+      }
     } else {
-      CheckAcl(ACLRT_LAUNCH_KERNEL(varlen_fa_full_fp16)(block_dim, stream, query.data_ptr(), key.data_ptr(),
-                                                        value.data_ptr(), mask.data_ptr(), cu_q.data_ptr(),
-                                                        cu_k.data_ptr(), output.data_ptr(), workspace.data_ptr(),
-                                                        tiling.data_ptr()),
-               "launch varlen_fa_full_fp16");
+      if (is_causal) {
+        CheckAcl(ACLRT_LAUNCH_KERNEL(varlen_fa)(block_dim, stream, args[0], args[1], args[2], args[3], args[4], args[5],
+                                                args[6], args[7], args[8]),
+                 "launch varlen_fa");
+      } else {
+        CheckAcl(ACLRT_LAUNCH_KERNEL(varlen_fa_full)(block_dim, stream, args[0], args[1], args[2], args[3], args[4],
+                                                     args[5], args[6], args[7], args[8]),
+                 "launch varlen_fa_full");
+      }
     }
-  } else {
-    if (is_causal) {
-      CheckAcl(ACLRT_LAUNCH_KERNEL(varlen_fa)(block_dim, stream, query.data_ptr(), key.data_ptr(), value.data_ptr(),
-                                              mask.data_ptr(), cu_q.data_ptr(), cu_k.data_ptr(), output.data_ptr(),
-                                              workspace.data_ptr(), tiling.data_ptr()),
-               "launch varlen_fa");
-    } else {
-      CheckAcl(ACLRT_LAUNCH_KERNEL(varlen_fa_full)(block_dim, stream, query.data_ptr(), key.data_ptr(),
-                                                   value.data_ptr(), mask.data_ptr(), cu_q.data_ptr(), cu_k.data_ptr(),
-                                                   output.data_ptr(), workspace.data_ptr(), tiling.data_ptr()),
-               "launch varlen_fa_full");
-    }
-  }
+  });
   return output;
 }
 

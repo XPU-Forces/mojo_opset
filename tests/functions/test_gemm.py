@@ -9,6 +9,10 @@ from tests._checks import assert_close
 from tests._checks import assert_dual_close
 from tests._checks import assert_repeatable
 from tests._checks import check_dual_reference
+from tests._checks import check_interleaved_streams
+from tests._checks import check_nondefault_stream_lifetime
+from tests._checks import check_queued_storage_resize
+from tests._checks import check_stream_storage_retirement
 from tests._checks import is_device_ref
 from tests._compile import compile_fullgraph
 
@@ -311,3 +315,28 @@ def test_quant_batch_gemm_reduce_sum_accuracy(accuracy_backend, case):
         torch.bmm(x.cpu().float(), w_cpu.float()) * s1.cpu().float()[:, :, None] * s2.cpu().float()[None, None, :]
     ).sum(dim=0)
     assert_dual_close(actual, baseline, golden, torch.bfloat16, allow_fp32_golden=True)
+
+
+@pytest.mark.api("functions.group_gemm")
+def test_group_gemm_native_queue_and_guard(accuracy_backend, operator_test):
+    impl, target, device = accuracy_backend
+    if operator_test["group_gemm"] != "native" or not target.startswith("npu.a2"):
+        pytest.skip("A2 native group_gemm queue/guard regression")
+    counts = torch.tensor([64, 64], device=device, dtype=torch.int32)
+    fn = partial(F.group_gemm, group_list=counts, trans_weight=False, implementation="native")
+    contiguous_inputs = (
+        torch.randn(128, 256, device=device, dtype=torch.bfloat16, requires_grad=True),
+        torch.randn(2, 256, 128, device=device, dtype=torch.bfloat16, requires_grad=True),
+    )
+    alt_inputs = (
+        torch.randn(128, 256, device=device, dtype=torch.float16, requires_grad=True),
+        torch.randn(2, 256, 128, device=device, dtype=torch.float16, requires_grad=True),
+    )
+    noncontiguous_inputs = (
+        torch.randn(256, 128, device=device, dtype=torch.bfloat16).t().requires_grad_(),
+        torch.randn(2, 256, 128, device=device, dtype=torch.bfloat16, requires_grad=True),
+    )
+    check_nondefault_stream_lifetime(fn, noncontiguous_inputs, backward=True)
+    check_interleaved_streams(fn, contiguous_inputs, alt_inputs, backward=True)
+    check_queued_storage_resize(fn, contiguous_inputs, backward=True)
+    check_stream_storage_retirement(fn, contiguous_inputs, backward=True)

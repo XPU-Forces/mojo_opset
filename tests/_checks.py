@@ -831,3 +831,228 @@ def assert_repeatable(function, inputs, *, parameters=(), backward=True):
             first_outputs, first_grads = frozen_output, frozen_grads
         else:
             assert_bitwise_equal(frozen_grads, first_grads, phase="backward")
+
+
+def _clone_preserving_layout(tensor, device, requires_grad=False):
+    if not isinstance(tensor, torch.Tensor):
+        return tensor
+    src = tensor.detach()
+    if src.is_contiguous():
+        out = src.to(device=device, copy=True)
+    else:
+        out = torch.empty_strided(src.shape, src.stride(), dtype=src.dtype, device=device)
+        out.copy_(src.to(device=device))
+    return out.requires_grad_(requires_grad)
+
+
+def _invoke_with_optional_backward(function, inputs, *, backward=False, upstream_seeds=None):
+    output = function(*inputs)
+    leaves, _ = tree_flatten(output)
+    tensor_outputs = tuple(t for t in leaves if isinstance(t, torch.Tensor))
+    if not backward:
+        return tensor_outputs, tensor_outputs
+    grad_inputs = tuple(t for t in inputs if isinstance(t, torch.Tensor) and t.requires_grad)
+    diff_outputs = tuple(t for t in tensor_outputs if t.requires_grad)
+    if upstream_seeds is None:
+        upstream = tuple(torch.full_like(t, 0.125) for t in diff_outputs)
+    else:
+        upstream = tuple(s.to(device=t.device, dtype=t.dtype, copy=True) for s, t in zip(upstream_seeds, diff_outputs))
+    grads = torch.autograd.grad(diff_outputs, grad_inputs, grad_outputs=upstream)
+    grad_tensors = tuple(g for g in grads if isinstance(g, torch.Tensor))
+    return (*tensor_outputs, *grad_tensors, *upstream), (*tensor_outputs, *grad_tensors)
+
+
+def check_nondefault_stream_lifetime(function, inputs, *, backward=False):
+    """Scenario 1: verify non-default stream execution and internal temporary/workspace tensor lifetime."""
+    device = next(t.device for t in inputs if isinstance(t, torch.Tensor))
+    grad_flags = tuple(isinstance(t, torch.Tensor) and t.requires_grad for t in inputs)
+    seeds = tuple(_clone_preserving_layout(t, "cpu", False) for t in inputs)
+
+    warm_inputs = tuple(_clone_preserving_layout(s, device, req) for s, req in zip(seeds, grad_flags))
+    _, ref_outputs = _invoke_with_optional_backward(function, warm_inputs, backward=backward)
+    expected = tuple(t.detach().cpu().clone() for t in ref_outputs)
+    del warm_inputs, ref_outputs
+    torch.npu.synchronize()
+
+    stream = torch.npu.Stream(device=device)
+    stream.wait_stream(torch.npu.current_stream(device))
+    with torch.npu.stream(stream):
+        live_inputs = tuple(_clone_preserving_layout(s, device, req) for s, req in zip(seeds, grad_flags))
+        specs = [(t.shape, t.dtype) for t in live_inputs if isinstance(t, torch.Tensor) and t.numel() > 0]
+        _, actual_outputs = _invoke_with_optional_backward(function, live_inputs, backward=backward)
+        actual = tuple(t.detach().clone() for t in actual_outputs)
+        del live_inputs, actual_outputs
+        # Poison same-shape contiguous and FP32 buffers on the same stream before synchronize()
+        # so any uncaptured .contiguous()/.to(kFloat)/workspace temporary gets overwritten.
+        poison = []
+        for shape, dtype in specs:
+            fill_val = float("nan") if dtype.is_floating_point else -127
+            poison.append(torch.full(shape, fill_val, device=device, dtype=dtype))
+            if dtype != torch.float32:
+                poison.append(torch.full(shape, float("nan"), device=device, dtype=torch.float32))
+    stream.synchronize()
+    del poison
+    assert_bitwise_equal(tuple(t.cpu() for t in actual), expected, phase="nondefault_stream_lifetime")
+
+
+def check_interleaved_streams(function, inputs_a, inputs_b=None, *, backward=False, iterations=6):
+    """Scenario 2: verify stream capture isolation across interleaved non-default streams."""
+    if inputs_b is None:
+        inputs_b = inputs_a
+    device = next(t.device for t in inputs_a if isinstance(t, torch.Tensor))
+    cases_seeds = [
+        tuple(_clone_preserving_layout(t, "cpu", False) for t in case) for case in (inputs_a, inputs_b)
+    ]
+    cases_grads = [
+        tuple(isinstance(t, torch.Tensor) and t.requires_grad for t in case) for case in (inputs_a, inputs_b)
+    ]
+
+    expected = []
+    for seeds, grads in zip(cases_seeds, cases_grads):
+        live = tuple(_clone_preserving_layout(s, device, req) for s, req in zip(seeds, grads))
+        _, outs = _invoke_with_optional_backward(function, live, backward=backward)
+        torch.npu.synchronize()
+        expected.append(tuple(t.detach().cpu().clone() for t in outs))
+        del live, outs
+
+    streams = [torch.npu.Stream(device=device), torch.npu.Stream(device=device)]
+    current = torch.npu.current_stream(device)
+    for s in streams:
+        s.wait_stream(current)
+    results = []
+    for iteration in range(iterations):
+        i = iteration % 2
+        with torch.npu.stream(streams[i]):
+            live = tuple(
+                _clone_preserving_layout(s, device, req) for s, req in zip(cases_seeds[i], cases_grads[i])
+            )
+            _, outs = _invoke_with_optional_backward(function, live, backward=backward)
+            results.append((i, tuple(t.detach().clone() for t in outs)))
+            del live, outs
+    for s in streams:
+        s.synchronize()
+    for i, outs in results:
+        assert_bitwise_equal(tuple(t.cpu() for t in outs), expected[i], phase=f"interleaved_stream[{i}]")
+
+
+def check_queued_storage_resize(function, inputs, *, backward=False, nondefault_stream=True):
+    """Scenario 3: verify FSDP untyped_storage().resize_(0) immediately after async enqueue does not pass nullptr."""
+    device = next(t.device for t in inputs if isinstance(t, torch.Tensor))
+    grad_flags = tuple(isinstance(t, torch.Tensor) and t.requires_grad for t in inputs)
+    seeds = tuple(t.detach().contiguous().cpu().clone() if isinstance(t, torch.Tensor) else t for t in inputs)
+    delay_a = torch.ones((2048, 2048), device=device, dtype=torch.bfloat16)
+    delay_b = torch.ones_like(delay_a)
+    delay_out = torch.empty_like(delay_a)
+    torch.npu.synchronize()
+
+    def run(release):
+        live = tuple(
+            s.to(device=device, copy=True).requires_grad_(req) if isinstance(s, torch.Tensor) else s
+            for s, req in zip(seeds, grad_flags)
+        )
+        if release:
+            for _ in range(16):
+                torch.mm(delay_a, delay_b, out=delay_out)
+        all_tensors, outs = _invoke_with_optional_backward(function, live, backward=backward)
+        snapshots = tuple(t.detach().clone() for t in outs)
+        if release:
+            for value in live:
+                if isinstance(value, torch.Tensor) and value.numel() > 0:
+                    value.untyped_storage().resize_(0)
+            for _ in range(4):
+                for s in seeds:
+                    if isinstance(s, torch.Tensor) and s.numel() > 0:
+                        torch.empty(s.shape, dtype=s.dtype, device=device).fill_(37)
+        del live, all_tensors, outs
+        return snapshots
+
+    expected = tuple(t.cpu() for t in run(release=False))
+    torch.npu.synchronize()
+    stream = torch.npu.Stream(device=device) if nondefault_stream else torch.npu.current_stream(device)
+    stream.wait_stream(torch.npu.current_stream(device))
+    with torch.npu.stream(stream):
+        actual = run(release=True)
+    stream.synchronize()
+    assert_bitwise_equal(tuple(t.cpu() for t in actual), expected, phase="queued_storage_resize")
+
+
+def check_stream_storage_retirement(function, inputs, *, backward=False, handoff="same"):
+    """Scenario 4: verify removing recordStream leaves zero pending-free bytes and reuses freed storage immediately."""
+    import time
+
+    device = next(t.device for t in inputs if isinstance(t, torch.Tensor))
+    grad_flags = tuple(isinstance(t, torch.Tensor) and t.requires_grad for t in inputs)
+    seeds = tuple(_clone_preserving_layout(t, "cpu", False) for t in inputs)
+
+    warm_inputs = tuple(_clone_preserving_layout(s, device, req) for s, req in zip(seeds, grad_flags))
+    _, warm_outs = _invoke_with_optional_backward(function, warm_inputs, backward=backward)
+    torch.npu.synchronize()
+    expected = tuple(t.detach().cpu().clone() for t in warm_outs)
+    saved_outputs = tuple(torch.empty_like(t, device=device) for t in warm_outs)
+    del warm_inputs, warm_outs
+
+    left = torch.ones((2048, 2048), device=device, dtype=torch.bfloat16)
+    right = torch.ones_like(left)
+    tail_out = torch.empty_like(left)
+    torch.mm(left, right, out=tail_out)
+    torch.npu.synchronize()
+    torch.npu.empty_cache()
+
+    consumer = torch.npu.current_stream(device)
+    producer = consumer if handoff == "same" else torch.npu.Stream(device=device)
+    producer.wait_stream(consumer)
+    base_stats = torch.npu.memory_stats(device)
+    base_allocated = base_stats["allocated_bytes.all.current"]
+    base_pending = base_stats["active_bytes.all.current"] - base_allocated
+
+    with torch.npu.stream(producer):
+        live_inputs = tuple(_clone_preserving_layout(s, device, req) for s, req in zip(seeds, grad_flags))
+        tensor_inputs = [t for t in live_inputs if isinstance(t, torch.Tensor) and t.numel() > 0]
+        input_specs = [(t.untyped_storage().nbytes(), t.dtype) for t in tensor_inputs]
+        old_ptrs = {t.untyped_storage().data_ptr() for t in tensor_inputs}
+
+    consumer.wait_stream(producer)
+    with torch.npu.stream(consumer):
+        all_tensors, result_tensors = _invoke_with_optional_backward(function, live_inputs, backward=backward)
+        output_specs = [(t.untyped_storage().nbytes(), t.dtype) for t in all_tensors if t.numel() > 0]
+        old_ptrs.update(t.untyped_storage().data_ptr() for t in all_tensors if t.numel() > 0)
+        for dst, src in zip(saved_outputs, result_tensors):
+            dst.copy_(src.detach())
+        for _ in range(32):
+            torch.mm(left, right, out=tail_out)
+
+    producer.wait_stream(consumer)
+    del live_inputs, tensor_inputs, all_tensors, result_tensors
+
+    # Wait briefly for the background OpCommand queue thread to run payload->reset()
+    # while the NPU hardware is still executing the 32 trailing 2048x2048 GEMMs.
+    deadline = time.perf_counter() + 0.05
+    while torch.npu.memory_stats(device)["allocated_bytes.all.current"] > base_allocated:
+        if time.perf_counter() >= deadline:
+            break
+        time.sleep(0.0002)
+
+    specs = input_specs + output_specs
+    with torch.npu.stream(producer):
+        input_replacements = [
+            torch.zeros(nbytes // dtype.itemsize, device=device, dtype=dtype) for nbytes, dtype in input_specs
+        ]
+    with torch.npu.stream(consumer):
+        # Allocate a small batch matching input/output block sizes so that even if the operator
+        # freed internal workspace blocks of the same size bin, LIFO freelist pops reach old_ptrs.
+        output_replacements = [
+            torch.zeros(nbytes // dtype.itemsize, device=device, dtype=dtype)
+            for _ in range(4)
+            for nbytes, dtype in specs
+        ]
+    stats = torch.npu.memory_stats(device)
+    pending_bytes = stats["active_bytes.all.current"] - stats["allocated_bytes.all.current"]
+    assert pending_bytes <= base_pending, f"unexpected pending-free bytes ({pending_bytes - base_pending}) for handoff={handoff}"
+    new_ptrs = {
+        t.untyped_storage().data_ptr() for t in (*input_replacements, *output_replacements) if t.numel() > 0
+    }
+    assert old_ptrs & new_ptrs, "expected freed storage to be reusable immediately"
+    torch.npu.synchronize()
+    del input_replacements, output_replacements
+    assert_bitwise_equal(tuple(t.cpu() for t in saved_outputs), expected, phase="stream_storage_retirement")
+
