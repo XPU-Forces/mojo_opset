@@ -254,9 +254,7 @@ def test_residual_add_normalization_infer_accuracy(accuracy_backend, op, norm_po
 @pytest.mark.parametrize("norm_pos", ["pre", "post"])
 @pytest.mark.parametrize("shape", [(1, 256), (128, 128), (256, 2048), (3, 2050)])
 def test_residual_add_layer_norm_infer_fp32_low_variance(accuracy_backend, norm_pos, shape):
-    implementation, target, device = accuracy_backend
-    if implementation not in (None, "triton") or not target.startswith(("npu.a2", "npu.a5")):
-        pytest.skip("A2/A5 Triton residual LayerNorm precision regression")
+    implementation, _, device = accuracy_backend
 
     rows, cols = shape
     dtype = torch.float32
@@ -271,7 +269,7 @@ def test_residual_add_layer_norm_infer_fp32_low_variance(accuracy_backend, norm_
     # The residual sum alternates between 64 - delta and 64 + delta.
     expected = (offsets / (delta**2 + eps) ** 0.5).expand_as(x)
     actual, second = F.residual_add_layer_norm_infer(
-        x, residual, weight, bias, eps=eps, norm_pos=norm_pos, implementation="triton"
+        x, residual, weight, bias, eps=eps, norm_pos=norm_pos, implementation=implementation
     )
     assert_close(actual, expected, dtype)
     assert_close(second, (64.0 + offsets).expand_as(x) if norm_pos == "pre" else actual, rtol=0, atol=0)
@@ -282,9 +280,7 @@ def test_residual_add_layer_norm_infer_fp32_low_variance(accuracy_backend, norm_
 @pytest.mark.parametrize("norm_pos", ["pre", "post"])
 @pytest.mark.parametrize("shape,sign", [((2, 256), 1), ((3, 513), -1), ((3, 2051), 1), ((5, 4099), -1)])
 def test_residual_add_layer_norm_infer_bf16_rounding(accuracy_backend, norm_pos, shape, sign):
-    implementation, target, device = accuracy_backend
-    if implementation not in (None, "triton") or not target.startswith(("npu.a2", "npu.a5")):
-        pytest.skip("A2/A5 Triton residual LayerNorm precision regression")
+    implementation, _, device = accuracy_backend
 
     rows, cols = shape
     dtype = torch.bfloat16
@@ -297,7 +293,7 @@ def test_residual_add_layer_norm_infer_bf16_rounding(accuracy_backend, norm_pos,
     bias = x.new_zeros(cols)
 
     actual, second = F.residual_add_layer_norm_infer(
-        x, residual, weight, bias, eps=eps, norm_pos=norm_pos, implementation="triton"
+        x, residual, weight, bias, eps=eps, norm_pos=norm_pos, implementation=implementation
     )
     expected, _ = F.residual_add_layer_norm_infer(
         x, residual, weight, bias, eps=eps, norm_pos=norm_pos, implementation="torch"
