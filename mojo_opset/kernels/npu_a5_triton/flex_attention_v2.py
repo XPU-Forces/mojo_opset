@@ -18,14 +18,14 @@ from mojo_opset.utils.target import get_torch_device as _get_torch_device
 TILE_BLOCK_SIZE = 128
 
 
-def _dq_cache_config():
-    kind, version = get_ascend_compiler_version()
-    minimum = Version("3.6.0.post1" if kind == "internal" else "3.6.0")
+def _use_default_cv_cache():
+    _, version = get_ascend_compiler_version()
     # Older/unknown compilers can corrupt dQ and dropout forward double buffering.
-    return (3, 2) if version is not None and version >= minimum else (1, 1)
+    return version is not None and version >= Version("3.6.0")
 
 
-_DQ_INTRA_CACHE_NUM, _DQ_INTER_CACHE_NUM = _dq_cache_config()
+_USE_DEFAULT_CV_CACHE = _use_default_cv_cache()
+_DQ_INTRA_CACHE_NUM, _DQ_INTER_CACHE_NUM = (3, 2) if _USE_DEFAULT_CV_CACHE else (1, 1)
 
 
 def _dkdv_config(head_dim, value_dim, has_dropout):
@@ -2605,8 +2605,15 @@ def _flex_attention_v2_forward_leaf(inputs: list[torch.Tensor], outputs: list[to
         hfusion_enable_multiple_consumer_fusion=True,
         # Avoid multi-slot CV pipeline fill/drain overhead on ultra-sparse short KV loops,
         # and keep legacy compiler single-slot fallback for persistent dropout outputs.
-        intra_cache_num=1 if (len(flags) > 5 and flags[5]) else 3,
-        inter_cache_num=1 if (len(flags) > 5 and flags[5]) else (_DQ_INTER_CACHE_NUM if flags[2] else 2),
+        **(
+            {"intra_cache_num": 1, "inter_cache_num": 1}
+            if (len(flags) > 5 and flags[5])
+            else (
+                {}
+                if _USE_DEFAULT_CV_CACHE
+                else {"intra_cache_num": 3, "inter_cache_num": _DQ_INTER_CACHE_NUM if flags[2] else 2}
+            )
+        ),
         enable_cross_if_fusion=True,
         enable_buffer_insert_optimization=True,
         enable_ub_refine_opt=True
@@ -2696,8 +2703,18 @@ def _flex_attention_v2_dq_leaf(inputs: list[torch.Tensor], outputs: list[torch.T
         hfusion_enable_multiple_consumer_fusion=True,
         enable_select_analysis=False,
         limit_auto_multi_buffer_of_local_buffer='no-l0c',
-        intra_cache_num=1 if (flags[2] or (len(flags) > 4 and flags[4])) else _DQ_INTRA_CACHE_NUM,
-        inter_cache_num=1 if (len(flags) > 4 and flags[4]) else _DQ_INTER_CACHE_NUM,
+        **(
+            {"intra_cache_num": 1, "inter_cache_num": 1}
+            if (len(flags) > 4 and flags[4])
+            else (
+                {}
+                if _USE_DEFAULT_CV_CACHE
+                else {
+                    "intra_cache_num": 1 if flags[2] else _DQ_INTRA_CACHE_NUM,
+                    "inter_cache_num": _DQ_INTER_CACHE_NUM,
+                }
+            )
+        ),
     )
 
 @_flex_attention_v2_dq_leaf.register_fake
