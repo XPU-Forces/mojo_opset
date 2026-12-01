@@ -80,6 +80,7 @@ from .silu import silu
 from .situ_and_mul import situ_and_mul
 from .store_lowrank import store_lowrank
 from .swiglu import swiglu
+from .unpack_seq import unpack_seq
 from .topk import topk_infer
 from .vision_pos_embed_interp import triton_pos_embed_interpolate  # noqa: F401 - vLLM compatibility
 from .vision_pos_embed_interp import vision_pos_embed_interp
@@ -163,6 +164,7 @@ __all__ = [
     "topk_infer",
     "top_p_filter",
     "top_p_sampling",
+    "unpack_seq",
     "varlen_fa_infer",
     "vision_pos_embed_interp",
     "vision_pos_embed_interp_batch",
