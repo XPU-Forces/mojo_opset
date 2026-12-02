@@ -158,3 +158,25 @@ def test_causal_conv1d_update_rejects_grad(accuracy_backend):
     weight = torch.randn(8, 3, device=device)
     with pytest.raises(RuntimeError):
         F.causal_conv1d_update(x, planes, weight=weight, implementation=implementation)
+
+
+@pytest.mark.api("functions.causal_conv1d_update")
+@pytest.mark.accuracy
+def test_causal_conv1d_update_rejects_bad_layout(accuracy_backend):
+    _, _, device = accuracy_backend
+    x = torch.randn(2, 3, 8, device=device)  # neither leading dim is 1
+    planes = torch.randn(3, 6, 8, device=device)
+    weight = torch.randn(8, 3, device=device)
+    with pytest.raises(ValueError):
+        F.causal_conv1d_update(x, planes, weight=weight)
+
+
+@pytest.mark.api("functions.causal_conv1d_update")
+@pytest.mark.accuracy
+def test_causal_conv1d_update_rejects_weight_channel_mismatch(accuracy_backend):
+    _, _, device = accuracy_backend
+    x = torch.randn(2, 8, device=device)
+    planes = torch.randn(3, 2, 8, device=device)
+    weight = torch.randn(7, 3, device=device)  # channels 7 != D 8
+    with pytest.raises(ValueError):
+        F.causal_conv1d_update(x, planes, weight=weight)
