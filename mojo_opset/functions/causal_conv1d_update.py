@@ -32,9 +32,13 @@ def causal_conv1d_update(
         raise ValueError("weight must be [channels, width]")
     if x.ndim not in (2, 3):
         raise ValueError("x must be [N, D], [1, N, D] or [N, 1, D]")
+    if x.ndim == 3 and x.shape[0] != 1 and x.shape[1] != 1:
+        raise ValueError("x must be [N, D], [1, N, D] or [N, 1, D]")
     D = x.shape[-1]
     N = x.numel() // D
     W = weight.shape[1] if weight is not None else cache.shape[0]
+    if weight is not None and weight.shape[0] != D:
+        raise ValueError("weight must have shape [channels, width] matching x")
     if cache.ndim != 3 or cache.shape != (W, N, D):
         raise ValueError("cache must be [width, N, channels] matching weight and x")
     if not (0 <= int(head) < W):
