@@ -27,6 +27,8 @@ npu.a2:
   paged_decode_swa_infer: triton
   paged_prefill_gqa_infer: triton
   paged_prefill_swa_infer: triton
+  # The wrapper raises NotImplementedError: the vector sort extension is only verified on 950.
+  prepare_indexer_indices: triton
   prefill_gqa_infer: torch_npu
   # Retained selection: original NPU tests skipped this path; the wrapper raises NotImplementedError.
   quant_batch_gemm_reduce_sum: torch_npu
