@@ -20,6 +20,8 @@ TOKEN_BLOCK_SIZE_TABLE = {
 
 def layer_norm_fwd_heuristics(args):
     hidden_dim = args["n_cols"]
+    if args["SINGLE_PASS"] and hidden_dim > COL_BLOCKING_THRESHOLD:
+        return 1
     if hidden_dim <= COL_BLOCKING_THRESHOLD:
         if hidden_dim in TOKEN_BLOCK_SIZE_TABLE:
             return TOKEN_BLOCK_SIZE_TABLE[hidden_dim]
@@ -46,15 +48,12 @@ def _fused_add_layernorm_fwd_kernel(
     R_row_stride,
     W_ptr,
     B_ptr,
-    Mean_ptr,
-    Mean_row_stride,
-    RSTD_ptr,
-    RSTD_row_stride,
     n_rows,
     n_cols,
     eps,
     BLOCK_SIZE_N: tl.constexpr,
     BLOCK_SIZE_M: tl.constexpr,
+    SINGLE_PASS: tl.constexpr,
 ):
     pid = tl.program_id(axis=0)
     grid_size = tl.num_programs(axis=0)
@@ -70,39 +69,61 @@ def _fused_add_layernorm_fwd_kernel(
         S_ptr_row_block = S_ptr + rows_off[:, None] * S_row_stride
         Y_ptr_row_block = Y_ptr + rows_off[:, None] * Y_row_stride
 
-        mean_acc = tl.zeros((BLOCK_SIZE_M,), dtype=tl.float32)
-        var_acc = tl.zeros((BLOCK_SIZE_M,), dtype=tl.float32)
-        for col_offset in range(0, n_cols, BLOCK_SIZE_N):
-            cols_off = col_offset + tl.arange(0, BLOCK_SIZE_N)
-            block_mask = rows_mask[:, None] & (cols_off[None, :] < n_cols)
-
-            X_chunk = tl.load(X_ptr_row_block + cols_off[None, :], mask=block_mask, other=0.0)
-            R_chunk = tl.load(R_ptr_row_block + cols_off[None, :], mask=block_mask, other=0.0)
-            S_chunk = X_chunk + R_chunk
-            tl.store(S_ptr_row_block + cols_off[None, :], S_chunk, mask=block_mask)
-
-            S_chunk_f32 = S_chunk.to(tl.float32)
-            mean_acc += tl.sum(S_chunk_f32, axis=1)
-            var_acc += tl.sum(S_chunk_f32 * S_chunk_f32, axis=1)
-
-        mean_vec = mean_acc / n_cols
-        var_vec = (var_acc / n_cols) - (mean_vec * mean_vec)
-        rstd_vec = tl.rsqrt(var_vec + eps)
-        tl.store(Mean_ptr + rows_off * Mean_row_stride, mean_vec, mask=rows_mask)
-        tl.store(RSTD_ptr + rows_off * RSTD_row_stride, rstd_vec, mask=rows_mask)
-
-        for col_offset in range(0, n_cols, BLOCK_SIZE_N):
-            cols_off = col_offset + tl.arange(0, BLOCK_SIZE_N)
+        if SINGLE_PASS:
+            cols_off = tl.arange(0, BLOCK_SIZE_N)
             cols_mask = cols_off < n_cols
             block_mask = rows_mask[:, None] & cols_mask[None, :]
-
-            S_chunk = tl.load(S_ptr_row_block + cols_off[None, :], mask=block_mask, other=0.0).to(tl.float32)
+            X_chunk = tl.load(X_ptr_row_block + cols_off[None, :], mask=block_mask, other=0.0)
+            R_chunk = tl.load(R_ptr_row_block + cols_off[None, :], mask=block_mask, other=0.0)
+            S_chunk = (X_chunk.to(tl.float32) + R_chunk.to(tl.float32)).to(S_ptr.dtype.element_ty)
+            S_chunk_f32 = S_chunk.to(tl.float32)
+            mean_vec = tl.sum(S_chunk_f32, axis=1) / n_cols
+            centered = tl.where(block_mask, S_chunk_f32 - mean_vec[:, None], 0.0)
+            var_vec = tl.sum(centered * centered, axis=1) / n_cols
+            rstd_vec = tl.rsqrt(var_vec + eps)
             W_chunk = tl.load(W_ptr + cols_off, mask=cols_mask, other=0.0)
             B_chunk = tl.load(B_ptr + cols_off, mask=cols_mask, other=0.0)
-
-            normed_S_chunk = (S_chunk - mean_vec[:, None]) * rstd_vec[:, None]
-            Y_chunk = normed_S_chunk * W_chunk[None, :] + B_chunk[None, :]
+            Y_chunk = centered * rstd_vec[:, None] * W_chunk[None, :] + B_chunk[None, :]
+            tl.store(S_ptr_row_block + cols_off[None, :], S_chunk, mask=block_mask)
             tl.store(Y_ptr_row_block + cols_off[None, :], Y_chunk.to(Y_ptr.dtype.element_ty), mask=block_mask)
+        else:
+            mean_acc = tl.zeros((BLOCK_SIZE_M,), dtype=tl.float32)
+            for col_offset in range(0, n_cols, BLOCK_SIZE_N):
+                cols_off = col_offset + tl.arange(0, BLOCK_SIZE_N)
+                block_mask = rows_mask[:, None] & (cols_off[None, :] < n_cols)
+
+                X_chunk = tl.load(X_ptr_row_block + cols_off[None, :], mask=block_mask, other=0.0)
+                R_chunk = tl.load(R_ptr_row_block + cols_off[None, :], mask=block_mask, other=0.0)
+                S_chunk = (X_chunk.to(tl.float32) + R_chunk.to(tl.float32)).to(S_ptr.dtype.element_ty)
+                tl.store(S_ptr_row_block + cols_off[None, :], S_chunk, mask=block_mask)
+
+                S_chunk_f32 = S_chunk.to(tl.float32)
+                mean_acc += tl.sum(S_chunk_f32, axis=1)
+
+            mean_vec = mean_acc / n_cols
+            # Center before squaring to preserve small variances on rows with a large mean.
+            var_acc = tl.zeros((BLOCK_SIZE_M,), dtype=tl.float32)
+            for col_offset in range(0, n_cols, BLOCK_SIZE_N):
+                cols_off = col_offset + tl.arange(0, BLOCK_SIZE_N)
+                block_mask = rows_mask[:, None] & (cols_off[None, :] < n_cols)
+                S_chunk = tl.load(S_ptr_row_block + cols_off[None, :], mask=block_mask, other=0.0).to(tl.float32)
+                centered = tl.where(block_mask, S_chunk - mean_vec[:, None], 0.0)
+                var_acc += tl.sum(centered * centered, axis=1)
+
+            rstd_vec = tl.rsqrt(var_acc / n_cols + eps)
+
+            for col_offset in range(0, n_cols, BLOCK_SIZE_N):
+                cols_off = col_offset + tl.arange(0, BLOCK_SIZE_N)
+                cols_mask = cols_off < n_cols
+                block_mask = rows_mask[:, None] & cols_mask[None, :]
+
+                S_chunk = tl.load(S_ptr_row_block + cols_off[None, :], mask=block_mask, other=0.0).to(tl.float32)
+                W_chunk = tl.load(W_ptr + cols_off, mask=cols_mask, other=0.0)
+                B_chunk = tl.load(B_ptr + cols_off, mask=cols_mask, other=0.0)
+
+                normed_S_chunk = (S_chunk - mean_vec[:, None]) * rstd_vec[:, None]
+                Y_chunk = normed_S_chunk * W_chunk[None, :] + B_chunk[None, :]
+                tl.store(Y_ptr_row_block + cols_off[None, :], Y_chunk.to(Y_ptr.dtype.element_ty), mask=block_mask)
 
 
 @libentry()
@@ -211,16 +232,14 @@ def fused_add_layernorm_infer_impl(
     R_2d = residual.reshape(-1, dim)
     n_rows, n_cols = X_2d.shape
 
-    if n_cols > COL_BLOCKING_THRESHOLD:
+    single_pass = n_cols <= 8192
+    if not single_pass:
         BLOCK_SIZE_N = COL_BLOCKING_THRESHOLD
     else:
         BLOCK_SIZE_N = align(X_2d, n_cols, VEC_ALIGN_BYTES)
 
     num_programs = triton.runtime.driver.active.utils.get_device_properties("npu")["num_vectorcore"]
     grid = (num_programs,)
-
-    Mean = torch.empty(n_rows, dtype=torch.float32, device=hidden_states.device)
-    RSTD = torch.empty(n_rows, dtype=torch.float32, device=hidden_states.device)
 
     Y = torch.empty_like(X_2d)
     S = torch.empty_like(X_2d)
@@ -236,14 +255,11 @@ def fused_add_layernorm_infer_impl(
         R_2d.stride(0),
         weight,
         bias,
-        Mean,
-        Mean.stride(0),
-        RSTD,
-        RSTD.stride(0),
         n_rows,
         n_cols,
         eps,
         BLOCK_SIZE_N=BLOCK_SIZE_N,
+        SINGLE_PASS=single_pass,
     )
 
     if add_mode == "pre":
