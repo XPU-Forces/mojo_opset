@@ -42,10 +42,10 @@ def _indexed_gate_rms_norm_scale_shift_kernel(
     HIDDEN: tl.constexpr,
     EPS: tl.constexpr,
     BLOCK_N: tl.constexpr,
-    NUM_CORES: tl.constexpr,
     ROWS_PER_ITER: tl.constexpr,
 ):
     pid = tl.program_id(0).to(tl.int32)
+    NUM_CORES = tl.num_programs(0)
     col = tl.arange(0, BLOCK_N).to(tl.int32)
     rvec = tl.arange(0, ROWS_PER_ITER).to(tl.int32)
     weight = tl.load(weight_ptr + col)
@@ -130,7 +130,6 @@ def _forward(residual, gate, branch, weight, shift, scale, indices, eps):
         HIDDEN=hidden,
         EPS=eps,
         BLOCK_N=hidden,
-        NUM_CORES=grid[0],
         ROWS_PER_ITER=rows_per_iter,
     )
     return residual_out, modulated_out
