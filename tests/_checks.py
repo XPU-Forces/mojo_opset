@@ -3,6 +3,7 @@
 import copy
 from functools import partial
 import math
+import os
 import types
 
 import torch
@@ -57,6 +58,10 @@ _GOLDEN_DTYPE_ALIASES = {
     "fp64": torch.float64,
     "torch.float64": torch.float64,
 }
+
+
+def is_device_ref() -> bool:
+    return os.environ.get("MOJO_REF_DEVICE", "cpu").strip().lower() == "device"
 
 
 def comparison_dtype(tensors):
@@ -637,6 +642,50 @@ def check_dual_reference(
         t.detach().clone().requires_grad_(backward and t.is_floating_point()) if isinstance(t, torch.Tensor) else t
         for t in inputs
     )
+    if is_device_ref():
+        ref_inputs = tuple(
+            t.detach().clone().requires_grad_(backward and t.is_floating_point()) if isinstance(t, torch.Tensor) else t
+            for t in inputs
+        )
+        run_ref = partial(function, implementation="torch") if baseline_fn is None else baseline_fn
+        with (torch.enable_grad if backward else torch.no_grad)():
+            actual = _as_tuple(function(*actual_inputs, implementation=implementation, **kwargs))
+            expected = _as_tuple(run_ref(*ref_inputs, **kwargs))
+        assert len(actual) == len(expected), "output tuple lengths differ across candidate/reference"
+        actual_outs, ref_outs, actual_up, ref_up = [], [], [], []
+        for index, (a, e) in enumerate(zip(actual, expected)):
+            if e is None:
+                assert a is None
+                continue
+            out_dtype = comparison_dtype((*floating_inputs, a)) if isinstance(a, torch.Tensor) and a.is_floating_point() else None
+            assert_close(a, e, out_dtype, rtol=rtol, atol=atol, name=f"output[{index}]")
+            if backward and isinstance(e, torch.Tensor) and e.requires_grad:
+                assert isinstance(a, torch.Tensor) and a.requires_grad
+                u_cpu = _make_upstream(e.shape, e.dtype, int(upstream_seed) + index, gradient_scale)
+                actual_outs.append(a)
+                ref_outs.append(e)
+                actual_up.append(u_cpu.to(device=a.device, dtype=a.dtype))
+                ref_up.append(u_cpu.to(device=e.device, dtype=e.dtype))
+        if not backward:
+            return None
+        if not actual_outs:
+            raise ValueError("Backward reference checks require differentiable outputs")
+        actual_grads = torch.autograd.grad(actual_outs, [actual_inputs[i] for i in grad_indices], actual_up, allow_unused=True)
+        ref_grads = torch.autograd.grad(ref_outs, [ref_inputs[i] for i in grad_indices], ref_up, allow_unused=True)
+        has_any_grad = False
+        for idx, a, e in zip(grad_indices, actual_grads, ref_grads):
+            if a is None or e is None:
+                assert a is None and e is None, f"grad[{idx}]: mismatched None gradients across candidate/reference"
+                continue
+            has_any_grad = True
+            grad_ov = _resolve_grad_override(grad_tolerances.get(idx))
+            assert_close(
+                a, e, comparison_dtype((*floating_inputs, a)),
+                rtol=grad_ov.get("rtol", rtol), atol=grad_ov.get("atol", atol), name=f"grad[{idx}]",
+            )
+        if not has_any_grad:
+            raise ValueError("Backward reference checks produced no gradients")
+        return None
     baseline_inputs = _cpu_copy(inputs, golden_dtype=None, requires_grad=backward)
     golden_inputs = _cpu_copy(inputs, golden_dtype=target_golden_dtype, requires_grad=backward)
     baseline_kwargs = _cpu_copy(kwargs, golden_dtype=None, requires_grad=False)

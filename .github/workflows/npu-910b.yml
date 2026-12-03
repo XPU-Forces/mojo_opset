@@ -109,6 +109,7 @@ jobs:
       - name: Check out code
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
+          fetch-depth: 0
           persist-credentials: false
           submodules: ${{ matrix.implementation == 'native' && 'recursive' || 'false' }}
 
@@ -191,10 +192,16 @@ jobs:
         run: |
           source /usr/local/Ascend/ascend-toolkit/set_env.sh
           source "$MOJO_CI_WORK_DIR/venv/bin/activate"
+          BASE_REF_ARGS=()
+          if [ "${{ github.event_name }}" = "pull_request" ] && [ -n "${{ github.base_ref }}" ]; then
+            git fetch --no-tags --depth=1 origin "${{ github.base_ref }}" || true
+            BASE_REF_ARGS=(--base-ref "origin/${{ github.base_ref }}")
+          fi
           timeout --signal=TERM --kill-after=60s 90m \
             python .github/scripts/npu_pytest.py \
             --implementation "$IMPLEMENTATION" --cards "$MOJO_CI_CARDS" \
             --shard-offset "$MOJO_CI_SHARD_OFFSET" --shard-count "$MOJO_CI_SHARD_COUNT" \
+            "${BASE_REF_ARGS[@]}" \
             2>&1 | tee test-results/pytest.log
 
       - name: Summarize test results

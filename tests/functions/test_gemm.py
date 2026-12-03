@@ -9,6 +9,7 @@ from tests._checks import assert_close
 from tests._checks import assert_dual_close
 from tests._checks import assert_repeatable
 from tests._checks import check_dual_reference
+from tests._checks import is_device_ref
 from tests._compile import compile_fullgraph
 
 
@@ -200,12 +201,22 @@ def test_group_input_layout(accuracy_backend, layout, transposed, dtype, trainin
         preload("group_gemm", implementation=impl)
         call = compile_fullgraph(call)
     try:
+        actual = call(x, weight)
+        if is_device_ref():
+            ref_x = x.detach().clone().requires_grad_(training)
+            ref_w = weight.detach().clone().requires_grad_(training)
+            expected = F.group_gemm(ref_x, ref_w, counts, trans_weight=transposed, implementation="torch")
+            assert_close(actual, expected, dtype)
+            assert actual.is_contiguous()
+            if training:
+                upstream = torch.randn(actual.shape[1], actual.shape[0], device=device, dtype=dtype).T
+                assert_close(torch.autograd.grad(actual, (x, weight), upstream), torch.autograd.grad(expected, (ref_x, ref_w), upstream), dtype, name="grad")
+            return
         cpu_x = x.detach().cpu().requires_grad_(training)
         cpu_w = weight.detach().cpu().requires_grad_(training)
         gold_x = x.detach().cpu().float().requires_grad_(training)
         gold_w = weight.detach().cpu().float().requires_grad_(training)
         cpu_counts = counts.cpu()
-        actual = call(x, weight)
         baseline = F.group_gemm(cpu_x, cpu_w, cpu_counts, trans_weight=transposed, implementation="torch")
         golden = F.group_gemm(gold_x, gold_w, cpu_counts, trans_weight=transposed, implementation="torch")
         assert_dual_close(actual, baseline, golden, dtype, allow_fp32_golden=True)
@@ -268,6 +279,10 @@ def test_quant_gemm_accuracy(accuracy_backend, case, dtype, transposed, referenc
         expected = ((x.float() @ w.float()) * xscale[:, None] * wscale.float()[None, :]).to(dtype)
         assert_close(actual, expected, dtype, rtol=0, atol=0)
         return
+    if is_device_ref():
+        expected = F.quant_gemm(x, weight, xscale, wscale, implementation="torch", **options)
+        assert_close(actual, expected, dtype)
+        return
     baseline = F.quant_gemm(x.cpu(), weight.cpu(), xscale.cpu(), wscale.cpu(), implementation="torch", **options)
     golden = F.quant_gemm(
         x.cpu(), weight.cpu(), xscale.cpu().float(), wscale.cpu().float(),
@@ -284,6 +299,10 @@ def test_quant_batch_gemm_reduce_sum_accuracy(accuracy_backend, case):
     skip_batch(impl, device)
     x, w, s1, s2 = make_quant_batch(case, device)
     actual = F.quant_batch_gemm_reduce_sum(x, w, s1, s2, trans_weight=case[4], implementation=impl)
+    if is_device_ref():
+        expected = F.quant_batch_gemm_reduce_sum(x, w, s1, s2, trans_weight=case[4], implementation="torch")
+        assert_close(actual, expected, torch.bfloat16)
+        return
     baseline = F.quant_batch_gemm_reduce_sum(
         x.cpu(), w.cpu(), s1.cpu(), s2.cpu(), trans_weight=case[4], implementation="torch"
     )

@@ -498,3 +498,58 @@ def test_review_regressions_precision_and_cache(tmp_path, monkeypatch):
     logits64 = torch.tensor([[1.0, 1.0 + 1e-9]], dtype=torch.float64)
     pen_out = F.apply_penalties_temperature(logits64, [None], [0.0], [0.0], [1.0], temps=[1.0], implementation="torch")
     assert abs((pen_out[0, 1] - pen_out[0, 0]).item() - 1e-9) < 1e-15
+
+
+def test_runner_sharding_selection_and_ref_device(monkeypatch):
+    import types
+    from tests._runner import GroupedShard, build_parser, select_test_paths
+
+    # 1. GroupedShard splits oversized parametrized functions across cards.
+    class DummyItem:
+        def __init__(self, idx):
+            self.parent = types.SimpleNamespace(nodeid="tests/functions/test_big.py")
+            self.originalname = "test_big"
+            self.name = f"test_big[{idx}]"
+
+    items = [DummyItem(i) for i in range(25)]
+    counts = []
+    for rank in range(4):
+        shard = GroupedShard(rank, 4)
+        cfg = types.SimpleNamespace(hook=types.SimpleNamespace(pytest_deselected=lambda items: None))
+        cur = list(items)
+        shard.pytest_collection_modifyitems(cfg, cur)
+        counts.append(len(cur))
+    assert sum(counts) == 25 and max(counts) <= 9
+
+    # 2. select_test_paths uses CI selection rules and fails closed on unmapped native/shared paths.
+    from tests._runner import select_test_paths_for_changes
+
+    assert select_test_paths(None) == ["tests/functions", "tests/modules"]
+    assert select_test_paths_for_changes(["tests/functions/test_gemm.py"], target="npu.a2", implementation="triton") == [
+        "tests/functions/test_gemm.py"
+    ]
+    # Unmapped native/src change alongside an operator test must fail closed to full suite (never silently drop).
+    assert select_test_paths_for_changes(
+        ["native/src/npu_a2/unmapped_flash_bwd.cpp", "tests/functions/test_gemm.py"],
+        target="npu.a2",
+        implementation="native",
+    ) == ["tests/functions", "tests/modules"]
+    # Shared native header mapped to 'full' must also trigger full suite.
+    assert select_test_paths_for_changes(
+        ["native/src/npu_a2/common/torch_utils.h", "tests/functions/test_gemm.py"],
+        target="npu.a2",
+        implementation="native",
+    ) == ["tests/functions", "tests/modules"]
+    args = build_parser().parse_args(["--target", "npu.a5.950pr", "--devices", "0,1", "--ref-device", "device"])
+    assert args.target == "npu.a5.950pr" and args.devices == "0,1" and args.ref_device == "device"
+
+    # 3. MOJO_REF_DEVICE=device runs same-device single-reference forward+backward check.
+    called = []
+
+    def op(x, implementation=None):
+        called.append((implementation, x.dtype))
+        return x * 2.0 + 1.0
+
+    monkeypatch.setenv("MOJO_REF_DEVICE", "device")
+    check_dual_reference(op, (torch.randn(8, dtype=torch.bfloat16),), implementation="triton")
+    assert called == [("triton", torch.bfloat16), ("torch", torch.bfloat16)]

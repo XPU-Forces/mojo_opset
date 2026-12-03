@@ -132,6 +132,14 @@ pytest tests/functions tests/modules
 pytest tests/functions tests/modules --check accuracy
 pytest tests/functions tests/modules --check bitwise
 
+# Multi-NPU sharded runner (auto-shards large test groups, caps CPU threads, and reuses CPU dual-reference cache).
+python -m tests._runner --implementation triton --cards 8
+python -m tests._runner --target npu.a5.950pr --implementation native --devices 0,1,2,3
+
+# Incremental run against a base ref, or local fast single-reference debugging on device (not for CI).
+python -m tests._runner --implementation triton --cards 8 --base-ref origin/master
+pytest tests/functions/test_gemm.py --mojo-implementation triton --mojo-ref-device device
+
 # Performance: device time, end-to-end time and allocator memory.
 pytest tests/performance
 ```

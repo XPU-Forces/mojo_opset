@@ -9,6 +9,7 @@ from tests._checks import assert_close
 from tests._checks import assert_dual_close
 from tests._checks import assert_repeatable
 from tests._checks import _relocate_callable
+from tests._checks import is_device_ref
 
 
 def _cross_sample_causal_video_bidir_mask_mod(problem):
@@ -340,10 +341,19 @@ def test_flex_attention_accuracy(
         dtype,
         mask_func,
     )
+    actual = F.flex_attention(*inputs, block_mask=mask, implementation=impl)
+    if is_device_ref():
+        ref_inputs = tuple(x.detach().clone().requires_grad_(True) for x in inputs)
+        expected = F.flex_attention(*ref_inputs, block_mask=mask, implementation="torch")
+        assert_close(actual, expected, dtype)
+        length = inputs[0].shape[2]
+        seed_scale = torch.tensor(length, dtype=dtype).item() / actual.numel()
+        upstream = torch.full_like(actual, seed_scale)
+        assert_close(torch.autograd.grad(actual, inputs, upstream), torch.autograd.grad(expected, ref_inputs, upstream), dtype, name="grad")
+        return
     cpu_mask = _relocate_callable(partial(F.flex_attention, block_mask=mask, implementation="torch"), golden_dtype=None).keywords["block_mask"]
     cpu_inputs = tuple(x.detach().cpu().requires_grad_(True) for x in inputs)
     gold_inputs = tuple(x.detach().cpu().float().requires_grad_(True) for x in inputs)
-    actual = F.flex_attention(*inputs, block_mask=mask, implementation=impl)
     baseline = F.flex_attention(*cpu_inputs, block_mask=cpu_mask, implementation="torch")
     golden = F.flex_attention(*gold_inputs, block_mask=cpu_mask, implementation="torch")
     assert_dual_close(actual, baseline, golden, dtype, tier=2, allow_fp32_golden=True)
