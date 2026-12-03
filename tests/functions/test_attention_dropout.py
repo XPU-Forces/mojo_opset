@@ -348,6 +348,15 @@ def test_flex_dropout_layout_validation_and_cache(monkeypatch):
     s3 = attention_dropout.create_flex_dropout_mask(q, k, bm, 0.1, bitpacked=True)
     assert builds == 2 and torch.equal(s3.layout.block_table, s1.layout.block_table)
 
+    with torch.inference_mode():
+        inf_bm = create_flex_block_mask(lambda b, h, qi, ki: qi >= ki, Q_LEN=256, KV_LEN=256, device="cpu")
+        assert not hasattr(inf_bm, "_mojo_verified_signature")
+        inf_layout, _ = attention_dropout._DropoutLayout.from_block_mask(inf_bm, 256, 256)
+        assert inf_layout.num_active == 3 and not hasattr(inf_bm, "_mojo_dropout_cache")
+        inf_bm.kv_indices[0, 0, 0, 0] = 99
+        with pytest.raises(ValueError, match="Invalid or duplicate"):
+            attention_dropout._DropoutLayout.from_block_mask(inf_bm, 256, 256)
+
     gc.disable()
     try:
         tmp = create_flex_block_mask(lambda b, h, qi, ki: qi >= ki, Q_LEN=256, KV_LEN=256, device="cpu")

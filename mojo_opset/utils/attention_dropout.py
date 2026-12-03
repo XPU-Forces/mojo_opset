@@ -95,26 +95,33 @@ def _schedule_signature(block_mask):
         "full_q_num_blocks",
         "full_q_indices",
     )
-    tensors = tuple(
-        None
-        if (t := getattr(block_mask, name, None)) is None
-        else (t.device, t.shape, t.stride(), t.data_ptr(), t._version)
-        for name in names
-    )
-    return (tuple(block_mask.BLOCK_SIZE), tensors)
+    tensors = []
+    for name in names:
+        t = getattr(block_mask, name, None)
+        if t is None:
+            tensors.append(None)
+            continue
+        if torch.is_inference(t) or torch._subclasses.fake_tensor.is_fake(t):
+            return None
+        tensors.append((t.device, t.shape, t.stride(), t.data_ptr(), t._version))
+    return (tuple(block_mask.BLOCK_SIZE), tuple(tensors))
 
 
 def _mark_verified_block_mask(block_mask):
     """Mark a BlockMask whose disjoint forward/reverse schedules match by construction."""
+    signature = _schedule_signature(block_mask)
+    if signature is None:
+        return block_mask
     try:
-        setattr(block_mask, "_mojo_verified_signature", _schedule_signature(block_mask))
+        setattr(block_mask, "_mojo_verified_signature", signature)
     except (AttributeError, TypeError):
         pass
     return block_mask
 
 
 def _cache_key(block_mask, q_len, kv_len):
-    return (int(q_len), int(kv_len), _schedule_signature(block_mask))
+    signature = _schedule_signature(block_mask)
+    return None if signature is None else (int(q_len), int(kv_len), signature)
 
 
 @dataclass
@@ -148,7 +155,8 @@ class _DropoutLayout:
         nq, nk = (q_len + bm - 1) // bm, (kv_len + bn - 1) // bn
         _check_grid_shape(block_mask, nq, nk)
 
-        verified = getattr(block_mask, "_mojo_verified_signature", None) == _schedule_signature(block_mask)
+        signature = _schedule_signature(block_mask)
+        verified = signature is not None and getattr(block_mask, "_mojo_verified_signature", None) == signature
         device = block_mask.kv_indices.device
         if verified and device.type == "npu":
             from mojo_opset.utils.target import detect_target
@@ -221,6 +229,9 @@ class _DropoutLayout:
         if q_len <= 0 or kv_len <= 0:
             raise ValueError("Sequence lengths must be positive")
         key = _cache_key(block_mask, q_len, kv_len)
+        if key is None:
+            entry = cls._build(block_mask, q_len, kv_len)
+            return cls(block_mask, q_len, kv_len, entry.block_table, entry.num_active), entry
         cache = getattr(block_mask, "_mojo_dropout_cache", None)
         entry = cache.get(key) if isinstance(cache, dict) else None
         if entry is None:

@@ -5,6 +5,10 @@
 #include "magi_attention/host.h"
 #endif
 
+#ifdef MOJO_NATIVE_WITH_KVC_PARTIAL_MASK
+#include "kvc_partial_mask/host.h"
+#endif
+
 #ifdef MOJO_NATIVE_WITH_VARLEN_FA
 #include "varlen_fa/host.h"
 #endif
@@ -85,6 +89,9 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("magi_forward", &mojo::native::a2::MagiForward);
   m.def("magi_build_plan", &mojo::native::a2::MagiBuildPlan);
   m.def("magi_backward_full", &mojo::native::a2::MagiBackwardFull);
+#endif
+#ifdef MOJO_NATIVE_WITH_KVC_PARTIAL_MASK
+  m.def("kvc_partial_mask", &mojo::native::a2::KvcPartialMask);
 #endif
 #ifdef MOJO_NATIVE_WITH_GDN_CUMSUM
   m.def("gdn_cumsum", &mojo::native::a2::GdnCumsum);
