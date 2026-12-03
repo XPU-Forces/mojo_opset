@@ -108,8 +108,16 @@ def _launch(output, x, gate, other, indices):
         return
     cores = _vector_cores(x.device.index)
     columns_per_core = triton.cdiv(hidden, triton.cdiv(cores, rows))
-    gate_rows = min(64, triton.next_power_of_2(max(2, gate.shape[0] + 1)))
-    column_budget = (32 * 1024) // (gate_rows * gate.element_size())
+    gate_rows = triton.next_power_of_2(max(2, gate.shape[0] + 1))
+    gate_element_size = gate.element_size()
+    if gate_rows == 128 and hidden * gate_element_size >= 32:
+        # Keep the entire table live across row tiles when it fits one 128-row window.
+        gate_budget_bytes = 64 * 1024
+    else:
+        # Keep 64-row windows for narrow columns and for streamed tables.
+        gate_rows = min(64, gate_rows)
+        gate_budget_bytes = 32 * 1024
+    column_budget = gate_budget_bytes // (gate_rows * gate_element_size)
     tile_cols = min(8192, column_budget, triton.next_power_of_2(min(hidden, max(64, columns_per_core))))
     tile_rows = min(32, max(1, 4096 // tile_cols), triton.next_power_of_2(rows))
     column_cores = min(triton.cdiv(hidden, tile_cols), cores)
