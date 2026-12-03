@@ -263,16 +263,26 @@ def test_grid_boundary(accuracy_backend, rows):
 
 @pytest.mark.api("functions." + OP)
 @pytest.mark.accuracy
-@pytest.mark.parametrize("conditions", [63, 64, 73, 126, 127])
+@pytest.mark.parametrize("rows,conditions", [(79, 63), (79, 64), (1377, 73), (79, 126), (79, 127), (79, 128)])
 @pytest.mark.parametrize("uniform", [True, False], ids=["uniform", "mixed"])
-def test_condition_chunks(accuracy_backend, conditions, uniform):
+def test_condition_chunks(accuracy_backend, rows, conditions, uniform):
     implementation, _, device = accuracy_backend
-    x, gate, other, ids = _small_args(device, rows=79, hidden=128, conditions=conditions)
+    x, gate, other, ids = _small_args(device, rows=rows, hidden=128, conditions=conditions)
     if uniform:
         ids = torch.full_like(ids, conditions - 1)
     else:
         ids[-1] = conditions - 1
     _assert_accuracy(F.indexed_gate_infer(x, gate, other, ids, implementation=implementation), (x, gate, other, ids))
+
+
+@pytest.mark.api("functions." + OP)
+@pytest.mark.accuracy
+@pytest.mark.parametrize("hidden", [1, 2])
+def test_narrow_condition_chunks(accuracy_backend, hidden):
+    implementation, _, device = accuracy_backend
+    x, gate, other, ids = _small_args(device, rows=1, hidden=hidden, conditions=127)
+    args = (x, gate.to(torch.bfloat16), other, ids.fill_(126))
+    _assert_accuracy(F.indexed_gate_infer(*args, implementation=implementation), args)
 
 
 @pytest.mark.api("functions." + OP)
