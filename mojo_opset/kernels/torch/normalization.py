@@ -18,7 +18,7 @@ def group_rms_norm_infer_fwd(input_groups, weight, eps):
     ]
 
 
-def residual_add_layer_norm_infer_fwd(x, residual, weight, bias, eps):
+def residual_add_layer_norm_infer_fwd(x, residual, weight, bias, eps, norm_pos="pre"):
     # Preserve the original core operator: add in input dtype, then normalize.
     # Do not silently replace this with norm(x.float() + residual.float()).
     summed = x + residual

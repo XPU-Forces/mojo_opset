@@ -9,19 +9,18 @@ from mojo_opset.kernels._triton_utils import align
 from mojo_opset.kernels._triton_utils import ceil_div
 
 COL_BLOCKING_THRESHOLD = 2048
+SMALL_COL_FASTPATH_THRESHOLD = 512
 TOKEN_BLOCK_SIZE_TABLE = {
-    2048: 4,
+    2048: 6,
     1024: 8,
     512: 10,
     256: 18,
-    128: 24,
+    128: 4,
 }
 
 
 def layer_norm_fwd_heuristics(args):
     hidden_dim = args["n_cols"]
-    if args["SINGLE_PASS"] and hidden_dim > COL_BLOCKING_THRESHOLD:
-        return 1
     if hidden_dim <= COL_BLOCKING_THRESHOLD:
         if hidden_dim in TOKEN_BLOCK_SIZE_TABLE:
             return TOKEN_BLOCK_SIZE_TABLE[hidden_dim]
@@ -30,6 +29,8 @@ def layer_norm_fwd_heuristics(args):
             if hidden_dim <= dim_thresh:
                 return block_size
         return 1
+    elif hidden_dim >= 7000:
+        return 2
     else:
         return 4
 
@@ -54,6 +55,7 @@ def _fused_add_layernorm_fwd_kernel(
     BLOCK_SIZE_N: tl.constexpr,
     BLOCK_SIZE_M: tl.constexpr,
     SINGLE_PASS: tl.constexpr,
+    STORE_S: tl.constexpr,
 ):
     pid = tl.program_id(axis=0)
     grid_size = tl.num_programs(axis=0)
@@ -84,7 +86,8 @@ def _fused_add_layernorm_fwd_kernel(
             W_chunk = tl.load(W_ptr + cols_off, mask=cols_mask, other=0.0)
             B_chunk = tl.load(B_ptr + cols_off, mask=cols_mask, other=0.0)
             Y_chunk = centered * rstd_vec[:, None] * W_chunk[None, :] + B_chunk[None, :]
-            tl.store(S_ptr_row_block + cols_off[None, :], S_chunk, mask=block_mask)
+            if STORE_S:
+                tl.store(S_ptr_row_block + cols_off[None, :], S_chunk, mask=block_mask)
             tl.store(Y_ptr_row_block + cols_off[None, :], Y_chunk.to(Y_ptr.dtype.element_ty), mask=block_mask)
         else:
             mean_acc = tl.zeros((BLOCK_SIZE_M,), dtype=tl.float32)
@@ -218,6 +221,107 @@ def _fused_add_layernorm_bwd_kernel(
             tl.store(dX_ptr_row_block + cols_off[None, :], dS_block.to(dX_ptr.dtype.element_ty), mask=block_mask)
 
 
+@libentry()
+@triton.heuristics({"BLOCK_SIZE_M": layer_norm_fwd_heuristics})
+@triton.jit
+def _fused_add_layernorm_fwd_small_col_kernel(
+    Y_ptr,
+    Y_row_stride,
+    S_ptr,
+    S_row_stride,
+    X_ptr,
+    X_row_stride,
+    R_ptr,
+    R_row_stride,
+    W_ptr,
+    B_ptr,
+    n_rows,
+    n_cols,
+    eps,
+    BLOCK_SIZE_N: tl.constexpr,
+    BLOCK_SIZE_M: tl.constexpr,
+):
+    pid = tl.program_id(axis=0)
+    grid_size = tl.num_programs(axis=0)
+    num_row_tasks = (n_rows + BLOCK_SIZE_M - 1) // BLOCK_SIZE_M
+    cols_off = tl.arange(0, BLOCK_SIZE_N)
+    cols_mask = cols_off < n_cols
+    W_chunk = tl.load(W_ptr + cols_off, mask=cols_mask, other=0.0)
+    B_chunk = tl.load(B_ptr + cols_off, mask=cols_mask, other=0.0)
+
+    for row_task_id in range(pid, num_row_tasks, grid_size):
+        block_start_row = row_task_id * BLOCK_SIZE_M
+        rows_off = block_start_row + tl.arange(0, BLOCK_SIZE_M)
+        rows_mask = rows_off < n_rows
+        block_mask = rows_mask[:, None] & cols_mask[None, :]
+
+        X_ptr_row_block = X_ptr + rows_off[:, None] * X_row_stride
+        R_ptr_row_block = R_ptr + rows_off[:, None] * R_row_stride
+        S_ptr_row_block = S_ptr + rows_off[:, None] * S_row_stride
+        Y_ptr_row_block = Y_ptr + rows_off[:, None] * Y_row_stride
+
+        X_chunk = tl.load(X_ptr_row_block + cols_off[None, :], mask=block_mask, other=0.0)
+        R_chunk = tl.load(R_ptr_row_block + cols_off[None, :], mask=block_mask, other=0.0)
+        S_chunk = (X_chunk.to(tl.float32) + R_chunk.to(tl.float32)).to(S_ptr.dtype.element_ty)
+        tl.store(S_ptr_row_block + cols_off[None, :], S_chunk, mask=block_mask)
+
+        S_chunk_f32 = S_chunk.to(tl.float32)
+        mean_vec = tl.sum(S_chunk_f32, axis=1) / n_cols
+        centered = tl.where(block_mask, S_chunk_f32 - mean_vec[:, None], 0.0)
+        var_vec = tl.sum(centered * centered, axis=1) / n_cols
+        rstd_vec = tl.rsqrt(var_vec + eps)
+        Y_chunk = centered * rstd_vec[:, None] * W_chunk[None, :] + B_chunk[None, :]
+        tl.store(Y_ptr_row_block + cols_off[None, :], Y_chunk.to(Y_ptr.dtype.element_ty), mask=block_mask)
+
+
+@libentry()
+@triton.heuristics({"BLOCK_SIZE_M": layer_norm_fwd_heuristics})
+@triton.jit
+def _fused_add_layernorm_fwd_small_col_post_kernel(
+    Y_ptr,
+    Y_row_stride,
+    X_ptr,
+    X_row_stride,
+    R_ptr,
+    R_row_stride,
+    W_ptr,
+    B_ptr,
+    n_rows,
+    n_cols,
+    eps,
+    BLOCK_SIZE_N: tl.constexpr,
+    BLOCK_SIZE_M: tl.constexpr,
+):
+    pid = tl.program_id(axis=0)
+    grid_size = tl.num_programs(axis=0)
+    num_row_tasks = (n_rows + BLOCK_SIZE_M - 1) // BLOCK_SIZE_M
+    cols_off = tl.arange(0, BLOCK_SIZE_N)
+    cols_mask = cols_off < n_cols
+    W_chunk = tl.load(W_ptr + cols_off, mask=cols_mask, other=0.0)
+    B_chunk = tl.load(B_ptr + cols_off, mask=cols_mask, other=0.0)
+
+    for row_task_id in range(pid, num_row_tasks, grid_size):
+        block_start_row = row_task_id * BLOCK_SIZE_M
+        rows_off = block_start_row + tl.arange(0, BLOCK_SIZE_M)
+        rows_mask = rows_off < n_rows
+        block_mask = rows_mask[:, None] & cols_mask[None, :]
+
+        X_ptr_row_block = X_ptr + rows_off[:, None] * X_row_stride
+        R_ptr_row_block = R_ptr + rows_off[:, None] * R_row_stride
+        Y_ptr_row_block = Y_ptr + rows_off[:, None] * Y_row_stride
+
+        X_chunk = tl.load(X_ptr_row_block + cols_off[None, :], mask=block_mask, other=0.0)
+        R_chunk = tl.load(R_ptr_row_block + cols_off[None, :], mask=block_mask, other=0.0)
+        S_chunk = (X_chunk.to(tl.float32) + R_chunk.to(tl.float32)).to(Y_ptr.dtype.element_ty)
+        S_chunk_f32 = S_chunk.to(tl.float32)
+        mean_vec = tl.sum(S_chunk_f32, axis=1) / n_cols
+        centered = tl.where(block_mask, S_chunk_f32 - mean_vec[:, None], 0.0)
+        var_vec = tl.sum(centered * centered, axis=1) / n_cols
+        rstd_vec = tl.rsqrt(var_vec + eps)
+        Y_chunk = centered * rstd_vec[:, None] * W_chunk[None, :] + B_chunk[None, :]
+        tl.store(Y_ptr_row_block + cols_off[None, :], Y_chunk.to(Y_ptr.dtype.element_ty), mask=block_mask)
+
+
 def fused_add_layernorm_infer_impl(
     hidden_states: torch.Tensor,
     residual: torch.Tensor,
@@ -228,9 +332,22 @@ def fused_add_layernorm_infer_impl(
 ):
     shape = hidden_states.shape
     dim = shape[-1]
-    X_2d = hidden_states.reshape(-1, dim)
-    R_2d = residual.reshape(-1, dim)
+    use_2d = (
+        hidden_states.dim() == 2
+        and residual.dim() == 2
+        and hidden_states.is_contiguous()
+        and residual.is_contiguous()
+    )
+    if use_2d:
+        X_2d = hidden_states
+        R_2d = residual
+    else:
+        X_2d = hidden_states.reshape(-1, dim)
+        R_2d = residual.reshape(-1, dim)
     n_rows, n_cols = X_2d.shape
+
+    if add_mode not in ("pre", "post"):
+        raise ValueError(f"Invalid add_mode: '{add_mode}'. Must be 'pre' or 'post'.")
 
     single_pass = n_cols <= 8192
     if not single_pass:
@@ -238,11 +355,50 @@ def fused_add_layernorm_infer_impl(
     else:
         BLOCK_SIZE_N = align(X_2d, n_cols, VEC_ALIGN_BYTES)
 
-    num_programs = triton.runtime.driver.active.utils.get_device_properties("npu")["num_vectorcore"]
-    grid = (num_programs,)
+    block_size_m = layer_norm_fwd_heuristics({"n_cols": n_cols})
+    num_row_tasks = ceil_div(n_rows, block_size_m)
+    num_cores = triton.runtime.driver.active.utils.get_device_properties("npu")["num_vectorcore"]
+    grid = (min(num_cores, num_row_tasks),)
 
-    Y = torch.empty_like(X_2d)
-    S = torch.empty_like(X_2d)
+    Y = torch.empty((n_rows, n_cols), dtype=X_2d.dtype, device=X_2d.device)
+    if n_cols <= SMALL_COL_FASTPATH_THRESHOLD:
+        if add_mode == "post":
+            _fused_add_layernorm_fwd_small_col_post_kernel[grid](
+                Y,
+                Y.stride(0),
+                X_2d,
+                X_2d.stride(0),
+                R_2d,
+                R_2d.stride(0),
+                weight,
+                bias,
+                n_rows,
+                n_cols,
+                eps,
+                BLOCK_SIZE_N=BLOCK_SIZE_N,
+            )
+            return (Y, Y) if use_2d else (Y.reshape(*shape), Y.reshape(*shape))
+        S = torch.empty((n_rows, n_cols), dtype=X_2d.dtype, device=X_2d.device)
+        _fused_add_layernorm_fwd_small_col_kernel[grid](
+            Y,
+            Y.stride(0),
+            S,
+            S.stride(0),
+            X_2d,
+            X_2d.stride(0),
+            R_2d,
+            R_2d.stride(0),
+            weight,
+            bias,
+            n_rows,
+            n_cols,
+            eps,
+            BLOCK_SIZE_N=BLOCK_SIZE_N,
+        )
+        return (Y, S) if use_2d else (Y.reshape(*shape), S.reshape(*shape))
+
+    store_s = add_mode == "pre"
+    S = torch.empty((n_rows, n_cols), dtype=X_2d.dtype, device=X_2d.device) if store_s else Y
 
     _fused_add_layernorm_fwd_kernel[grid](
         Y,
@@ -260,26 +416,24 @@ def fused_add_layernorm_infer_impl(
         eps,
         BLOCK_SIZE_N=BLOCK_SIZE_N,
         SINGLE_PASS=single_pass,
+        STORE_S=store_s,
     )
 
     if add_mode == "pre":
-        return Y.reshape(*shape), S.reshape(*shape)
-    elif add_mode == "post":
-        return Y.reshape(*shape), Y.reshape(*shape)
-    else:
-        raise ValueError(f"Invalid add_mode: '{add_mode}'. Must be 'pre' or 'post'.")
+        return (Y, S) if use_2d else (Y.reshape(*shape), S.reshape(*shape))
+    return (Y, Y) if use_2d else (Y.reshape(*shape), Y.reshape(*shape))
 
 
 @torch.library.custom_op("mojo_npu_triton_a5::residual_add_layer_norm_infer", mutates_args=())
 def residual_add_layer_norm_infer_fwd(
-    x: torch.Tensor, residual: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor, eps: float,
+    x: torch.Tensor, residual: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor, eps: float, norm_pos: str,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     return fused_add_layernorm_infer_impl(
-        x.contiguous(), residual.contiguous(), weight.contiguous(), bias.contiguous(), "pre", eps
+        x.contiguous(), residual.contiguous(), weight.contiguous(), bias.contiguous(), norm_pos, eps
     )
 
 
 @residual_add_layer_norm_infer_fwd.register_fake
-def _residual_add_layer_norm_infer_fake(x, residual, weight, bias, eps):
+def _residual_add_layer_norm_infer_fake(x, residual, weight, bias, eps, norm_pos):
     return (torch.empty_like(x, memory_format=torch.contiguous_format),
             torch.empty_like(x, memory_format=torch.contiguous_format))

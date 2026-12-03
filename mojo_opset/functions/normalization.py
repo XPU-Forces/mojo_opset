@@ -102,7 +102,7 @@ def residual_add_layer_norm_infer(
     if weight is None or bias is None:
         raise ValueError("residual_add_layer_norm_infer requires weight and bias")
     forward, _ = load_impl("residual_add_layer_norm_infer", implementation)
-    output, summed = forward(x, residual, weight, bias, float(eps))
+    output, summed = forward(x, residual, weight, bias, float(eps), norm_pos)
     return output, summed if norm_pos == "pre" else output
 
 
