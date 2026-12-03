@@ -6,6 +6,7 @@ import torch
 from mojo_opset import functions as F
 from mojo_opset import modules as M
 from tests._checks import assert_close
+from tests._checks import assert_dual_close
 
 test_configs_decode = [
     (8, 16, 4, 128, 1024, 32, torch.bfloat16, "M_BF16"),
@@ -264,7 +265,13 @@ def prefill_case(case, layout, device, impl):
 def test_paged_attention_accuracy(accuracy_backend, spec):
     impl, _, device = accuracy_backend
     call, ref, inputs, dtype = paged_case(spec, device, impl)
-    assert_close(call(*inputs), ref(*inputs), dtype, rtol=2e-2, atol=2e-2)
+    from tests._checks import _relocate_callable
+
+    cpu_inputs = tuple(t.cpu() for t in inputs)
+    fp32_inputs = tuple(t.cpu().float() if t.is_floating_point() else t.cpu() for t in inputs)
+    ref_cpu = _relocate_callable(ref, golden_dtype=None)
+    ref_gold = _relocate_callable(ref, golden_dtype=torch.float32)
+    assert_dual_close(call(*inputs), ref_cpu(*cpu_inputs), ref_gold(*fp32_inputs), dtype, tier=2, allow_fp32_golden=True)
 
 
 @pytest.mark.api("modules.PagedPrefillGQAInfer", ops=["paged_prefill_gqa_infer"])
@@ -273,7 +280,20 @@ def test_paged_attention_accuracy(accuracy_backend, spec):
 def test_paged_bucket(accuracy_backend, layout):
     impl, _, device = accuracy_backend
     call, ref, inputs = paged_bucket_case(layout, device, impl)
-    assert_close(call(*inputs)[:4].float(), ref(*inputs)[:4].float(), rtol=2e-2, atol=2e-2)
+    from tests._checks import _relocate_callable
+
+    cpu_inputs = tuple(t.cpu() for t in inputs)
+    fp32_inputs = tuple(t.cpu().float() if t.is_floating_point() else t.cpu() for t in inputs)
+    ref_cpu = _relocate_callable(ref, golden_dtype=None)
+    ref_gold = _relocate_callable(ref, golden_dtype=torch.float32)
+    assert_dual_close(
+        call(*inputs)[:4],
+        ref_cpu(*cpu_inputs)[:4],
+        ref_gold(*fp32_inputs)[:4],
+        inputs[0].dtype,
+        tier=2,
+        allow_fp32_golden=True,
+    )
 
 
 @pytest.mark.api("modules.PrefillGQAInfer", ops=["prefill_gqa_infer"])
@@ -283,4 +303,8 @@ def test_paged_bucket(accuracy_backend, layout):
 def test_prefill_gqa_infer_accuracy(accuracy_backend, case, layout):
     impl, _, device = accuracy_backend
     call, ref, inputs = prefill_case(case, layout, device, impl)
-    assert_close(call(*inputs), ref(*inputs), torch.bfloat16, rtol=2e-2, atol=2e-2)
+    cpu_inputs = tuple(t.cpu() for t in inputs)
+    fp32_inputs = tuple(t.cpu().float() if t.is_floating_point() else t.cpu() for t in inputs)
+    assert_dual_close(
+        call(*inputs), ref(*cpu_inputs), ref(*fp32_inputs), torch.bfloat16, tier=2, allow_fp32_golden=True
+    )

@@ -2,7 +2,7 @@ import pytest
 import torch
 
 from mojo_opset import functions
-from tests._checks import assert_close
+from tests._checks import check_dual_reference
 
 INDEXER_SHAPES = [
     (8, 1024, 1024, 64, 64),
@@ -10,12 +10,6 @@ INDEXER_SHAPES = [
     (24, 1024, 1024, 128, 128),
     (24, 1, 16384, 128, 128),
 ]
-
-
-def assert_lightning_scores(actual, expected):
-    # Original LightningIndexer uses forward_diff_with defaults for every dtype:
-    # FP32 comparison, rtol=atol=1e-2, and all elements must pass (ptol=1).
-    assert_close(actual.float(), expected.float(), rtol=1e-2, atol=1e-2, name="index_score")
 
 
 def make_indexer_case(shape, dtype, device):
@@ -28,6 +22,21 @@ def make_indexer_case(shape, dtype, device):
     )
 
 
+def _lightning_fp64(query, query_scale, key, key_scale=None):
+    b, m, h, _ = query.shape
+    n = key.shape[1]
+    qs = query_scale.to(torch.float64)
+    ks = torch.ones((b, n), dtype=torch.float64) if key_scale is None else key_scale.to(torch.float64).expand(b, n)
+    out = torch.zeros((b, m, n), dtype=torch.float64)
+    for bi in range(b):
+        for m0 in range(0, m, 256):
+            m1 = min(m0 + 256, m)
+            dot = torch.matmul(query[bi, m0:m1].to(torch.float64), key[bi].to(torch.float64).T).relu_()
+            dot.mul_(qs[bi, m0:m1].unsqueeze(-1))
+            out[bi, m0:m1] = dot.sum(dim=1).mul_(ks[bi])
+    return out
+
+
 @pytest.mark.api("functions.lightning_indexer")
 @pytest.mark.parametrize("shape", INDEXER_SHAPES)
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
@@ -35,6 +44,10 @@ def make_indexer_case(shape, dtype, device):
 def test_lightning_indexer_accuracy(accuracy_backend, shape, dtype):
     implementation, _, device = accuracy_backend
     inputs = make_indexer_case(shape, dtype, device)
-    actual = functions.lightning_indexer(*inputs, implementation=implementation)
-    expected = functions.lightning_indexer(*inputs, implementation="torch")
-    assert_lightning_scores(actual, expected)
+    check_dual_reference(
+        functions.lightning_indexer,
+        inputs,
+        implementation=implementation,
+        backward=False,
+        golden_fn=_lightning_fp64 if dtype == torch.float32 else None,
+    )

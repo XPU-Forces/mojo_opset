@@ -6,6 +6,7 @@ import torch
 from mojo_opset import functions as F
 from mojo_opset import modules as M
 from tests._checks import assert_close
+from tests._checks import assert_dual_close
 from tests._compile import compile_fullgraph
 
 
@@ -24,15 +25,6 @@ def batch_case(case, device, impl):
     call = M.QuantBatchGemmReduceSum(w, case[4], implementation=impl)
     ref = lambda a, b, c: F.quant_batch_gemm_reduce_sum(a, w, b, c, trans_weight=case[4], implementation="torch")
     return (call, ref, (x, s1, s2))
-
-
-def check_group(actual, expected, case, dtype):
-    if case[0] > 1 and case[1] >= 3072:
-        # The original grouped-GEMM matrix uses atol=1, rtol=2^-6, ptol=.90.
-        close = torch.isclose(actual, expected, atol=1, rtol=2**-6)
-        assert torch.isfinite(actual).all() and close.float().mean().item() >= 0.90
-    else:
-        assert_close(actual, expected, dtype, atol=1e-3, rtol=1e-3)
 
 
 def make_group(case, dtype, device):
@@ -96,7 +88,7 @@ def skip_batch(impl, device):
 
 
 GROUP_GEMM_CASES = [
-    (8, 8 * 2560, 4096, 4096, False, None),
+    (8, 8 * 128, 4096, 4096, False, None),
     (4, 4 * 1024, 2048, 1024, False, None),
     (6, 6 * 512, 1024, 2048, True, None),
     (1, 256, 128, 64, False, [256]),
@@ -133,8 +125,16 @@ QUANT_GEMM_CASES = [(1, 4096, 4096), (32, 4096, 11008), (128, 2048, 4096), (64, 
 @pytest.mark.parametrize("case,dtype", GROUP_GEMM_TYPED_CASES)
 def test_group_gemm_accuracy(accuracy_backend, case, dtype):
     impl, _, device = accuracy_backend
-    call, ref, inputs = group_case(case, dtype, device, impl)
-    check_group(call(*inputs), ref(*inputs), case, dtype)
+    if impl in ("torch_npu", "native") and dtype == torch.float32:
+        pytest.skip("torch_npu/native grouped matmul supports FP16/BF16")
+    x, weight, counts = make_group(case, dtype, device)
+    g_dt = torch.float64 if dtype == torch.float32 else torch.float32
+    actual = M.GroupGemm(weight, case[4], implementation=impl)(x, counts)
+    baseline = F.group_gemm(x.cpu(), weight.cpu(), counts.cpu(), trans_weight=case[4], implementation="torch")
+    golden = F.group_gemm(
+        x.cpu().to(g_dt), weight.cpu().to(g_dt), counts.cpu(), trans_weight=case[4], implementation="torch"
+    )
+    assert_dual_close(actual, baseline, golden, dtype, allow_fp32_golden=(g_dt == torch.float32))
 
 
 @pytest.mark.api("modules.QuantGemm", ops=["quant_gemm"])
@@ -144,8 +144,18 @@ def test_group_gemm_accuracy(accuracy_backend, case, dtype):
 @pytest.mark.parametrize("transposed", [False, True])
 def test_quant_gemm_accuracy(accuracy_backend, case, dtype, transposed):
     impl, _, device = accuracy_backend
-    call, ref, inputs = quant_case(case, dtype, transposed, device, impl)
-    assert_close(call(*inputs), ref(*inputs), dtype, rtol=1e-2, atol=1e-2)
+    x, w, xs, ws = move_tensors(_make_int8_gemm_data(*case, transposed), device)
+    call = M.QuantGemm(case[1], case[2], dtype, transposed, implementation=impl, device=device)
+    call.load_state_dict({"weight": w, "weight_scale": ws})
+    actual = call(x, xs)
+    baseline = F.quant_gemm(
+        x.cpu(), w.cpu(), xs.cpu(), ws.cpu(), output_dtype=dtype, trans_weight=transposed, implementation="torch"
+    )
+    golden = F.quant_gemm(
+        x.cpu(), w.cpu(), xs.cpu().float(), ws.cpu().float(),
+        output_dtype=torch.float32, trans_weight=transposed, implementation="torch",
+    )
+    assert_dual_close(actual, baseline, golden, dtype, allow_fp32_golden=True)
 
 
 @pytest.mark.api("modules.QuantBatchGemmReduceSum", ops=["quant_batch_gemm_reduce_sum"])
@@ -154,8 +164,16 @@ def test_quant_gemm_accuracy(accuracy_backend, case, dtype, transposed):
 def test_quant_batch_gemm_reduce_sum_accuracy(accuracy_backend, case):
     impl, _, device = accuracy_backend
     skip_batch(impl, device)
-    call, ref, inputs = batch_case(case, device, impl)
-    assert_close(call(*inputs), ref(*inputs), torch.bfloat16, rtol=1e-2, atol=1e-1)
+    x, w, s1, s2 = make_quant_batch(case, device)
+    actual = M.QuantBatchGemmReduceSum(w, case[4], implementation=impl)(x, s1, s2)
+    baseline = F.quant_batch_gemm_reduce_sum(
+        x.cpu(), w.cpu(), s1.cpu(), s2.cpu(), trans_weight=case[4], implementation="torch"
+    )
+    w_cpu = w.cpu().transpose(1, 2).contiguous() if case[4] else w.cpu()
+    golden = (
+        torch.bmm(x.cpu().float(), w_cpu.float()) * s1.cpu().float()[:, :, None] * s2.cpu().float()[None, None, :]
+    ).sum(dim=0)
+    assert_dual_close(actual, baseline, golden, torch.bfloat16, allow_fp32_golden=True)
 
 
 @pytest.mark.api("modules.QuantGemm", ops=["quant_gemm"])

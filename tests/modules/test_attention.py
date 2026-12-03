@@ -3,7 +3,7 @@ import torch
 
 from mojo_opset import functions as F
 from mojo_opset import modules
-from tests._checks import assert_close
+from tests._checks import check_dual_reference
 
 
 def make_varlen_fa_inputs(device, dtype, lengths, heads):
@@ -63,18 +63,15 @@ def test_swa_infer_accuracy(
 ):
     implementation, _, device = accuracy_backend
     inputs = make_swa_infer_case(batch, q_heads, kv_heads, dim, max_q, max_cache, dtype, device)
-    module = modules.SWAInfer(True, layout, global_window, local_window, implementation=implementation)
-    actual = module(*inputs, softmax_scale=dim**-0.5)
-    expected = F.swa_infer(
-        *inputs,
-        local_window_size=local_window,
-        global_window_size=global_window,
-        gqa_interleave=layout == "ABAB",
-        softmax_scale=dim**-0.5,
-        implementation="torch",
+    check_dual_reference(
+        lambda *xs, implementation: modules.SWAInfer(
+            True, layout, global_window, local_window, implementation=implementation
+        )(*xs, softmax_scale=dim**-0.5),
+        inputs,
+        implementation=implementation,
+        tier=2,
+        backward=False,
     )
-    assert not actual.requires_grad
-    assert_swa_infer_close(actual, expected)
 
 
 @pytest.mark.api("modules.VarlenFAInfer", ops=["varlen_fa_infer"])
@@ -84,7 +81,10 @@ def test_swa_infer_accuracy(
 def test_varlen_fa_infer_accuracy(accuracy_backend, causal, interleave):
     implementation, _, device = accuracy_backend
     inputs = make_varlen_fa_module_inputs(device)
-    module = modules.VarlenFAInfer(causal, interleave, implementation=implementation)
-    actual = module(*inputs)
-    expected = F.varlen_fa_infer(*inputs, is_causal=causal, gqa_interleave=interleave, implementation="torch")
-    assert_close(actual, expected, inputs[0].dtype)
+    check_dual_reference(
+        lambda *xs, implementation: modules.VarlenFAInfer(causal, interleave, implementation=implementation)(*xs),
+        inputs,
+        implementation=implementation,
+        tier=2,
+        backward=False,
+    )

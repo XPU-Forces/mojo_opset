@@ -45,7 +45,24 @@ def get_autotune_config():
     ]
 
 
-@triton.autotune(configs=get_autotune_config(), key=["N", "K"])
+def _prune_bkmajor_configs(configs, named_args, **kwargs):
+    n = named_args.get("N", kwargs.get("N"))
+    a = named_args.get("A", kwargs.get("A"))
+    elem_bytes = a.element_size() if a is not None else 2
+    pruned = [
+        cfg
+        for cfg in configs
+        if (n % cfg.kwargs["BLOCK_N"] == 0 and elem_bytes <= 2)
+        or cfg.kwargs["BLOCK_N"] * cfg.kwargs["BLOCK_K"] <= 16384
+    ]
+    return pruned or configs
+
+
+@triton.autotune(
+    configs=get_autotune_config(),
+    key=["N", "K"],
+    prune_configs_by={"early_config_prune": _prune_bkmajor_configs},
+)
 @triton.heuristics({"EVEN_K": lambda args: args["K"] % args["BLOCK_K"] == 0})
 @triton.jit
 def _m_grouped_matmul_bKmajor_kernel(

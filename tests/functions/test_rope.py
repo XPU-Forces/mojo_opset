@@ -7,6 +7,7 @@ from mojo_opset import functions as F
 from mojo_opset import preload
 from tests._checks import assert_close
 from tests._checks import assert_repeatable
+from tests._checks import check_dual_reference
 from tests._checks import clone_with_grad
 from tests._compile import compile_fullgraph
 
@@ -21,7 +22,7 @@ ROPE_CASES = [
         rotary_dim,
         id=f"b{batch}-t{tokens}-h{q_heads}-{k_heads}-{'BHTD' if head_first else 'BTHD'}-d{dim}-r{rotary_dim}",
     )
-    for batch, tokens in [(1, 124), (6, 555), (2, 2048)]
+    for batch, tokens in [(1, 124), (6, 555), (2, 512)]
     for q_heads, k_heads, head_first in [
         (32, 8, True),
         (32, 4, False),
@@ -40,6 +41,7 @@ ROPE_CASES = [
     # Real head counts and rotary width; T=1024 is a single-card CI truncation.
     pytest.param(1, 1024, 48, 8, False, 128, 48, id="h48-kv8-t1024-r48"),
     pytest.param(1, 1024, 56, 8, False, 128, 48, id="h56-kv8-t1024-r48"),
+    pytest.param(1, 2048, 8, 2, False, 128, 128, id="long-seq-t2048"),
 ]
 
 
@@ -48,12 +50,23 @@ def make_rope_case(device, dtype, batch, tokens, q_heads, k_heads, head_first, d
     angles = torch.outer(torch.arange(tokens, device=device).float(), inv_freq)
     angles = torch.cat((angles, angles), dim=-1)
     inputs = tuple(
-        torch.randn(
-            (batch, heads, tokens, dim) if head_first else (batch, tokens, heads, dim),
-            device=device,
-            dtype=dtype,
-            requires_grad=True,
-        )
+        (
+            (
+                torch.randn(
+                    (batch, heads, tokens, dim) if head_first else (batch, tokens, heads, dim),
+                    device=device,
+                    dtype=torch.float32,
+                )
+                * 1.5
+                + 0.8
+            ).to(dtype)
+            if (batch, tokens) == (1, 124)
+            else torch.randn(
+                (batch, heads, tokens, dim) if head_first else (batch, tokens, heads, dim),
+                device=device,
+                dtype=dtype,
+            )
+        ).requires_grad_(True)
         for heads in (q_heads, k_heads)
     )
     return inputs, angles.cos(), angles.sin()
@@ -69,6 +82,26 @@ def rope_reference(q, k, cos, sin, unsqueeze_dim):
         return torch.cat((x[..., :prefix], output.to(x.dtype)), dim=-1)
 
     return rotate(q), rotate(k)
+
+
+@pytest.mark.api("functions.rope")
+@pytest.mark.accuracy
+@pytest.mark.parametrize("dtype", (torch.bfloat16, torch.float16))
+def test_rope_large_shape_on_device(accuracy_backend, dtype):
+    """Guard long-sequence RoPE tiling/indexing boundaries on NPU without CPU overhead."""
+    implementation, target, device = accuracy_backend
+    if not target.startswith("npu.") or implementation == "torch":
+        pytest.skip("NPU large-shape device-reference check")
+    inputs, cos, sin = make_rope_case(device, dtype, 1, 16384, 32, 8, False, 128, 128)
+    cos, sin = cos.to(dtype), sin.to(dtype)
+    ref_inputs = clone_with_grad(inputs)
+    actual = F.rope(*inputs, cos, sin, unsqueeze_dim=1, implementation=implementation)
+    expected = F.rope(*ref_inputs, cos, sin, unsqueeze_dim=1, implementation="torch")
+    assert_close(actual, expected, dtype)
+    upstream = tuple(torch.randn_like(t) for t in actual)
+    actual_grads = torch.autograd.grad(actual, inputs, upstream)
+    expected_grads = torch.autograd.grad(expected, ref_inputs, upstream)
+    assert_close(actual_grads, expected_grads, dtype, name="grad")
 
 
 @pytest.mark.api("functions.rope")
@@ -129,21 +162,11 @@ def test_rope_accuracy(accuracy_backend, case, dtype, cache, q_transposed, k_tra
             for heads, transposed, original in zip((q_heads, k_heads), (q_transposed, k_transposed), inputs)
         )
     options = dict(unsqueeze_dim=1 if cache == "batched" or not head_first else 0)
-    reference_inputs = clone_with_grad(inputs)
-    actual = F.rope(*inputs, cos, sin, implementation=implementation, **options)
-    expected = rope_reference(*reference_inputs, cos, sin, options["unsqueeze_dim"])
-    assert tuple(t.dtype for t in actual) == tuple(t.dtype for t in inputs)
-    gradient = torch.rand_like if cache == "sinusoidal" else torch.randn_like
-    upstream = tuple(gradient(output) for output in actual)
-    actual_grads = torch.autograd.grad(actual, inputs, upstream)
-    expected_grads = torch.autograd.grad(expected, reference_inputs, upstream)
-    # Shape cases retain their historical budget; the small cache/layout cases stay stricter.
-    tolerance = {}
-    if cache == "sinusoidal":
-        rtol, atol = (2e-2, 2e-2) if dtype == torch.float16 else (5e-2, 1e-1)
-        tolerance = dict(rtol=rtol, atol=atol)
-    for index, (a, b) in enumerate(zip((*actual, *actual_grads), (*expected, *expected_grads))):
-        assert_close(a, b, dtype, **tolerance, name=f"output/grad[{index}]")
+    check_dual_reference(
+        lambda q, k, *, implementation: F.rope(q, k, cos, sin, implementation=implementation, **options),
+        inputs,
+        implementation=implementation,
+    )
 
 
 @pytest.mark.api("functions.rope")

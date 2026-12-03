@@ -7,6 +7,7 @@ import torch
 from mojo_opset import functions as F
 from mojo_opset import preload
 from tests._checks import assert_close
+from tests._checks import assert_dual_close
 from tests._compile import compile_fullgraph
 
 VARLEN_FA_CASES = [
@@ -79,9 +80,12 @@ def test_varlen_fa_infer_accuracy(accuracy_backend, dtype, causal, interleave, l
         actual = F.varlen_fa_infer(*inputs, implementation=implementation, **kwargs)
     if stream is not None:
         stream.synchronize()
-    expected = F.varlen_fa_infer(*inputs, implementation="torch", **kwargs)
+    cpu_inputs = tuple(t.cpu() for t in inputs)
+    fp32_inputs = tuple(t.cpu().float() if t.is_floating_point() else t.cpu() for t in inputs)
+    baseline = F.varlen_fa_infer(*cpu_inputs, implementation="torch", **kwargs)
+    golden = F.varlen_fa_infer(*fp32_inputs, implementation="torch", **kwargs)
     assert not actual.requires_grad
-    assert_close(actual, expected, dtype)
+    assert_dual_close(actual, baseline, golden, dtype, tier=2, allow_fp32_golden=True)
 
 
 @pytest.mark.reference

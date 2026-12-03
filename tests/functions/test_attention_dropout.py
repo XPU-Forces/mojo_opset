@@ -10,6 +10,7 @@ from torch.utils.checkpoint import checkpoint
 from mojo_opset import Target
 from mojo_opset import functions as F
 from mojo_opset.functions._dispatch import resolve_implementation
+from tests._checks import assert_dual_close
 
 
 def swa_dropout_reference(q, k, v, cq, ck, mask, p, window, sink, causal=True, interleave=False):
@@ -110,13 +111,15 @@ def test_swa_dropout_accuracy(accuracy_backend, interleave, causal):
     after_mask = torch.npu.get_rng_state()
     out = F.swa(q, k, v, cq, ck, dropout_mask=mask, **kwargs)
     assert torch.equal(after_mask, torch.npu.get_rng_state())
-    inputs = [t.detach().float().cpu().requires_grad_() for t in (q, k, v)]
-    ref = swa_dropout_reference(*inputs, cq.cpu(), ck.cpu(), mask.cpu(), 0.1, 127, 4, causal, interleave)
+    gold_inputs = [t.detach().float().cpu().requires_grad_() for t in (q, k, v)]
+    gold_ref = swa_dropout_reference(*gold_inputs, cq.cpu(), ck.cpu(), mask.cpu(), 0.1, 127, 4, causal, interleave)
+    base_inputs = [t.detach().cpu().requires_grad_() for t in (q, k, v)]
+    base_ref = swa_dropout_reference(*base_inputs, cq.cpu(), ck.cpu(), mask.cpu(), 0.1, 127, 4, causal, interleave).to(out.dtype)
     actual = torch.autograd.grad(out, (q, k, v), dy)
-    expected = torch.autograd.grad(ref, inputs, dy.float().cpu())
-    for a, b in zip((out, *actual), (ref, *expected)):
-        a = a.detach().float().cpu()
-        assert (a - b).norm() / b.norm() < 0.02
+    base_expected = torch.autograd.grad(base_ref, base_inputs, dy.to(out.dtype).cpu())
+    gold_expected = torch.autograd.grad(gold_ref, gold_inputs, dy.float().cpu())
+    assert_dual_close(out, base_ref, gold_ref, q.dtype, allow_fp32_golden=True)
+    assert_dual_close(actual, base_expected, gold_expected, q.dtype, name="grad", allow_fp32_golden=True)
     assert torch.equal(after_mask, torch.npu.get_rng_state())
 
     def run(a, b, c):

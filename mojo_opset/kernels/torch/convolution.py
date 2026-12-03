@@ -10,7 +10,13 @@ def causal_conv1d_update_state_infer_fwd(x, conv_state, weight, bias, activation
     combined = torch.cat((conv_state, x), dim=-1).to(weight.dtype)
     if conv_state.shape[-1]:
         conv_state.copy_(combined[..., -conv_state.shape[-1]:])
-    output = torch.nn.functional.conv1d(combined, weight[:, None], bias, groups=x.shape[1])
+    compute_dtype = torch.promote_types(combined.dtype, torch.float32)
+    output = torch.nn.functional.conv1d(
+        combined.to(compute_dtype),
+        weight.to(compute_dtype)[:, None],
+        None if bias is None else bias.to(compute_dtype),
+        groups=x.shape[1],
+    ).to(weight.dtype)
     output = output[..., -x.shape[-1]:]
     if activation in ("silu", "swish"):
         output = torch.nn.functional.silu(output)
@@ -27,19 +33,20 @@ def _causal_conv1d(
     activation: Optional[str],
 ) -> tuple[torch.Tensor, Optional[torch.Tensor]]:
     input_dtype = x.dtype
-    x_channels_first = x.transpose(1, 2).float()
+    acc_dtype = torch.promote_types(input_dtype, torch.float32)
+    x_channels_first = x.transpose(1, 2).to(acc_dtype)
     width = weight.shape[1]
     if initial_state is None:
         convolution_input = x_channels_first
         padding = width - 1
     else:
-        convolution_input = torch.cat((initial_state.float(), x_channels_first), dim=-1)
+        convolution_input = torch.cat((initial_state.to(acc_dtype), x_channels_first), dim=-1)
         padding = 0
 
     output = torch_f.conv1d(
         convolution_input,
-        weight.float().unsqueeze(1),
-        None if bias is None else bias.float(),
+        weight.to(acc_dtype).unsqueeze(1),
+        None if bias is None else bias.to(acc_dtype),
         padding=padding,
         groups=weight.shape[0],
     )[..., : x.shape[1]]

@@ -5,7 +5,7 @@ from mojo_opset import Target
 from mojo_opset import modules
 from mojo_opset.functions._dispatch import resolve_implementation
 from tests._checks import assert_repeatable
-from tests._checks import check_forward_backward
+from tests._checks import check_dual_reference
 
 ACTIVATION_CASES = [
     pytest.param(name, op, options, marks=pytest.mark.api("modules." + name, ops=[op]))
@@ -32,7 +32,7 @@ def test_activation_accuracy(accuracy_backend, name, op, options, dtype):
         return getattr(modules, name)(**options, **selection)(*inputs)
 
     inputs = tuple(torch.randn(7, 513, device=device, dtype=dtype) for _ in range(2 if op == "swiglu" else 1))
-    check_forward_backward(run, inputs, implementation=implementation)
+    check_dual_reference(run, inputs, implementation=implementation)
 
 
 @pytest.mark.parametrize("name,op,options", ACTIVATION_CASES)

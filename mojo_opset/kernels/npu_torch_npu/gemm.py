@@ -116,15 +116,12 @@ def quant_gemm_fwd(
 ) -> torch.Tensor:
     if trans_weight:
         weight = weight.t().contiguous()
-    kernel_dtype = output_dtype
-    if weight_scale.dtype == torch.bfloat16 and output_dtype not in (torch.bfloat16, torch.int32):
-        kernel_dtype = torch.bfloat16
     output = torch_npu.npu_quant_matmul(
         input,
         weight,
-        weight_scale.flatten(),
-        pertoken_scale=input_scale.flatten(),
-        output_dtype=kernel_dtype,
+        weight_scale.float().flatten(),
+        pertoken_scale=input_scale.float().flatten(),
+        output_dtype=output_dtype,
     )
     return output.to(output_dtype)
 

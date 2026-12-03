@@ -6,8 +6,9 @@ import torch
 from mojo_opset import functions as F
 from mojo_opset.functions._dispatch import load_impl
 from tests._checks import assert_close
+from tests._checks import assert_dual_close
 from tests._checks import assert_repeatable
-from tests._checks import check_forward_backward
+from tests._checks import check_dual_reference
 from tests._compile import compile_fullgraph
 
 
@@ -28,15 +29,6 @@ def batch_case(case, device, impl):
     return (call, ref, (x, s1, s2))
 
 
-def check_group(actual, expected, case, dtype):
-    if case[0] > 1 and case[1] >= 3072:
-        # The original grouped-GEMM matrix uses atol=1, rtol=2^-6, ptol=.90.
-        close = torch.isclose(actual, expected, atol=1, rtol=2**-6)
-        assert torch.isfinite(actual).all() and close.float().mean().item() >= 0.90
-    else:
-        assert_close(actual, expected, dtype, atol=1e-3, rtol=1e-3)
-
-
 def make_group(case, dtype, device):
     groups, rows, k, n, transposed, counts = case
     if counts is None:
@@ -47,6 +39,10 @@ def make_group(case, dtype, device):
         values = torch.tensor(counts, dtype=torch.int32)
     x = torch.randn(rows, k, dtype=dtype, device=device)
     weight = torch.randn((groups, n, k) if transposed else (groups, k, n), dtype=dtype, device=device)
+    if (groups, rows, k, n) == (4, 192, 64, 96):
+        x = (torch.randn(rows, k, dtype=torch.float32, device=device) * 1.4 + 0.6).to(dtype)
+        w_shape = (groups, n, k) if transposed else (groups, k, n)
+        weight = (torch.randn(w_shape, dtype=torch.float32, device=device) * 0.8 - 0.3).to(dtype)
     return x, weight, values.to(device)
 
 
@@ -79,9 +75,9 @@ def skip_batch(impl, device):
 
 
 GROUP_GEMM_CASES = [
-    (8, 8 * 2560, 4096, 4096, False, None),
-    (4, 4 * 1024, 2048, 1024, False, None),
-    (6, 6 * 512, 1024, 2048, True, None),
+    (8, 8 * 128, 4096, 4096, False, None),
+    (4, 4 * 256, 2048, 1024, False, None),
+    (6, 6 * 128, 1024, 2048, True, None),
     (1, 256, 128, 64, False, [256]),
     (4, 192, 64, 96, False, [16, 64, 32, 80]),
     (4, 256, 128, 96, True, [48, 80, 64, 64]),
@@ -112,10 +108,20 @@ GROUP_GEMM_TYPED_CASES = [(case, dtype) for case in GROUP_GEMM_CASES for dtype i
         pytest.param((3, 273, 33, 65, transposed, [0, 17, 256]), torch.float32, id=f"fp32-multitile-{transposed}")
         for transposed in (False, True)
     ],
-    # 384 experts / representative EP8 = 48; 1024 tokens * top-8 = 8192 rows.
+    # 384 experts / representative EP8 = 48; scaled-down M for fast CPU dual-ref accuracy checks.
     *[
-        pytest.param((48, 8192, k, n, True, [0] + [174] * 46 + [188]), torch.bfloat16, id=f"g48-r8192-k{k}-n{n}")
+        pytest.param((48, 512, k, n, True, [0] + [11] * 46 + [6]), torch.bfloat16, id=f"g48-r512-k{k}-n{n}")
         for k, n in [(5120, 3072), (1536, 5120), (7168, 4096), (2048, 7168)]
+    ],
+    # Unaligned multi-tile N (N % 64 != 0, N > 128) must prune 64 KiB L0B tiles.
+    *[
+        pytest.param(
+            (8, 512, k, n, transposed, [0, 96, 64, 128, 32, 0, 112, 80]),
+            torch.bfloat16,
+            id=f"unaligned-n{n}-k{k}-t{transposed}",
+        )
+        for k, n in [(768, 416), (208, 768), (768, 208)]
+        for transposed in (False, True)
     ],
 ]
 
@@ -142,17 +148,20 @@ def test_group(accuracy_backend, case, dtype, backward, check):
     impl, target, device = accuracy_backend
     if impl in ("torch_npu", "native") and dtype == torch.float32:
         pytest.skip("torch_npu/native grouped matmul supports FP16/BF16")
-    if backward and load_impl("group_gemm", impl, target=target)[1] is None:
+    has_backward = load_impl("group_gemm", impl, target=target)[1] is not None
+    if backward and not has_backward:
         pytest.skip("group_gemm backward is not implemented by this backend")
+    if check == "accuracy" and not backward and has_backward and case[1] > 256:
+        pytest.skip("Large forward shapes are already checked during backward dual-reference pass")
     x, weight, counts = make_group(case, dtype, device)
     inputs = (x.requires_grad_(backward), weight.requires_grad_(backward))
     call = partial(F.group_gemm, group_list=counts, trans_weight=case[4])
     if check == "bitwise":
         assert_repeatable(partial(call, implementation=impl), inputs, backward=backward)
     elif backward:
-        check_forward_backward(call, inputs, implementation=impl)
+        check_dual_reference(call, inputs, implementation=impl)
     else:
-        check_group(call(*inputs, implementation=impl), call(*inputs, implementation="torch"), case, dtype)
+        check_dual_reference(call, inputs, implementation=impl, backward=False)
 
 
 @pytest.mark.api("functions.group_gemm")
@@ -191,18 +200,50 @@ def test_group_input_layout(accuracy_backend, layout, transposed, dtype, trainin
         preload("group_gemm", implementation=impl)
         call = compile_fullgraph(call)
     try:
+        cpu_x = x.detach().cpu().requires_grad_(training)
+        cpu_w = weight.detach().cpu().requires_grad_(training)
+        gold_x = x.detach().cpu().float().requires_grad_(training)
+        gold_w = weight.detach().cpu().float().requires_grad_(training)
+        cpu_counts = counts.cpu()
         actual = call(x, weight)
-        expected = F.group_gemm(x, weight, counts, trans_weight=transposed, implementation="torch")
-        check_group(actual, expected, case, dtype)
+        baseline = F.group_gemm(cpu_x, cpu_w, cpu_counts, trans_weight=transposed, implementation="torch")
+        golden = F.group_gemm(gold_x, gold_w, cpu_counts, trans_weight=transposed, implementation="torch")
+        assert_dual_close(actual, baseline, golden, dtype, allow_fp32_golden=True)
         assert actual.is_contiguous()
         if training:
             upstream = torch.randn(actual.shape[1], actual.shape[0], device=device, dtype=dtype).T
             actual_grads = torch.autograd.grad(actual, (x, weight), upstream)
-            expected_grads = torch.autograd.grad(expected, (x, weight), upstream)
-            assert_close(actual_grads, expected_grads, dtype)
+            base_grads = torch.autograd.grad(baseline, (cpu_x, cpu_w), upstream.cpu())
+            gold_grads = torch.autograd.grad(golden, (gold_x, gold_w), upstream.cpu().float())
+            assert_dual_close(actual_grads, base_grads, gold_grads, dtype, name="grad", allow_fp32_golden=True)
     finally:
         if compiled:
             torch._dynamo.reset()
+
+
+@pytest.mark.api("functions.group_gemm")
+@pytest.mark.accuracy
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+def test_group_large_shape_on_device(accuracy_backend, dtype):
+    """Guard large-M tiling/L0B boundaries on NPU without CPU GEMM overhead."""
+    impl, target, device = accuracy_backend
+    if not target.startswith("npu.") or impl == "torch":
+        pytest.skip("NPU large-shape device-reference check")
+    x, weight, counts = make_group((8, 8 * 2560, 4096, 4096, False, None), dtype, device)
+    x_ref, w_ref = x.detach().clone(), weight.detach().clone()
+    has_bwd = load_impl("group_gemm", impl)[1] is not None
+    x.requires_grad_(has_bwd)
+    weight.requires_grad_(has_bwd)
+    x_ref.requires_grad_(has_bwd)
+    w_ref.requires_grad_(has_bwd)
+    actual = F.group_gemm(x, weight, counts, trans_weight=False, implementation=impl)
+    expected = F.group_gemm(x_ref, w_ref, counts, trans_weight=False, implementation="torch")
+    assert_close(actual, expected, dtype)
+    if has_bwd:
+        upstream = torch.randn_like(actual)
+        actual_grads = torch.autograd.grad(actual, (x, weight), upstream)
+        expected_grads = torch.autograd.grad(expected, (x_ref, w_ref), upstream)
+        assert_close(actual_grads, expected_grads, dtype, name="grad")
 
 
 @pytest.mark.api("functions.quant_gemm")
@@ -225,10 +266,14 @@ def test_quant_gemm_accuracy(accuracy_backend, case, dtype, transposed, referenc
     if reference_only:
         w = weight.t() if transposed else weight
         expected = ((x.float() @ w.float()) * xscale[:, None] * wscale.float()[None, :]).to(dtype)
-    else:
-        expected = F.quant_gemm(x, weight, xscale, wscale, implementation="torch", **options)
-    tolerance = 0 if reference_only else 1e-2
-    assert_close(actual, expected, dtype, rtol=tolerance, atol=tolerance)
+        assert_close(actual, expected, dtype, rtol=0, atol=0)
+        return
+    baseline = F.quant_gemm(x.cpu(), weight.cpu(), xscale.cpu(), wscale.cpu(), implementation="torch", **options)
+    golden = F.quant_gemm(
+        x.cpu(), weight.cpu(), xscale.cpu().float(), wscale.cpu().float(),
+        implementation="torch", output_dtype=torch.float32, trans_weight=transposed,
+    )
+    assert_dual_close(actual, baseline, golden, dtype, allow_fp32_golden=True)
 
 
 @pytest.mark.api("functions.quant_batch_gemm_reduce_sum")
@@ -237,5 +282,13 @@ def test_quant_gemm_accuracy(accuracy_backend, case, dtype, transposed, referenc
 def test_quant_batch_gemm_reduce_sum_accuracy(accuracy_backend, case):
     impl, _, device = accuracy_backend
     skip_batch(impl, device)
-    call, ref, inputs = batch_case(case, device, impl)
-    assert_close(call(*inputs), ref(*inputs), torch.bfloat16, rtol=1e-2, atol=1e-1)
+    x, w, s1, s2 = make_quant_batch(case, device)
+    actual = F.quant_batch_gemm_reduce_sum(x, w, s1, s2, trans_weight=case[4], implementation=impl)
+    baseline = F.quant_batch_gemm_reduce_sum(
+        x.cpu(), w.cpu(), s1.cpu(), s2.cpu(), trans_weight=case[4], implementation="torch"
+    )
+    w_cpu = w.cpu().transpose(1, 2).contiguous() if case[4] else w.cpu()
+    golden = (
+        torch.bmm(x.cpu().float(), w_cpu.float()) * s1.cpu().float()[:, :, None] * s2.cpu().float()[None, None, :]
+    ).sum(dim=0)
+    assert_dual_close(actual, baseline, golden, torch.bfloat16, allow_fp32_golden=True)

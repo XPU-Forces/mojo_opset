@@ -1,8 +1,11 @@
+import copy
+
 import pytest
 import torch
 
 from mojo_opset import modules
 from tests._checks import assert_close
+from tests._checks import assert_dual_close
 
 ENCODING_CASES = [
     "basic-prefill",
@@ -148,5 +151,8 @@ def _encoding_modules(case, device, implementation):
 def test_over_encoding_decode_accuracy(accuracy_backend, case):
     implementation, _, device = accuracy_backend
     actual, reference, inputs = _encoding_modules(case, device, implementation)
+    cpu_ref = copy.deepcopy(reference).to("cpu")
+    gold_ref = copy.deepcopy(reference).to(device="cpu", dtype=torch.float64)
+    cpu_inputs = tuple(t.cpu() if isinstance(t, torch.Tensor) else t for t in inputs)
     with torch.no_grad():
-        assert_close(actual(*inputs), reference(*inputs), rtol=1e-5, atol=1e-5)
+        assert_dual_close(actual(*inputs), cpu_ref(*cpu_inputs), gold_ref(*cpu_inputs), torch.float32)

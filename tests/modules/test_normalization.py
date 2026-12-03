@@ -1,10 +1,14 @@
+import copy
+
 import pytest
 import torch
 
 from mojo_opset import Target
 from mojo_opset import modules
 from mojo_opset.functions._dispatch import resolve_implementation
+from tests._checks import assert_dual_close
 from tests._checks import assert_repeatable
+from tests._checks import check_dual_reference
 
 from .._checks import assert_close
 
@@ -73,13 +77,34 @@ def make_inference_norm_modules(name, shape, norm_pos, dtype, backend, *, stride
         inputs = tuple(torch.split(packed, heads, dim=1))
         options = dict(num_groups=len(heads), normalized_shape=dim, elementwise_affine=affine)
     else:
-        x = torch.randn(shape, device=device, dtype=dtype)
+        if shape == (57, 7338) and "LayerNorm" in name:
+            mean_val, std_val = (
+                (256.0, 0.1)
+                if dtype == torch.float32
+                else (256.0, 0.5)
+                if dtype == torch.float16
+                else (128.0, 2.0)
+            )
+            scale = 0.5 if name.startswith("Residual") else 1.0
+            x = (torch.randn(shape, device=device, dtype=torch.float32) * (std_val * 0.7) + mean_val * scale).to(dtype)
+        elif shape == (64, 8192):
+            x = (torch.randn(shape, device=device, dtype=torch.float32) * 2.0 + 16.0).to(dtype)
+        else:
+            x = torch.randn(shape, device=device, dtype=dtype)
         inputs = (x.transpose(0, 1) if strided else x,)
         options = dict(normalized_shape=shape[-1])
         if name == "LayerNormInfer":
             options["elementwise_affine"] = affine
         if name.startswith("Residual"):
-            inputs += (torch.randn_like(inputs[0]),)
+            if shape == (57, 7338) and "LayerNorm" in name:
+                r = (
+                    torch.randn(inputs[0].shape, device=device, dtype=torch.float32) * (std_val * 0.7) + mean_val * 0.5
+                ).to(dtype)
+            elif shape == (64, 8192):
+                r = (torch.randn(inputs[0].shape, device=device, dtype=torch.float32) * 0.08 + 0.15).to(dtype)
+            else:
+                r = torch.randn_like(inputs[0])
+            inputs += (r,)
             options["norm_pos"] = norm_pos
     actual = getattr(modules, name)(**options, eps=1e-5, device=device, dtype=dtype, implementation=implementation)
     reference = getattr(modules, name)(**options, eps=1e-5, device=device, dtype=dtype, implementation="torch")
@@ -105,26 +130,19 @@ RMS_NORM_CASES = [(shape, torch.float32) for shape in MOJO_RMS_SHAPES + M15_RMS_
 @pytest.mark.accuracy
 def test_rms_norm_accuracy(accuracy_backend, dtype, shape, weight_dtype):
     implementation, target, device = accuracy_backend
-    actual = modules.RMSNorm(shape[-1], device=device, dtype=weight_dtype, implementation=implementation)
-    expected = modules.RMSNorm(shape[-1], device=device, dtype=weight_dtype, implementation="torch")
+    module = modules.RMSNorm(shape[-1], device=device, dtype=weight_dtype, implementation=implementation)
     with torch.no_grad():
-        actual.weight.normal_()
-        expected.weight.copy_(actual.weight)
+        module.weight.normal_()
+    weight_init = module.weight.detach().clone()
     x = torch.randn(shape, device=device, dtype=dtype, requires_grad=True)
-    reference_x = x.detach().clone().requires_grad_()
-    y, reference_y = actual(x), expected(reference_x)
-    upstream = torch.randn_like(y) if shape == (7, 513) or shape in M15_RMS_SHAPES else torch.rand_like(y)
-    actual_grads = torch.autograd.grad(y, (x, actual.weight), upstream)
-    reference_grads = torch.autograd.grad(reference_y, (reference_x, expected.weight), upstream)
-    m15 = shape in M15_RMS_SHAPES and dtype == torch.bfloat16
-    for index, (a, b) in enumerate(zip((y, *actual_grads), (reference_y, *reference_grads))):
-        if shape in MOJO_RMS_SHAPES:
-            # Parameter gradients can be FP32 even when activations are BF16.
-            rtol, atol = (6e-3, 6e-3) if a.dtype == torch.float32 else (5e-2, 1e-1)
-            assert_close(a, b, rtol=rtol, atol=atol, name=f"output/grad[{index}]")
-            continue
-        tolerance = dict(rtol=2e-2, atol=5e-2 if index == 2 else 2e-2) if m15 else {}
-        assert_close(a, b, dtype, **tolerance)
+
+    def run(x_in, w_in, *, implementation):
+        mod = modules.RMSNorm(shape[-1], eps=module.eps, device=x_in.device, dtype=w_in.dtype, implementation=implementation)
+        del mod.weight
+        mod.weight = w_in
+        return mod(x_in)
+
+    check_dual_reference(run, (x, weight_init), implementation=implementation)
 
 
 @pytest.mark.accuracy
@@ -166,20 +184,27 @@ def test_normalization_infer_accuracy(accuracy_backend, name, shape, norm_pos, d
         name, shape, norm_pos, dtype, accuracy_backend, strided=layout_case, affine=affine
     )
     args = (list(inputs),) if name == "GroupRMSNormInfer" else inputs
+    cpu_ref = copy.deepcopy(reference).to("cpu")
+    g_dt = torch.float64 if dtype == torch.float32 else torch.float32
+    golden_mod = copy.deepcopy(reference).to(device="cpu", dtype=g_dt)
+    cpu_args = ([t.cpu() for t in inputs],) if name == "GroupRMSNormInfer" else tuple(t.cpu() for t in inputs)
+    golden_args = (
+        ([t.cpu().to(g_dt) for t in inputs],) if name == "GroupRMSNormInfer" else tuple(t.cpu().to(g_dt) for t in inputs)
+    )
     with torch.no_grad():
-        outputs, expected = actual(*args), reference(*args)
+        outputs = actual(*args)
+        baseline = cpu_ref(*cpu_args)
+        golden = golden_mod(*golden_args)
     if not affine:
         assert list(actual.parameters()) == []
     if norm_pos == "post" and layout_case:
         assert outputs[0] is outputs[1]
+    assert_dual_close(outputs, baseline, golden, dtype, allow_fp32_golden=(g_dt == torch.float32))
     if isinstance(outputs, torch.Tensor):
-        outputs, expected = (outputs,), (expected,)
-    for output, ref in zip(outputs, expected):
+        outputs = (outputs,)
+    for output in outputs:
         if layout_case:
-            assert_close(output, ref, dtype)
             assert output.is_contiguous()
-        else:
-            assert_norm_close(output, ref, rms=name in ("RMSNormInfer", "GroupRMSNormInfer"))
 
 
 @pytest.mark.api("modules.GroupRMSNormInfer", ops=["group_rms_norm_infer"])
@@ -205,8 +230,15 @@ def test_group_layout(accuracy_backend, shapes, dtype):
             with pytest.raises(NotImplementedError, match="Triton group RMSNorm requires"):
                 actual(groups)
             return
-        for output, ref in zip(actual(groups), reference(groups)):
-            assert_norm_close(output, ref, rms=True)
+        cpu_ref = copy.deepcopy(reference).to("cpu")
+        golden_mod = copy.deepcopy(reference).to(device="cpu", dtype=torch.float32)
+        assert_dual_close(
+            actual(groups),
+            cpu_ref([g.cpu() for g in groups]),
+            golden_mod([g.cpu().float() for g in groups]),
+            dtype,
+            allow_fp32_golden=True,
+        )
 
 
 @pytest.mark.api("modules.RMSNorm", ops=["rms_norm"])

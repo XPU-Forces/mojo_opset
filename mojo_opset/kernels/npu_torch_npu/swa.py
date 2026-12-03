@@ -51,16 +51,29 @@ def _bwd(q, k, v, do, out, mx, sm, mode, window, scale):
 
 
 def _merge(a, b):
-    key = (a[0].device, a[0].shape[0])
-    if key not in _CU:
-        _CU[key] = torch.tensor([0, a[0].shape[0]], device=a[0].device, dtype=torch.int64)
-    return torch_npu.npu_ring_attention_update(
-        *a,
-        *b,
-        actual_seq_qlen=_CU[key],
-        input_layout="TND",
-        input_softmax_layout="TND",
+    if hasattr(torch_npu, "npu_ring_attention_update"):
+        key = (a[0].device, a[0].shape[0])
+        if key not in _CU:
+            _CU[key] = torch.tensor([0, a[0].shape[0]], device=a[0].device, dtype=torch.int64)
+        return torch_npu.npu_ring_attention_update(
+            *a,
+            *b,
+            actual_seq_qlen=_CU[key],
+            input_layout="TND",
+            input_softmax_layout="TND",
+        )
+    out_a, mx_a, sm_a = a
+    out_b, mx_b, sm_b = b
+    shape = out_a.shape
+    lse_a = (mx_a[..., 0] + sm_a[..., 0].log()).reshape(-1)
+    lse_b = (mx_b[..., 0] + sm_b[..., 0].log()).reshape(-1)
+    out, lse = torch_npu.npu_attention_update(
+        [lse_a, lse_b],
+        [out_a.float().reshape(-1, shape[-1]), out_b.float().reshape(-1, shape[-1])],
+        1,
     )
+    mx = lse.view(shape[0], shape[1], 1).expand(-1, -1, mx_a.shape[-1]).contiguous()
+    return out.to(out_a.dtype).view(shape), mx, torch.ones_like(mx)
 
 
 def _bounds(cuq, cuk, qtotal, ktotal):

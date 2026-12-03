@@ -51,12 +51,16 @@ def _compute_rope(
     x1 = tl.extra.cann.extension.extract_slice(x, [0, 0, 0], [TOKEN_BLOCK_SIZE, head_num, half_rope_dim], [1, 1, 1])
     x2 = tl.extra.cann.extension.extract_slice(x, [0, 0, half_rope_dim], [TOKEN_BLOCK_SIZE, head_num, half_rope_dim], [1, 1, 1])
 
+    out_dtype = x1.dtype
+    x1_f, x2_f = x1.to(tl.float32), x2.to(tl.float32)
+    c1_f, c2_f = cos_tile_1.to(tl.float32), cos_tile_2.to(tl.float32)
+    s1_f, s2_f = sin_tile_1.to(tl.float32), sin_tile_2.to(tl.float32)
     if inverse:
-        roped_x1 = x1 * cos_tile_1 + x2 * sin_tile_2
-        roped_x2 = x2 * cos_tile_2 - x1 * sin_tile_1
+        roped_x1 = (x1_f * c1_f + x2_f * s2_f).to(out_dtype)
+        roped_x2 = (x2_f * c2_f - x1_f * s1_f).to(out_dtype)
     else:
-        roped_x1 = x1 * cos_tile_1 - x2 * sin_tile_1
-        roped_x2 = x2 * cos_tile_2 + x1 * sin_tile_2
+        roped_x1 = (x1_f * c1_f - x2_f * s1_f).to(out_dtype)
+        roped_x2 = (x2_f * c2_f + x1_f * s2_f).to(out_dtype)
 
     x = tl.extra.cann.extension.insert_slice(x, roped_x1, [0, 0, 0], [TOKEN_BLOCK_SIZE, head_num, half_rope_dim], [1, 1, 1])
     x = tl.extra.cann.extension.insert_slice(
@@ -80,12 +84,16 @@ def _compute_rope_separated(
     cos_tile_2,
     inverse: tl.constexpr,
 ):
+    out_dtype = x1.dtype
+    x1_f, x2_f = x1.to(tl.float32), x2.to(tl.float32)
+    c1_f, c2_f = cos_tile_1.to(tl.float32), cos_tile_2.to(tl.float32)
+    s1_f, s2_f = sin_tile_1.to(tl.float32), sin_tile_2.to(tl.float32)
     if inverse:
-        roped_x1 = x1 * cos_tile_1 + x2 * sin_tile_2
-        roped_x2 = x2 * cos_tile_2 - x1 * sin_tile_1
+        roped_x1 = (x1_f * c1_f + x2_f * s2_f).to(out_dtype)
+        roped_x2 = (x2_f * c2_f - x1_f * s1_f).to(out_dtype)
     else:
-        roped_x1 = x1 * cos_tile_1 - x2 * sin_tile_1
-        roped_x2 = x2 * cos_tile_2 + x1 * sin_tile_2
+        roped_x1 = (x1_f * c1_f - x2_f * s1_f).to(out_dtype)
+        roped_x2 = (x2_f * c2_f + x1_f * s2_f).to(out_dtype)
     return roped_x1, roped_x2
 
 

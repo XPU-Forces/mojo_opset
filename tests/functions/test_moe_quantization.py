@@ -5,6 +5,8 @@ import torch
 
 from mojo_opset import functions as F
 from tests._checks import assert_close
+from tests._checks import assert_dual_close
+from tests._checks import _relocate_callable
 
 MOE_CASES = [
     (8, 128, [8]),
@@ -42,4 +44,12 @@ def test_moe_dynamic_quant_accuracy(accuracy_backend, case, dtype, cpu_counts):
     call, reference, inputs = moe_case(case, dtype, device, impl)
     if cpu_counts:
         inputs = (inputs[0], inputs[1].cpu())
-    check_grouped(call(*inputs), reference(*inputs))
+    actual = call(*inputs)
+    ref_cpu = _relocate_callable(reference, golden_dtype=None)
+    ref_gold = _relocate_callable(reference, golden_dtype=torch.float32)
+    cpu_inputs = (inputs[0].cpu(), inputs[1].cpu())
+    gold_inputs = (inputs[0].cpu().float(), inputs[1].cpu())
+    baseline = ref_cpu(*cpu_inputs)
+    golden = ref_gold(*gold_inputs)
+    assert_close(actual[0], baseline[0].to(device), torch.float32, name="quantized", rtol=0, atol=1)
+    assert_dual_close(actual[1], baseline[1], golden[1], dtype, name="scale", allow_fp32_golden=True)

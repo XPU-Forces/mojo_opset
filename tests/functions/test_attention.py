@@ -15,6 +15,7 @@ from mojo_opset import preload
 from mojo_opset.functions._dispatch import load_impl
 from tests._checks import assert_close
 from tests._checks import assert_repeatable
+from tests._checks import check_dual_reference
 from tests._checks import clone_with_grad
 from tests._compile import compile_fullgraph
 from tests._fixtures import check_swa_case
@@ -42,9 +43,14 @@ def test_flash_attention_infer_accuracy(accuracy_backend, causal):
     ck = torch.tensor([0, 193, 450], dtype=torch.int32, device=device)
     q = torch.randn(226, 4, 128, device=device, dtype=torch.bfloat16)
     k, v = [torch.randn(450, 2, 128, device=device, dtype=q.dtype) for _ in range(2)]
-    actual = F.flash_attention_infer(q, k, v, cq, ck, 129, 257, causal=causal, implementation=implementation)
-    expected = F.flash_attention_infer(q, k, v, cq, ck, 129, 257, causal=causal, implementation="torch")
-    assert_close(actual, expected, q.dtype)
+    check_dual_reference(
+        lambda q_in, k_in, v_in, *, implementation: F.flash_attention_infer(
+            q_in, k_in, v_in, cq, ck, 129, 257, causal=causal, implementation=implementation
+        ),
+        (q, k, v),
+        implementation=implementation,
+        backward=False,
+    )
 
 
 NATIVE_SWA_INFER_LAYOUTS = [(16, False, 1023), (16, True, 255), (8, False, 1023), (8, True, 255)]
@@ -257,33 +263,16 @@ def test_flash_attention_accuracy(accuracy_backend, dtype, tokens, q_heads, kv_h
             reference_inputs[0],
             *(torch.randn(tokens + 2, kv_heads, 128, device=device, dtype=dtype, requires_grad=True) for _ in range(2)),
         )
-    actual_inputs = clone_with_grad(reference_inputs)
     cq = torch.tensor([0, tokens // 2 - 1, tokens] if packed else [0, tokens], device=device, dtype=torch.int32)
     ck = torch.tensor([0, tokens // 2, tokens + 2] if packed else [0, tokens], device=device, dtype=torch.int32)
-    function = F.flash_attention
     kwargs = {"max_q_len": tokens, "max_k_len": tokens + 2 if packed else tokens, "causal": causal}
-
-    expected = function(
-        *reference_inputs,
-        cq,
-        ck,
-        implementation="torch",
-        **kwargs,
-    )
-    actual = function(
-        *actual_inputs,
-        cq,
-        ck,
+    check_dual_reference(
+        lambda q_in, k_in, v_in, *, implementation: F.flash_attention(
+            q_in, k_in, v_in, cq, ck, implementation=implementation, **kwargs
+        ),
+        reference_inputs,
         implementation=implementation,
-        **kwargs,
     )
-    grad_output = torch.randn_like(expected)
-    expected_grads = torch.autograd.grad(expected, reference_inputs, grad_output)
-    actual_grads = torch.autograd.grad(actual, actual_inputs, grad_output)
-
-    assert_close(actual, expected, dtype)
-    for actual_grad, expected_grad in zip(actual_grads, expected_grads):
-        assert_close(actual_grad, expected_grad, dtype)
 
 
 @pytest.mark.api("functions.native_swa_infer")
@@ -325,10 +314,13 @@ def test_native_swa_infer_accuracy(accuracy_backend, operator_test, heads, inter
         with pytest.raises((RuntimeError, ValueError)):
             F.native_swa_infer(*inputs, implementation=implementation, **kwargs)
         return
-    actual = F.native_swa_infer(*inputs, implementation=implementation, **kwargs)
-    expected = F.native_swa_infer(*inputs, implementation="torch", **kwargs)
-    assert not actual.requires_grad
-    assert_close(actual, expected, inputs[0].dtype)
+    check_dual_reference(
+        partial(F.native_swa_infer, **kwargs),
+        inputs,
+        implementation=implementation,
+        tier=2,
+        backward=False,
+    )
 
 
 @pytest.mark.parametrize(
@@ -372,10 +364,13 @@ def test_swa_infer_accuracy(
         gqa_interleave=layout == "ABAB",
         softmax_scale=dim**-0.5,
     )
-    actual = F.swa_infer(*inputs, implementation=implementation, **options)
-    expected = F.swa_infer(*inputs, implementation="torch", **options)
-    assert not actual.requires_grad
-    _assert_swa_infer_close(actual, expected)
+    check_dual_reference(
+        partial(F.swa_infer, **options),
+        inputs,
+        implementation=implementation,
+        tier=2,
+        backward=False,
+    )
 
 
 @pytest.mark.api("functions.swa")
@@ -612,15 +607,25 @@ def test_swa_accuracy(accuracy_backend, case, lengths, heads, interleave, local_
         gqa_interleave=interleave,
         output_f32=output_f32,
     )
-    reference_inputs = clone_with_grad(inputs)
-    actual = F.swa(*inputs, cq, ck, implementation=implementation, **options)
-    expected = F.swa(*reference_inputs, cq, ck, implementation="torch", **options)
-    upstream = torch.randn_like(actual)
-    actual_grads = torch.autograd.grad(actual, inputs, upstream)
-    expected_grads = torch.autograd.grad(expected, reference_inputs, upstream)
-    assert_close(actual, expected, rtol=output_tolerance[0], atol=output_tolerance[1])
-    for index, (a, b) in enumerate(zip(actual_grads, expected_grads)):
-        assert_close(a, b, rtol=grad_tolerance[0], atol=grad_tolerance[1], name=f"grad[{index}]")
+    if case is not None and case[4] >= 8192:
+        reference_inputs = clone_with_grad(inputs)
+        actual = F.swa(*inputs, cq, ck, implementation=implementation, **options)
+        expected = F.swa(*reference_inputs, cq, ck, implementation="torch", **options)
+        upstream = torch.randn_like(actual)
+        actual_grads = torch.autograd.grad(actual, inputs, upstream)
+        expected_grads = torch.autograd.grad(expected, reference_inputs, upstream)
+        assert_close(actual, expected, rtol=output_tolerance[0], atol=output_tolerance[1])
+        for index, (a, b) in enumerate(zip(actual_grads, expected_grads)):
+            assert_close(a, b, rtol=grad_tolerance[0], atol=grad_tolerance[1], name=f"grad[{index}]")
+        return
+    check_dual_reference(
+        lambda q_in, k_in, v_in, *, implementation: F.swa(
+            q_in, k_in, v_in, cq, ck, implementation=implementation, **options
+        ),
+        inputs,
+        implementation=implementation,
+        tier=2,
+    )
 
 
 @pytest.mark.api("functions.swa")

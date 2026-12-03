@@ -9,12 +9,13 @@ from mojo_opset import functions as F
 from mojo_opset import preload
 from tests._checks import assert_close
 from tests._checks import assert_repeatable
+from tests._checks import check_dual_reference
 from tests._checks import clone_with_grad
 from tests._checks import comparison_dtype
 from tests._compile import compile_fullgraph
 
-ACTIVATION_SHAPES = [(7, 513), (128, 128), (256, 128), (999, 9999), (1024, 10240)]
-SWIGLU_SHAPES = ACTIVATION_SHAPES + [(3072, 3072), (4096, 2048), (257, 480), (8192, 1536), (8192, 2048)]
+ACTIVATION_SHAPES = [(7, 513), (128, 128), (256, 128), (999, 2049), (1024, 2048)]
+SWIGLU_SHAPES = ACTIVATION_SHAPES + [(257, 480), (2048, 1536)]
 
 
 @pytest.mark.api("functions.swiglu")
@@ -26,26 +27,32 @@ SWIGLU_SHAPES = ACTIVATION_SHAPES + [(3072, 3072), (4096, 2048), (257, 480), (81
 def test_swiglu_accuracy(accuracy_backend, dtype, limit, shape, scale_dtype):
     implementation, target, device = accuracy_backend
     generate = torch.rand if shape in ACTIVATION_SHAPES[1:] else torch.randn
-    reference_inputs = tuple(generate(shape, device=device, dtype=dtype, requires_grad=True) for _ in range(2))
+    if shape == (128, 128):
+        inputs = tuple((generate(shape, device=device, dtype=torch.float32) * 2.5 - 1.2).to(dtype).requires_grad_(True) for _ in range(2))
+    else:
+        inputs = tuple(generate(shape, device=device, dtype=dtype, requires_grad=True) for _ in range(2))
     if scale_dtype is not None:
-        reference_inputs += (torch.randn(shape[:-1], device=device, dtype=scale_dtype, requires_grad=True),)
-    actual_inputs = clone_with_grad(reference_inputs)
-    grad_output = torch.randn_like(reference_inputs[0])
+        inputs += (torch.randn(shape[:-1], device=device, dtype=scale_dtype, requires_grad=True),)
+    check_dual_reference(partial(F.swiglu, swiglu_limit=limit), inputs, implementation=implementation)
 
-    gate, up = (x.float() for x in reference_inputs[:2])
-    expected = torch.nn.functional.silu(gate.clamp(max=limit) if limit > 0 else gate) * (
-        up.clamp(-limit, limit) if limit > 0 else up
-    )
-    if scale_dtype is not None:
-        expected = expected * reference_inputs[2].float().unsqueeze(-1)
-    expected = expected.to(dtype)
-    actual = F.swiglu(*actual_inputs, swiglu_limit=limit, implementation=implementation)
-    expected_grads = torch.autograd.grad(expected, reference_inputs, grad_output)
-    actual_grads = torch.autograd.grad(actual, actual_inputs, grad_output)
 
+@pytest.mark.api("functions.swiglu")
+@pytest.mark.accuracy
+@pytest.mark.parametrize("dtype", (torch.bfloat16, torch.float16))
+def test_swiglu_large_shape_on_device(accuracy_backend, dtype):
+    """Guard large-token tiling/indexing boundaries on NPU without CPU overhead."""
+    implementation, target, device = accuracy_backend
+    if not target.startswith("npu.") or implementation == "torch":
+        pytest.skip("NPU large-shape device-reference check")
+    inputs = tuple(torch.randn((16384, 4096), device=device, dtype=dtype, requires_grad=True) for _ in range(2))
+    ref_inputs = clone_with_grad(inputs)
+    actual = F.swiglu(*inputs, implementation=implementation)
+    expected = F.swiglu(*ref_inputs, implementation="torch")
     assert_close(actual, expected, dtype)
-    for actual_grad, expected_grad in zip(actual_grads, expected_grads):
-        assert_close(actual_grad, expected_grad, comparison_dtype((actual_inputs[0], actual_grad)))
+    upstream = torch.randn_like(actual)
+    actual_grads = torch.autograd.grad(actual, inputs, upstream)
+    expected_grads = torch.autograd.grad(expected, ref_inputs, upstream)
+    assert_close(actual_grads, expected_grads, dtype, name="grad")
 
 
 @pytest.mark.api("functions.swiglu")

@@ -2,7 +2,7 @@ import pytest
 import torch
 
 from mojo_opset import modules
-from tests._checks import assert_close
+from tests._checks import check_dual_reference
 
 SDPA_CASES = [(1, 5, 1, 128, 4096, 32), (1, 4, 2, 64, 512, None)]
 
@@ -41,6 +41,9 @@ def make_sdpa_case(case, device):
 def test_sdpa_infer_accuracy(accuracy_backend, case):
     impl, _, device = accuracy_backend
     args = make_sdpa_case(case, device)
-    actual = modules.Sdpa(case[3] ** -0.5, True, implementation=impl)(*args)
-    expected = modules.Sdpa(case[3] ** -0.5, True, implementation="torch")(*args)
-    assert_close(actual, expected, args[0].dtype)
+    check_dual_reference(
+        lambda *xs, implementation: modules.Sdpa(case[3] ** -0.5, True, implementation=implementation)(*xs),
+        args,
+        implementation=impl,
+        backward=False,
+    )

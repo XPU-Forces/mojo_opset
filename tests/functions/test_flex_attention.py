@@ -6,7 +6,9 @@ import torch
 from mojo_opset import functions as F
 from mojo_opset.utils.flex_attention_mask import create_flex_block_mask
 from tests._checks import assert_close
+from tests._checks import assert_dual_close
 from tests._checks import assert_repeatable
+from tests._checks import _relocate_callable
 
 
 def _cross_sample_causal_video_bidir_mask_mod(problem):
@@ -338,17 +340,20 @@ def test_flex_attention_accuracy(
         dtype,
         mask_func,
     )
-    reference_inputs = tuple(x.detach().clone().requires_grad_(True) for x in inputs)
+    cpu_mask = _relocate_callable(partial(F.flex_attention, block_mask=mask, implementation="torch"), golden_dtype=None).keywords["block_mask"]
+    cpu_inputs = tuple(x.detach().cpu().requires_grad_(True) for x in inputs)
+    gold_inputs = tuple(x.detach().cpu().float().requires_grad_(True) for x in inputs)
     actual = F.flex_attention(*inputs, block_mask=mask, implementation=impl)
-    expected = F.flex_attention(*reference_inputs, block_mask=mask, implementation="torch")
-    assert_close(actual, expected, dtype, rtol=5e-3, atol=5e-3)
+    baseline = F.flex_attention(*cpu_inputs, block_mask=cpu_mask, implementation="torch")
+    golden = F.flex_attention(*gold_inputs, block_mask=cpu_mask, implementation="torch")
+    assert_dual_close(actual, baseline, golden, dtype, tier=2, allow_fp32_golden=True)
     length = inputs[0].shape[2]
     seed_scale = torch.tensor(length, dtype=dtype).item() / actual.numel()
     upstream = torch.full_like(actual, seed_scale)
     actual_grads = torch.autograd.grad(actual, inputs, upstream)
-    expected_grads = torch.autograd.grad(expected, reference_inputs, upstream)
-    for a, e in zip(actual_grads, expected_grads):
-        assert_close(a, e, dtype, rtol=5e-3, atol=5e-3)
+    baseline_grads = torch.autograd.grad(baseline, cpu_inputs, upstream.cpu())
+    golden_grads = torch.autograd.grad(golden, gold_inputs, upstream.cpu().float())
+    assert_dual_close(actual_grads, baseline_grads, golden_grads, dtype, tier=2, name="grad", allow_fp32_golden=True)
 
 
 @pytest.mark.api("functions.flex_attention")

@@ -9,8 +9,10 @@ from torch._dynamo.backends.common import aot_autograd
 from mojo_opset import functions
 from mojo_opset import functions as F
 from mojo_opset import preload
+from mojo_opset.kernels.torch.convolution import causal_conv1d_update_state_infer_fwd
+from tests._checks import assert_dual_close
 from tests._checks import assert_repeatable
-from tests._checks import check_forward_backward
+from tests._checks import check_dual_reference
 from tests._compile import compile_fullgraph
 
 from .._checks import assert_close
@@ -80,17 +82,26 @@ def test_causal_conv1d_update_state_accuracy(accuracy_backend, dtype, length, st
     state = torch.randn(2, 17, state_length, device=device, dtype=dtype)
     weight = torch.randn(17, width, device=device, dtype=dtype)
     bias = torch.randn(17, device=device, dtype=dtype)
-    reference_state = state.clone()
+    reference_state = state.cpu().clone()
+    golden_dt = torch.float64 if dtype == torch.float32 else torch.float32
+    golden_state = state.cpu().to(golden_dt).clone()
     ptr = state.data_ptr()
     for current in (x, x[..., :1]):
         actual = F.causal_conv1d_update_state_infer(
             current, state, weight, bias, activation, implementation=implementation
         )
-        expected = F.causal_conv1d_update_state_infer(
-            current, reference_state, weight, bias, activation, implementation="torch"
+        baseline = F.causal_conv1d_update_state_infer(
+            current.cpu(), reference_state, weight.cpu(), bias.cpu(), activation, implementation="torch"
         )
-        assert_close(actual, expected, dtype)
-        assert_close(state, reference_state, rtol=0, atol=0)
+        golden = causal_conv1d_update_state_infer_fwd(
+            current.cpu().to(golden_dt),
+            golden_state,
+            weight.cpu().to(golden_dt),
+            bias.cpu().to(golden_dt),
+            activation,
+        )
+        assert_dual_close(actual, baseline, golden, dtype, allow_fp32_golden=(golden_dt == torch.float32))
+        assert_close(state, reference_state.to(state.device), rtol=0, atol=0)
         assert state.data_ptr() == ptr
 
 
@@ -101,15 +112,18 @@ def test_causal_conv1d_update_state_shapes(accuracy_backend, b, t, d, w, activat
     implementation, _, device = accuracy_backend
     x = torch.randn(b, d, t, device=device, dtype=torch.float16)
     state = torch.randn(b, d, w, device=device, dtype=x.dtype)
-    reference_state = state.clone()
+    reference_state = state.cpu().clone()
+    golden_state = state.cpu().float().clone()
     weight = torch.randn(d, w, device=device, dtype=x.dtype)
     actual = F.causal_conv1d_update_state_infer(x, state, weight, activation=activation, implementation=implementation)
-    expected = F.causal_conv1d_update_state_infer(
-        x, reference_state, weight, activation=activation, implementation="torch"
+    baseline = F.causal_conv1d_update_state_infer(
+        x.cpu(), reference_state, weight.cpu(), activation=activation, implementation="torch"
     )
-    # Preserve the original FP16 update output budget.
-    assert_close(actual, expected, rtol=2e-2, atol=2e-2)
-    assert_close(state, reference_state, rtol=0, atol=0)
+    golden = F.causal_conv1d_update_state_infer(
+        x.cpu().float(), golden_state, weight.cpu().float(), activation=activation, implementation="torch"
+    )
+    assert_dual_close(actual, baseline, golden, x.dtype, allow_fp32_golden=True)
+    assert_close(state, reference_state.to(state.device), rtol=0, atol=0)
 
 
 @pytest.mark.api("functions.causal_conv1d")
@@ -139,7 +153,7 @@ def test_causal_conv1d_options(accuracy_backend, state, varlen, activation):
             **selection,
         )
 
-    check_forward_backward(run, (x, w, bias, residual, h), implementation=accuracy_backend[0])
+    check_dual_reference(run, (x, w, bias, residual, h), implementation=accuracy_backend[0])
 
 
 @pytest.mark.api("functions.causal_conv1d")
@@ -166,7 +180,7 @@ def test_causal_conv1d_strided_inputs(accuracy_backend):
     device = accuracy_backend[2]
     x = torch.randn(2, 64, 17, device=device).transpose(1, 2)
     weight = torch.randn(4, 64, device=device).transpose(0, 1)
-    check_forward_backward(
+    check_dual_reference(
         F.causal_conv1d, (x, weight), implementation=accuracy_backend[0], activation="silu", output_final_state=True
     )
 
@@ -176,34 +190,15 @@ def test_causal_conv1d_strided_inputs(accuracy_backend):
 @pytest.mark.accuracy
 def test_causal_conv1d_accuracy(accuracy_backend, case):
     implementation, target, device = accuracy_backend
-    dtype = case[7]
-    reference_inputs, options, grad_output = make_convolution_case(case, device)
-    actual_inputs = clone_with_grad(reference_inputs)
+    reference_inputs, options, _ = make_convolution_case(case, device)
 
-    def run(inputs, selected):
+    def run(*inputs, implementation):
         x, weight, *optional = inputs
         bias = optional.pop(0) if case[5] else None
         residual = optional.pop(0) if case[6] else None
-        return F.causal_conv1d(x, weight, bias, residual=residual, implementation=selected, **options)[0]
+        return F.causal_conv1d(x, weight, bias, residual=residual, implementation=implementation, **options)[0]
 
-    expected = run(reference_inputs, "torch")
-    actual = run(actual_inputs, implementation)
-    expected_grads = torch.autograd.grad(expected, reference_inputs, grad_output)
-    actual_grads = torch.autograd.grad(actual, actual_inputs, grad_output)
-
-    # Preserve the original training budgets for the existing shape suite.
-    tolerance = {}
-    if case[1:3] != (31, 64):
-        rtol, atol = {
-            torch.float32: (6e-3, 6e-3),
-            torch.float16: (2e-2, 2e-2),
-            torch.bfloat16: (5e-2, 1e-1),
-        }[dtype]
-        tolerance = dict(rtol=rtol, atol=atol)
-    check = partial(assert_close, dtype=dtype, **tolerance)
-    check(actual, expected)
-    for index, (actual_grad, expected_grad) in enumerate(zip(actual_grads, expected_grads)):
-        check(actual_grad, expected_grad, name=f"grad[{index}]")
+    check_dual_reference(run, reference_inputs, implementation=implementation)
 
 
 @pytest.mark.api("functions.causal_conv1d")

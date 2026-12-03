@@ -9,8 +9,9 @@ def rotate_activation_fwd(x):
     rows = x.reshape(-1, dim)
     if dim != padded_dim:
         rows = torch.nn.functional.pad(rows, (0, padded_dim - dim))
-    hadamard = x.new_ones((1, 1))
+    compute_dtype = torch.promote_types(x.dtype, torch.float32)
+    hadamard = x.new_ones((1, 1), dtype=compute_dtype)
     for _ in range(padded_dim.bit_length() - 1):
         hadamard = torch.cat((torch.cat((hadamard, hadamard), 1), torch.cat((hadamard, -hadamard), 1)), 0)
-    output = torch.nn.functional.linear(rows, hadamard) * dim**-0.5
+    output = (torch.nn.functional.linear(rows.to(compute_dtype), hadamard).to(x.dtype) * dim**-0.5).to(x.dtype)
     return output[..., :dim].reshape(x.shape)
