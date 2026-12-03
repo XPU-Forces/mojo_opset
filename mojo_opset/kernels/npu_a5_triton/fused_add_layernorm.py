@@ -9,12 +9,15 @@ from mojo_opset.kernels._triton_utils import align
 from mojo_opset.kernels._triton_utils import ceil_div
 
 COL_BLOCKING_THRESHOLD = 2048
+# Keep wide FP32 tiles within the UB budget of the full-row path.
 TOKEN_BLOCK_SIZE_TABLE = {
-    2048: 4,
-    1024: 8,
-    512: 10,
+    2048: 3,
+    1024: 6,
+    768: 8,
+    512: 12,
     256: 18,
-    128: 24,
+    128: 32,
+    64: 32,
 }
 
 
@@ -23,12 +26,13 @@ def layer_norm_fwd_heuristics(args):
     if args["SINGLE_PASS"] and hidden_dim > COL_BLOCKING_THRESHOLD:
         return 1
     if hidden_dim <= COL_BLOCKING_THRESHOLD:
+        row_limit = max(1, args["n_rows"])
         if hidden_dim in TOKEN_BLOCK_SIZE_TABLE:
-            return TOKEN_BLOCK_SIZE_TABLE[hidden_dim]
+            return min(row_limit, TOKEN_BLOCK_SIZE_TABLE[hidden_dim])
 
         for dim_thresh, block_size in sorted(TOKEN_BLOCK_SIZE_TABLE.items()):
             if hidden_dim <= dim_thresh:
-                return block_size
+                return min(row_limit, block_size)
         return 1
     else:
         return 4
