@@ -95,9 +95,11 @@ def _forward(residual, gate, branch, weight, shift, scale, indices, eps):
     branch = branch.contiguous()
     weight = weight.contiguous()
     indices = indices.contiguous()
-    if gate.stride(1) != 1 or shift.stride(1) != 1 or scale.stride(1) != 1:
+    if gate.stride(1) != 1:
         gate = gate.contiguous()
+    if shift.stride(1) != 1:
         shift = shift.contiguous()
+    if scale.stride(1) != 1:
         scale = scale.contiguous()
     residual_out = torch.empty_like(residual)
     modulated_out = torch.empty_like(residual)
