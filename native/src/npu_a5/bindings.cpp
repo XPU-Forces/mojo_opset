@@ -31,6 +31,10 @@
 #include "moe_scatter/host.h"
 #endif
 
+#ifdef MOJO_NATIVE_WITH_DSA
+#include "dsa/host.h"
+#endif
+
 // The module loads registrations; C++ dispatcher operators enter through torch.ops.
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
 #ifdef MOJO_NATIVE_WITH_MOE_DISPATCH_COMBINE
@@ -94,5 +98,52 @@ TORCH_LIBRARY(mojo_native_a5, m) {
           &mojo::native::a5::ScatterForward);
     m.def("scatter_backward(Tensor input, Tensor? logits, Tensor offsets) -> Tensor",
           &mojo::native::a5::ScatterBackward);
+#endif
+#ifdef MOJO_NATIVE_WITH_DSA
+    m.def("dsa_select_b1(Tensor q_idx, Tensor k_idx, Tensor cu_k, Tensor kpos, Tensor doc_of_q, "
+          "int max_k, int top_k, int candidate_k, int num_sink, int num_local, int storage_k, "
+          "float idx_scale) -> (Tensor, Tensor, Tensor, Tensor, Tensor)",
+          &mojo::native::a5::DsaLmSelectB1);
+    m.def("dsa_extra_gate(Tensor q, Tensor k, Tensor v, Tensor dout, Tensor lse, Tensor delta, "
+          "Tensor cand_sorted, Tensor logw, Tensor extra_pos, Tensor extra_cnt, Tensor cu_k, Tensor doc_of_q, "
+          "float scale) -> (Tensor, Tensor, Tensor)",
+          &mojo::native::a5::DsaLmExtraGate);
+    m.def("dsa_attn_dkdv(Tensor q, Tensor k, Tensor v, Tensor dout, Tensor lse, Tensor delta, "
+          "Tensor cu_k, Tensor active_slots, Tensor st, Tensor cnt, Tensor csr_q, Tensor csr_mask, "
+          "int n_kb_per_seq, float scale) -> (Tensor, Tensor)",
+          &mojo::native::a5::DsaLmAttnDkDv);
+    m.def("dsa_attn_dq(Tensor q, Tensor k, Tensor v, Tensor dout, Tensor lse, Tensor delta, "
+          "Tensor hard_idx, Tensor hard_valid, Tensor cu_k, Tensor doc_of_q, float scale) "
+          "-> (Tensor, Tensor, Tensor)",
+          &mojo::native::a5::DsaLmAttnDq);
+    m.def("dsa_attn_fwd(Tensor q, Tensor k, Tensor v, Tensor hard_idx, Tensor hard_valid, "
+          "Tensor cu_k, Tensor doc_of_q, float scale) -> (Tensor, Tensor)",
+          &mojo::native::a5::DsaLmAttnFwd);
+    m.def("dsa_router_prepare(Tensor q_idx, Tensor k_idx, Tensor cand_sorted, Tensor cand_valid, "
+          "Tensor hard_valid, Tensor cu_k, Tensor kpos, Tensor doc_of_q, int cand_k, int num_sink, "
+          "int num_local, float idx_scale, float inv_temp) -> (Tensor, Tensor)",
+          &mojo::native::a5::DsaLmRouterPrepare);
+    m.def("dsa_router_scores(Tensor q_idx, Tensor k_idx, Tensor cand_sorted, Tensor cand_valid, "
+          "Tensor cu_k, Tensor doc_of_q, float idx_scale) -> Tensor",
+          &mojo::native::a5::DsaLmRouterScores);
+    m.def("dsa_router_dq2(Tensor q_idx, Tensor k_idx, Tensor cand_sorted, Tensor cand_valid, "
+          "Tensor ds_cand, Tensor cu_k, Tensor doc_of_q, float idx_scale) -> Tensor",
+          &mojo::native::a5::DsaLmRouterDq2);
+    m.def("dsa_router_dk2(Tensor q_idx, Tensor k_idx, Tensor csr_ds, Tensor act_k, Tensor st, "
+          "Tensor cnt, Tensor csr_q, float idx_scale) -> Tensor",
+          &mojo::native::a5::DsaLmRouterDk2);
+    m.def("dsa_compute_delta(Tensor out, Tensor dout, Tensor? dlse) -> Tensor",
+          &mojo::native::a5::DsaLmComputeDelta);
+    m.def("dsa_compact_extra(Tensor flags, Tensor cand_valid, Tensor cand_sorted, Tensor logw, int e_cap) "
+          "-> (Tensor, Tensor, Tensor)",
+          &mojo::native::a5::DsaLmCompactExtra);
+    m.def("dsa_finish_delta_pack_edges(Tensor extra_a, Tensor extra_shift, Tensor extra_logm, "
+          "Tensor hard_gate, Tensor hard_mass, Tensor flags, Tensor cand_valid, Tensor hard_valid, "
+          "Tensor logw, Tensor sumw, Tensor cand_sorted, Tensor cu_k, Tensor kpos, Tensor doc_of_q, "
+          "float inv_temp) -> (Tensor, Tensor, Tensor, Tensor, Tensor)",
+          &mojo::native::a5::DsaLmFinishDeltaPackEdges);
+    m.def("dsa_pack_kblk16(Tensor hard_idx, Tensor hard_valid, Tensor cu_k, Tensor kpos, "
+          "Tensor doc_of_q, int n_kb_per_seq, int n_slots) -> (Tensor, Tensor, Tensor, Tensor)",
+          &mojo::native::a5::DsaLmPackKblk16);
 #endif
 }
