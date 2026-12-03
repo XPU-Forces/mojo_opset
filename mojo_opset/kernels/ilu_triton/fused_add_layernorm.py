@@ -143,7 +143,7 @@ def fused_add_layernorm_infer_impl(
 
 @torch.library.custom_op("mojo_ilu_triton::residual_add_layer_norm_infer", mutates_args=())
 def residual_add_layer_norm_infer_fwd(
-    x: torch.Tensor, residual: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor, eps: float,
+    x: torch.Tensor, residual: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor, eps: float, norm_pos: str,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     return fused_add_layernorm_infer_impl(
         x.contiguous(), residual.contiguous(), weight.contiguous(), bias.contiguous(), "pre", eps
@@ -151,6 +151,6 @@ def residual_add_layer_norm_infer_fwd(
 
 
 @residual_add_layer_norm_infer_fwd.register_fake
-def _residual_add_layer_norm_infer_fake(x, residual, weight, bias, eps):
+def _residual_add_layer_norm_infer_fake(x, residual, weight, bias, eps, norm_pos):
     return (torch.empty_like(x, memory_format=torch.contiguous_format),
             torch.empty_like(x, memory_format=torch.contiguous_format))

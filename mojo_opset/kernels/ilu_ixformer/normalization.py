@@ -74,7 +74,7 @@ def group_rms_norm_infer_fwd(input_groups, weight, eps):
 
 @torch.library.custom_op("mojo_ilu_ixformer::residual_add_layer_norm_infer", mutates_args=())
 def residual_add_layer_norm_infer_fwd(
-    x: torch.Tensor, residual: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor, eps: float,
+    x: torch.Tensor, residual: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor, eps: float, norm_pos: str,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     output, summed = ixf_f.residual_layer_norm(
         x.contiguous(), weight.contiguous(), bias.contiguous(), residual=residual.contiguous(),
@@ -84,7 +84,7 @@ def residual_add_layer_norm_infer_fwd(
 
 
 @residual_add_layer_norm_infer_fwd.register_fake
-def _residual_add_layer_norm_infer_fake(x, residual, weight, bias, eps):
+def _residual_add_layer_norm_infer_fake(x, residual, weight, bias, eps, norm_pos):
     return (torch.empty_like(x, memory_format=torch.contiguous_format),
             torch.empty_like(x, memory_format=torch.contiguous_format))
 
