@@ -8,8 +8,10 @@ import triton.language as tl
 from triton.language.extra.cann.extension import extract_slice
 
 from mojo_opset.kernels._npu_triton_utils import get_num_cores
+from mojo_opset.kernels._npu_triton_utils import libentry
 
 
+@libentry()
 @triton.jit
 def _rms_norm_indexed_scale_shift_kernel(
     out_ptr,

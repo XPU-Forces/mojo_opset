@@ -303,6 +303,14 @@ def test_condition_index_above_63(accuracy_backend):
     _check_output(_call(args, implementation), args)
 
 
+def test_eps_changes_between_calls(accuracy_backend):
+    implementation, _, device = accuracy_backend
+    inputs = make_case(_regression_case(3, 5376, 2, 117), device)[:-1]
+    for eps in (1e-5, 0.5, 1e-5):
+        args = (*inputs, eps)
+        _check_output(_call(args, implementation), args)
+
+
 def _strided_inputs(device, hidden=512):
     rows = 7
     x = torch.randn((rows, hidden + 16), dtype=torch.bfloat16, device=device)[:, 16:]
