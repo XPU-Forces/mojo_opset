@@ -12,7 +12,8 @@ from torch._subclasses.fake_tensor import FakeTensorMode
 from mojo_opset import functions
 from mojo_opset import preload
 from mojo_opset.functions._dispatch import load_impl
-from tests._checks import assert_close
+from mojo_opset.kernels.torch.rms_norm_indexed_scale_shift import rms_norm_indexed_scale_shift_fwd as torch_reference
+from tests._checks import assert_dual_close
 from tests._compile import compile_fullgraph
 
 OP = "rms_norm_indexed_scale_shift"
@@ -205,6 +206,7 @@ REGRESSION_CASES = (
     _regression_case(4096, 3072, 64, 114),
     _regression_case(65536, 16, 7, 115),
     _regression_case(4096, 5376, 16, 116, indices_pattern="random"),
+    _regression_case(7, 5376, 3, 118, input_pattern="large_mean_small_variance"),
 )
 
 
@@ -236,6 +238,10 @@ def make_case(case, device):
         residual, gate, branch = rand(rows, hidden), rand(conditions, hidden), rand(rows, hidden)
         weight, shift, scale = rand(hidden), rand(conditions, hidden), rand(conditions, hidden)
         x = (residual.float() + gate[indices].float() * branch.float()).to(torch.bfloat16)
+    elif pattern == "large_mean_small_variance":
+        offsets = (torch.arange(hidden) % 5 - 2) * 0.5
+        x = (64.0 + offsets).to(torch.bfloat16).repeat(rows, 1)
+        weight, shift, scale = rand(hidden), rand(conditions, hidden), rand(conditions, hidden)
     else:
         x, weight, shift, scale = rand(rows, hidden), rand(hidden), rand(conditions, hidden), rand(conditions, hidden)
     if case["indices_pattern"] == "random":
@@ -253,11 +259,17 @@ def _check_output(actual, args):
     assert actual.device == x.device and actual.is_contiguous()
     if x.numel():
         assert all(actual.data_ptr() != tensor.data_ptr() for tensor in args[:-1])
-    # Bound the golden's FP32 temporaries even on the largest model case.
+    weight, shift, scale, indices = (tensor.cpu() for tensor in (weight, shift, scale, indices))
+    weight_fp32, shift_fp32, scale_fp32 = (tensor.float() for tensor in (weight, shift, scale))
+    baseline = torch.empty(x.shape, dtype=x.dtype, device="cpu")
+    golden = torch.empty(x.shape, dtype=torch.float32, device="cpu")
+    # Limit reference intermediates while applying Tier 1 to the whole output.
     for start in range(0, x.shape[0], 4096):
         rows = slice(start, start + 4096)
-        expected = _call((x[rows], weight, shift, scale, indices[rows], eps), "torch")
-        assert_close(actual[rows], expected, torch.bfloat16)
+        x_cpu = x[rows].cpu()
+        baseline[rows] = torch_reference(x_cpu, weight, shift, scale, indices[rows], eps)
+        golden[rows] = torch_reference(x_cpu.float(), weight_fp32, shift_fp32, scale_fp32, indices[rows], eps)
+    assert_dual_close(actual, baseline, golden, x.dtype, tier=1)
 
 
 @pytest.mark.parametrize("case", MODEL_CASES + REGRESSION_CASES, ids=shape_label)
