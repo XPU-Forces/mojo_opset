@@ -665,9 +665,16 @@ def test_timing_measurement_modes_and_input_rotation(monkeypatch):
         "record_function",
         contextmanager(lambda _: (prof_calls.append("start"), (yield), prof_calls.append("end"))[1]),
     )
-    prof_res = timing.measure([lambda: prof_calls.append(0)], prof_adapter, timers=["profiler"], warmup=3, repeats=3)
+    stateful = timing.StatefulWorkload(lambda: prof_calls.append(0), lambda: prof_calls.append("reset"))
+    prof_res = timing.measure(
+        [stateful], prof_adapter, timers=["profiler"], warmup=3, repeats=3,
+        make_flush_buffer=lambda: SimpleNamespace(fill_=lambda _: prof_calls.append("flush")),
+    )
     before = prof_calls[prof_calls.index("capture") + 1 : prof_calls.index("start")]
     assert [v for v in before if isinstance(v, int)] == [0] * 3
+    for index, action in enumerate(prof_calls):
+        if action == "start":
+            assert prof_calls[index - 3:index] == ["reset", "flush", "sync"]
     assert prof_res["profiler_span_us"]["samples"] == [2.0] * 3
 
     # Event-batched timing without per-call sync.
