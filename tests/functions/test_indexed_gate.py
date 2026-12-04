@@ -11,7 +11,7 @@ from torch._subclasses.fake_tensor import FakeTensorMode
 from mojo_opset import functions as F
 from mojo_opset import preload
 from mojo_opset.functions._dispatch import load_impl
-from tests._checks import assert_close
+from tests._checks import assert_dual_close
 from tests._compile import compile_fullgraph
 
 OP = "indexed_gate_infer"
@@ -205,13 +205,27 @@ def _assert_accuracy(output, args):
     x, gate, other, indices = args
     assert output.shape == x.shape and output.dtype == x.dtype and output.device == x.device
     assert output.is_contiguous()
-    if output.numel():
-        assert all(output.untyped_storage().data_ptr() != t.untyped_storage().data_ptr() for t in args)
-    # Bound the peak memory used by the FP32 Torch reference and its comparison.
+    if not output.numel():
+        return
+    assert all(output.untyped_storage().data_ptr() != t.untyped_storage().data_ptr() for t in args)
+
+    gate_cpu = gate.detach().cpu()
+    golden_dtype = torch.float64 if gate_cpu.dtype == torch.float32 else torch.float32
+    golden_gate = gate_cpu.to(golden_dtype)
+    baseline = torch.empty(x.shape, dtype=x.dtype, device="cpu")
+    golden = torch.empty(x.shape, dtype=golden_dtype, device="cpu")
+
+    # Compute CPU references in row blocks, then check Tier 1 over the full output.
     for start in range(0, x.shape[0], 4096):
         window = slice(start, start + 4096)
-        ref = F.indexed_gate_infer(x[window], gate, other[window], indices[window], implementation="torch")
-        assert_close(output[window], ref)
+        x_cpu = x[window].detach().cpu()
+        other_cpu = other[window].detach().cpu()
+        indices_cpu = indices[window].detach().cpu()
+        baseline[window] = F.indexed_gate_infer(x_cpu, gate_cpu, other_cpu, indices_cpu, implementation="torch")
+        selected_gate = golden_gate.index_select(0, indices_cpu)
+        golden[window] = x_cpu.to(golden_dtype) + selected_gate * other_cpu.to(golden_dtype)
+
+    assert_dual_close(output, baseline, golden, dtype=x.dtype, tier=1, name="indexed_gate")
 
 
 @pytest.mark.api("functions." + OP)
@@ -231,6 +245,24 @@ def test_upstream_accuracy(accuracy_backend, case):
     for seed in (0, 1, 2) if case[0] == 256 else (case[4],):
         args = _make_upstream(case, device, seed)
         _assert_accuracy(F.indexed_gate_infer(*args, implementation=implementation), args)
+
+
+@pytest.mark.api("functions." + OP)
+@pytest.mark.accuracy
+@pytest.mark.parametrize("gate_dtype", [torch.bfloat16, torch.float32], ids=["bf16-gate", "fp32-gate"])
+@pytest.mark.parametrize("x_scale,other_scale", [(48.0, 0.25), (0.25, 48.0)], ids=["x-dominant", "gate-dominant"])
+def test_residual_scale_separation(accuracy_backend, gate_dtype, x_scale, other_scale):
+    implementation, _, device = accuracy_backend
+    rows, hidden, conditions = 79, 257, 73
+    rng = torch.Generator().manual_seed(20261204)
+    x = ((torch.rand(rows, hidden, generator=rng) + 0.5) * x_scale).to(device=device, dtype=torch.bfloat16)
+    other = ((torch.rand(rows, hidden, generator=rng) + 0.5) * other_scale).to(device=device, dtype=torch.bfloat16)
+    table = (torch.rand(conditions, 3 * hidden, generator=rng) * 0.5 + 0.75).to(device=device, dtype=gate_dtype)
+    gate = table[:, hidden : 2 * hidden]
+    assert gate.stride() == (3 * hidden, 1) and gate.storage_offset() == hidden
+    indices = torch.arange(rows, dtype=torch.int64, device=device) % conditions
+    args = (x, gate, other, indices)
+    _assert_accuracy(F.indexed_gate_infer(*args, implementation=implementation), args)
 
 
 def _small_args(device, rows=11, hidden=16, conditions=7):
