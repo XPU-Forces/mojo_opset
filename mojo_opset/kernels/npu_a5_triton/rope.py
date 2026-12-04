@@ -9,6 +9,7 @@ from mojo_opset.kernels._npu_triton_utils import get_num_cores
 from mojo_opset.kernels._triton_utils import prepare_lens
 from mojo_opset.kernels._triton_utils import rope_head_first
 from mojo_opset.kernels._triton_utils import tensor_cache
+from mojo_opset.kernels._npu_triton_utils import libentry
 
 
 @tensor_cache
@@ -97,6 +98,7 @@ def _compute_rope_separated(
     return roped_x1, roped_x2
 
 
+@libentry()
 @triton.jit
 def _rot_pos_embed_kernel(
     cos_table_ptr,
@@ -161,6 +163,7 @@ def _rot_pos_embed_kernel(
         )
 
 
+@libentry()
 @triton.autotune(
     configs=[
         triton.Config({"TOKEN_BLOCK_SIZE": 1}),

@@ -1,8 +1,10 @@
 import torch
 import triton
 import triton.language as tl
+from mojo_opset.kernels._npu_triton_utils import libentry
 
 
+@libentry()
 @triton.jit
 def _store_label_cache_triton_kernel(
     label_cache_ptr,

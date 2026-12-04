@@ -475,18 +475,22 @@ def flash_attention_bwd(
         raise NotImplementedError("flash_attention does not yet support an explicit attention mask")
     if dropout_p != 0.0:
         raise NotImplementedError("flash_attention currently supports dropout_p=0 only")
-    return swa_bwd(
-        grad_output,
-        q,
-        k,
-        v,
-        output_f32,
-        softmax_lse,
-        cu_q_lens,
-        cu_k_lens,
-        is_causal=causal,
-        local_window_size=None,
-        global_window_size=None,
-        softmax_scale=softmax_scale,
-        gqa_interleave=False,
-    )
+    del output_f32, softmax_lse
+    q_grad = q.detach().clone().requires_grad_(True)
+    k_grad = k.detach().clone().requires_grad_(True)
+    v_grad = v.detach().clone().requires_grad_(True)
+    with torch.enable_grad():
+        out = _dense_attention_forward(
+            q_grad,
+            k_grad,
+            v_grad,
+            cu_q_lens,
+            cu_k_lens,
+            is_causal=causal,
+            local_window_size=None,
+            global_window_size=None,
+            softmax_scale=softmax_scale,
+            gqa_interleave=False,
+        )[0]
+    dq, dk, dv = torch.autograd.grad(out, (q_grad, k_grad, v_grad), grad_output.to(out.dtype))
+    return dq.to(q.dtype), dk.to(k.dtype), dv.to(v.dtype)

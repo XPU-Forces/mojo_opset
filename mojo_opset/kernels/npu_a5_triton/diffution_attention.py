@@ -6,6 +6,7 @@ from typing import Tuple
 import torch
 import triton
 import triton.language as tl
+from mojo_opset.kernels._npu_triton_utils import libentry
 
 
 @cache
@@ -200,6 +201,7 @@ def micro_kernel_bwd_kv(
     return block_dk, block_dv
 
 
+@libentry()
 @triton.autotune(
     configs=[
         triton.Config(
@@ -428,6 +430,7 @@ def kernel_sda_fwd_up(
         tl.store(ptr_lse, block_lse, mask=mask_lse)
 
 
+@libentry()
 @triton.autotune(
     configs=[
         triton.Config(
@@ -622,6 +625,7 @@ def kernel_sda_fwd_down(
         tl.store(ptr_lse, block_lse, mask=mask_lse)
 
 
+@libentry()
 @triton.autotune(
     configs=[
         triton.Config({"BLOCK_R": 64}),
@@ -679,6 +683,7 @@ def kernel_sda_bwd_d(
         tl.store(ptr_d, block_d, mask=mask_d)
 
 
+@libentry()
 @triton.autotune(
     configs=[
         triton.Config(
@@ -909,6 +914,7 @@ def kernel_sda_bwd_q_up(
         tl.store(ptr_dq, block_dq.to(LOW_TYPE), mask=mask_q)
 
 
+@libentry()
 @triton.autotune(
     configs=[
         triton.Config(
@@ -1104,6 +1110,7 @@ def kernel_sda_bwd_q_down(
         tl.store(ptr_dq, block_dq.to(LOW_TYPE), mask=mask_q)
 
 
+@libentry()
 @triton.autotune(
     configs=[
         triton.Config(
@@ -1245,6 +1252,7 @@ def kernel_sda_bwd_kv_left(
         tl.store(ptr_dv, block_dv.to(LOW_TYPE), mask=mask_kv)
 
 
+@libentry()
 @triton.autotune(
     configs=[
         triton.Config(

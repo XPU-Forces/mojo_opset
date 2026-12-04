@@ -6,6 +6,7 @@ import triton.language as tl
 import triton.language.extra.cann.libdevice as libdevice
 
 from mojo_opset.kernels._npu_triton_utils import get_num_cores
+from mojo_opset.kernels._npu_triton_utils import libentry
 
 
 def dequant_impl(
@@ -50,6 +51,7 @@ def dequant_impl(
     return output_tensor
 
 
+@libentry()
 @triton.autotune(
     configs=[
         triton.Config({"BLOCK_SIZE_M": 8, "multibuffer": True}),
@@ -143,6 +145,7 @@ def static_quant_impl(
     return output.reshape(shape)
 
 
+@libentry()
 @triton.autotune(
     configs=[
         triton.Config({"BLOCK_SIZE_M": 8, "multibuffer": True}),
@@ -236,6 +239,7 @@ def dynamic_quant_impl(
     return output_tensor, quant_scale_tensor.unsqueeze(-1)
 
 
+@libentry()
 @triton.autotune(
     configs=[
         triton.Config({"BLOCK_SIZE_M": 8, "multibuffer": True}),

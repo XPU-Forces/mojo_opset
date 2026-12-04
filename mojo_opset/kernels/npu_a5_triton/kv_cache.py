@@ -3,6 +3,7 @@ import triton
 import triton.language as tl
 
 from mojo_opset.kernels._npu_triton_utils import get_num_cores
+from mojo_opset.kernels._npu_triton_utils import libentry
 
 _MAX_CHUNK_TILE_ELEMS = 16384
 
@@ -25,6 +26,7 @@ def _get_num_subchunks(block_size: int, chunk_size: int) -> int:
     return max(1, triton.cdiv(block_size, chunk_size))
 
 
+@libentry()
 @triton.jit
 def _store_paged_kv_cache_kernel_legacy(
     k_ptr,
@@ -146,6 +148,7 @@ def _store_paged_kv_cache_kernel_legacy(
                 curr_kv_pos += sub_len
 
 
+@libentry()
 @triton.jit
 def _store_paged_kv_cache_chunk_kernel(
     k_ptr,

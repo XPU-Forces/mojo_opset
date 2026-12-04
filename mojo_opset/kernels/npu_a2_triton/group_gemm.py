@@ -3,6 +3,7 @@ import triton
 import triton.language as tl
 
 from mojo_opset.kernels._npu_triton_utils import get_num_cores
+from mojo_opset.kernels._npu_triton_utils import libentry
 
 
 @triton.jit
@@ -254,6 +255,7 @@ def k_grouped_mm_autotune_config():
 
 # Double-buffered 128x256 tiles need 768 KiB of CBUF with FP32 at K=256,
 # exceeding the 512 KiB budget. Halve K for FP32; retain K=256 for FP16/BF16.
+@libentry()
 @triton.autotune(configs=k_grouped_mm_autotune_config(), key=["M", "N"])
 @triton.heuristics({"BLOCK_K": lambda args: 128 if args["A"].dtype == torch.float32 else 256})
 @triton.jit

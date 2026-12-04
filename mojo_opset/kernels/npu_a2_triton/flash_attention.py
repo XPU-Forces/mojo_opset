@@ -9,6 +9,7 @@ import triton.language as tl
 
 from mojo_opset.kernels._npu_triton_utils import get_num_cores
 from mojo_opset.kernels._triton_utils import prepare_chunk_indices
+from mojo_opset.kernels._npu_triton_utils import libentry
 
 def _tensor_to_cpu_list(tensor: torch.Tensor) -> List[int]:
     return [int(x) for x in tensor.detach().cpu().tolist()]
@@ -155,6 +156,7 @@ def _sdpa_infer_single_block(
     return acc_ptr, l_i, m_i
 
 
+@libentry()
 @triton.jit
 def paged_prefill_kernel(
     q_ptr,
@@ -428,6 +430,7 @@ def paged_attention_prefill_impl(
     return o
 
 
+@libentry()
 @triton.jit
 def paged_decode_kernel(
     q_ptr,

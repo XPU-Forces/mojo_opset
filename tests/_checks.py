@@ -398,7 +398,11 @@ def _format_dual_failure(
             tau = atol_val + rtol_val * gc.abs()
             allowed_pt = max_fac_val * err_b if zero_tol else torch.where(tau > 0, scale * tau, max_fac_val * err_b)
             if pointwise_failed:
-                bad_pt = finite & (err_a > allowed_pt)
+                bad_pt = (
+                    finite & (err_a > allowed_pt)
+                    if zero_tol
+                    else finite & torch.where(tau > 0, (err_a / tau) > scale, err_a > allowed_pt)
+                )
                 if bad_pt.any():
                     bad_pos = bad_pt.nonzero().flatten()
                     pointwise_mismatches += int(bad_pos.numel())
@@ -515,7 +519,7 @@ def assert_dual_close(
         return
 
     a_raw, b_raw, g_raw = _to_cpu(actual).reshape(-1), _to_cpu(baseline).reshape(-1), _to_cpu(golden).reshape(-1)
-    work_dtype = torch.float64 if golden.dtype == torch.float64 else torch.float32
+    work_dtype = torch.float64
     default_rtol, default_atol = _DUAL_TOLERANCES.get(budget_dtype, (0.0, 0.0))
     rtol_val = default_rtol if rtol is None else float(rtol)
     atol_val = default_atol if atol is None else float(atol)

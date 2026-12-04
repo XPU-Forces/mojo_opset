@@ -6,6 +6,7 @@ import triton.language as tl
 from math import ceil
 
 from mojo_opset.kernels._nf4 import get_nf4_codebook
+from mojo_opset.kernels._npu_triton_utils import libentry
 
 __910B_UB_MAX_SIZE__ = 192 * 2**10
 __MAX_UB_TILING_SIZE__ = triton.next_power_of_2(__910B_UB_MAX_SIZE__ // 4)
@@ -161,6 +162,7 @@ def __embedding_nf4_dequant__(
         tl.store(__output_vec_ptr, __output_vec, mask=__output_mask)
 
 
+@libentry()
 @triton.heuristics(
     values={
         "BLOCK_EMBEDDING_DIM": lambda args: (

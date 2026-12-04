@@ -7,6 +7,7 @@ import triton.language as tl
 from mojo_opset.kernels._npu_triton_utils import get_num_cores
 
 from mojo_opset.kernels._npu_triton_utils import SRAM_ALIGN_BYTES
+from mojo_opset.kernels._npu_triton_utils import libentry
 
 
 def _is_half_rope_dim_aligned(half_rope_dim: int, dtype_size: int = 2) -> bool:
@@ -123,6 +124,7 @@ def _compute_vision_rope_separated(
     return roped_x1, roped_x2
 
 
+@libentry()
 @triton.jit
 def _vision_rope_apply_kernel(
     q_ptr,

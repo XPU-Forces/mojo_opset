@@ -14,6 +14,7 @@ from mojo_opset.utils.attention_dropout import _CachedLayout
 from mojo_opset.utils.attention_dropout import _dropout_parameters
 from mojo_opset.utils.attention_dropout import _DropoutLayout
 from mojo_opset.utils.attention_dropout import _pack_random_bytes_torch
+from mojo_opset.kernels._npu_triton_utils import libentry
 
 
 
@@ -64,6 +65,7 @@ def _build_dkv_split_schedule(backward_rows, groups, cores, chunk_size=None, *, 
     return {"tasks": tasks, "ranges": ranges}
 
 
+@libentry()
 @triton.jit(do_not_specialize=["NQ", "NK", "KV_STRIDE", "FULL_STRIDE"])
 def _fill_block_table(
     TABLE,
@@ -229,6 +231,7 @@ def _philox4x32(seed, counters):
     return philox4x32_1d(counters, seed64.to(tl.uint32), (seed64 >> 32).to(tl.uint32))
 
 
+@libentry()
 @triton.jit(do_not_specialize=["SEED", "OFFSET", "WORDS"])
 def _fill_random_bytes(OUT, SEED, OFFSET, WORDS, BLOCK: tl.constexpr):
     # One Philox4x32 result supplies all 16 raw bytes, without dropping 3/4 of its bits.
@@ -252,6 +255,7 @@ def _drop_byte_flags(words, THRESHOLD: tl.constexpr):
     return (flags & 0x80808080) >> 7
 
 
+@libentry()
 @triton.jit(do_not_specialize=["SEED", "OFFSET", "TILES"])
 def _fill_q_planes(OUT, SEED, OFFSET, TILES, THRESHOLD: tl.constexpr):
     # Generate two sparse tiles at a time, preserving the raw Philox10 stream.
@@ -314,6 +318,7 @@ def refill_dropout_mask(dropout, *, generator=None, seed=None, offset=0):
     return dropout
 
 
+@libentry()
 @triton.jit(do_not_specialize=["WORDS"])
 def _fill_packed_mask(OUT, SEED_PTR, WORDS, THRESHOLD: tl.constexpr):
     k0 = tl.load(SEED_PTR).to(tl.uint32)

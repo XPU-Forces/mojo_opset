@@ -14,6 +14,7 @@ from mojo_opset.kernels._npu_triton_utils import is_910
 from mojo_opset.utils.flex_attention_mask import _create_sparse_block_from_block_mask
 
 
+from mojo_opset.kernels._npu_triton_utils import libentry
 def _dkdv_cache_options():
     _, version = get_ascend_compiler_version()
     return {} if version is not None and version >= Version("3.6.0") else {"intra_cache_num": 2, "inter_cache_num": 1}
@@ -36,6 +37,7 @@ def _persistent_launch_config(num_tasks):
     return (min(_get_num_aicore(), num_tasks),), num_tasks
 
 
+@libentry()
 @triton.jit(
     do_not_specialize=[
         "stride_mask_m",
@@ -373,6 +375,7 @@ def bwd_dq_block_mn(
 
 
 
+@libentry()
 @triton.jit(
     do_not_specialize=[
         "stride_mask_m",
@@ -595,6 +598,7 @@ def flex_attention_backward_dq_kernel(
         )
 
 
+@libentry()
 @triton.jit(
     do_not_specialize=[
         "stride_mask_m",
@@ -988,6 +992,7 @@ def _bwd_dkdv_qblock_range(
 #   - split : 同一 (hkv, kv_block) 的不同 sub_id 写 DK_PARTIAL 不同 sub_id 维, 无竞争
 #   - 被 split 的 kv_block 不会被 direct 路径写入 (host 侧保证互斥)
 # ===========================================================================
+@libentry()
 @triton.jit(
     do_not_specialize=[
         "stride_mask_m",
@@ -1228,6 +1233,7 @@ def flex_attention_backward_dkdv_kernel_tasklist(
 # 写入语义: tl.store 覆盖写 DK/DV。被 split 的 kv_block 仅由 split 路径写 partial,
 #           direct 路径不写这些 kv_block (host 侧保证互斥), 故覆盖安全。
 # ===========================================================================
+@libentry()
 @triton.autotune(
     configs=[
         triton.Config({"BLOCK_N": 32}),
@@ -2068,6 +2074,7 @@ def _get_num_vector_core():
 # ============================================================================
 # Kernel: create_mask_kernel
 # ============================================================================
+@libentry()
 @triton.jit
 def create_mask_kernel(
     OUT, stride_ob, stride_oh, stride_oq, stride_ok: tl.constexpr,
@@ -2246,6 +2253,7 @@ def _run_create_mask_stripe(problem, mask_type, q_start, q_height, kv_len_padded
 # ============================================================================
 # Kernel: block_classify_kernel
 # ============================================================================
+@libentry()
 @triton.jit(
     do_not_specialize=["stride_mq", "Q_NUM_BLOCKS", "KV_NUM_BLOCKS", "NUM_TASKS"]
 )
@@ -2316,6 +2324,7 @@ def _classify_stripe_from_hbm(stripe_buffer, q_height, kv_len, flags_buf, Q_BLOC
 # ============================================================================
 # Kernel: pack_partial_blocks_kernel
 # ============================================================================
+@libentry()
 @triton.jit(
     do_not_specialize=[
         "stride_mq", "stride_mk", "stride_offset_q",

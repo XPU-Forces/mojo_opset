@@ -12,6 +12,7 @@ from torch.nn.attention.flex_attention import create_mask as _torch_create_mask
 from mojo_opset.kernels._npu_triton_utils import get_num_cores
 from mojo_opset.utils.flex_attention_mask import _create_sparse_block_from_block_mask
 from mojo_opset.utils.target import get_torch_device as _get_torch_device
+from mojo_opset.kernels._npu_triton_utils import libentry
 
 
 TILE_BLOCK_SIZE = 128
@@ -29,6 +30,7 @@ def _persistent_launch_config(num_tasks):
     return (min(_get_num_aicore(), num_tasks),), num_tasks
 
 
+@libentry()
 @triton.jit(
     do_not_specialize=[
         "stride_mask_m",
@@ -373,6 +375,7 @@ def bwd_dq_block_mn(
     return dq * SM_SCALE
 
 
+@libentry()
 @triton.jit(
     do_not_specialize=[
         "stride_mask_m",
@@ -602,6 +605,7 @@ def flex_attention_backward_dq_kernel(
         )
 
 
+@libentry()
 @triton.jit(
     do_not_specialize=[
         "stride_mask_m",
@@ -1226,6 +1230,7 @@ def _get_num_vector_core():
 # ============================================================================
 # Kernel: create_mask_kernel
 # ============================================================================
+@libentry()
 @triton.jit
 def create_mask_kernel(
     OUT, stride_ob, stride_oh, stride_oq, stride_ok: tl.constexpr,
@@ -1412,6 +1417,7 @@ def _run_create_mask_stripe(
 # ============================================================================
 # Kernel: block_classify_kernel
 # ============================================================================
+@libentry()
 @triton.jit(
     do_not_specialize=["stride_mq", "Q_NUM_BLOCKS", "KV_NUM_BLOCKS", "NUM_TASKS"]
 )
@@ -1483,6 +1489,7 @@ def _classify_stripe_from_hbm(stripe_buffer, q_height, kv_len, flags_buf, Q_BLOC
 # ============================================================================
 # Kernel: pack_partial_blocks_kernel
 # ============================================================================
+@libentry()
 @triton.jit(
     do_not_specialize=[
         "stride_mq", "stride_mk", "stride_offset_q",

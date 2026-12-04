@@ -3,8 +3,10 @@ import torch
 import triton
 import triton.language as tl
 from .embedding import __embedding_nf4_dequant__
+from mojo_opset.kernels._npu_triton_utils import libentry
 
 
+@libentry()
 @triton.heuristics(
     values={
         "BLOCK_SIZE_S": lambda args: min(triton.next_power_of_2(
@@ -142,6 +144,7 @@ def _n_gram_prefill_launch(
     return output
 
 
+@libentry()
 @triton.jit
 def n_gram_decode_kernel(
     output_ids: torch.Tensor,  # [bs, oe_vocab_sizes.size(0)]

@@ -64,7 +64,7 @@ def layer_norm_quant_fwd(x, weight, bias, smooth_scale, eps, quant_dtype, symmet
 
 @torch.library.custom_op("mojo_npu_torch_npu::rms_norm_fp32", mutates_args=())
 def _rms_norm_fp32(x: torch.Tensor, weight: torch.Tensor, eps: float) -> torch.Tensor:
-    return F.rms_norm(x.float(), [x.shape[-1]], weight.float(), eps)
+    return torch_npu.npu_rms_norm(x.float(), weight.float(), eps)[0]
 
 
 @_rms_norm_fp32.register_fake
