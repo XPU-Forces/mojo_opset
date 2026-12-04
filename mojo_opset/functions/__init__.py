@@ -38,6 +38,7 @@ from .over_encoding import embedding_nf4_dequant
 from .over_encoding import n_gram_decode
 from .over_encoding import n_gram_prefill
 from .over_encoding import over_encoding_decode
+from .pack_seq import pack_seq
 from .paged_attention import paged_decode_gqa_infer
 from .paged_attention import paged_decode_swa_infer
 from .paged_attention import paged_prefill_gqa_infer
@@ -97,6 +98,7 @@ __all__ = [
     "n_gram_prefill",
     "native_swa_infer",
     "over_encoding_decode",
+    "pack_seq",
     "paged_decode_gqa_infer",
     "paged_decode_swa_infer",
     "paged_prefill_gqa_infer",
