@@ -24,7 +24,7 @@ def _gate_window_rows(start, C: tl.constexpr, GC: tl.constexpr):
 
 
 @triton.jit
-def _load_gate(gate, cols, start, H: tl.constexpr, C: tl.constexpr, SG: tl.constexpr, GC: tl.constexpr):
+def _load_gate(gate, cols, start, H: tl.constexpr, C: tl.constexpr, SG, GC: tl.constexpr):
     row, valid_row = _gate_window_rows(start, C, GC)
     active = valid_row[:, None] & (cols[None, :] < H)
     return tl.load(gate + row[:, None] * SG + cols[None, :], active, other=0)
@@ -39,7 +39,7 @@ def _row_address(ids, lane, start, C: tl.constexpr, GC: tl.constexpr):
 
 
 @triton.jit
-def _dense(x, other, rows, cols, R, H: tl.constexpr, SX: tl.constexpr, SO: tl.constexpr):
+def _dense(x, other, rows, cols, R, H: tl.constexpr, SX, SO):
     mask = (rows[:, None] < R) & (cols[None, :] < H)
     a = tl.load(x + rows[:, None] * SX + cols[None, :], mask, other=0)
     b = tl.load(other + rows[:, None] * SO + cols[None, :], mask, other=0)
@@ -56,18 +56,18 @@ def _indexed_gate_kernel(
     R,
     H: tl.constexpr,
     C: tl.constexpr,
-    SX: tl.constexpr,
-    SG: tl.constexpr,
-    SO: tl.constexpr,
+    SX,
+    SG,
+    SO,
     SY: tl.constexpr,
-    SI: tl.constexpr,
+    SI,
     BR: tl.constexpr,
     BC: tl.constexpr,
     GC: tl.constexpr,
     NC: tl.constexpr,
-    NR: tl.constexpr,
 ):
     pid = tl.program_id(0)
+    row_cores = tl.num_programs(0) // NC
     row_core, col_core = pid // NC, pid % NC
     row_lanes = tl.arange(0, BR)
     col_lanes = tl.arange(0, BC)
@@ -77,7 +77,7 @@ def _indexed_gate_kernel(
         first = _load_gate(gate, cols, 0, H, C, SG, GC)
         initial_rows = (row_core * BR + row_lanes).to(tl.int64)
         a, b = _dense(x, other, initial_rows, cols, R, H, SX, SO)
-        for row_tile in range(row_core, row_tiles, NR):
+        for row_tile in range(row_core, row_tiles, row_cores):
             rows = (row_tile * BR + row_lanes).to(tl.int64)
             valid_rows = rows < R
             ids = tl.load(indices + rows * SI, valid_rows, other=0)
@@ -96,7 +96,7 @@ def _indexed_gate_kernel(
                     prior = al.extract_slice(selected, (lane, 0), (1, BC), (1, 1))
                     selected = al.insert_slice(selected, tl.where(active, value, prior), (lane, 0), (1, BC), (1, 1))
             mask = valid_rows[:, None] & (cols[None, :] < H)
-            next_a, next_b = _dense(x, other, rows + NR * BR, cols, R, H, SX, SO)
+            next_a, next_b = _dense(x, other, rows + row_cores * BR, cols, R, H, SX, SO)
             result = a.to(tl.float32) + selected.to(tl.float32) * b.to(tl.float32)
             tl.store(out + rows[:, None] * SY + cols[None, :], result, mask)
             a, b = next_a, next_b
@@ -140,7 +140,6 @@ def _launch(output, x, gate, other, indices):
         tile_cols,
         gate_rows,
         column_cores,
-        row_cores,
         enable_fp_fusion=False,
         multibuffer=False,
     )
