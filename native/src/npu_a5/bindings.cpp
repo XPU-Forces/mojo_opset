@@ -35,6 +35,10 @@
 #include "dsa/host.h"
 #endif
 
+#ifdef MOJO_NATIVE_WITH_SQRT_SOFTPLUS
+#include "sqrt_softplus/host.h"
+#endif
+
 // The module loads registrations; C++ dispatcher operators enter through torch.ops.
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
 #ifdef MOJO_NATIVE_WITH_MOE_DISPATCH_COMBINE
@@ -145,5 +149,10 @@ TORCH_LIBRARY(mojo_native_a5, m) {
     m.def("dsa_pack_kblk16(Tensor hard_idx, Tensor hard_valid, Tensor cu_k, Tensor kpos, "
           "Tensor doc_of_q, int n_kb_per_seq, int n_slots) -> (Tensor, Tensor, Tensor, Tensor)",
           &mojo::native::a5::DsaLmPackKblk16);
+#endif
+#ifdef MOJO_NATIVE_WITH_SQRT_SOFTPLUS
+    m.def("sqrt_softplus_forward(Tensor x) -> Tensor", &mojo::native::sqrt_softplus_forward);
+    m.def("sqrt_softplus_backward(Tensor grad_output, Tensor x, Tensor output) -> Tensor",
+          &mojo::native::sqrt_softplus_backward);
 #endif
 }
