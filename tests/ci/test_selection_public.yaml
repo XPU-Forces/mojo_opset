@@ -521,6 +521,36 @@ operators:
             - tests/performance/modules/test_over_encoding.py
           950/performance:
             - tests/performance/modules/test_over_encoding.py
+  expand_pools_and_append_tail:
+    rules:
+      - paths:
+          - mojo_opset/functions/expand_pools_and_append_tail.py
+          - mojo_opset/kernels/torch/expand_pools_and_append_tail.py
+          - mojo_opset/kernels/npu_a2_triton/expand_pools_and_append_tail.py
+          - mojo_opset/kernels/npu_a5_triton/expand_pools_and_append_tail.py
+        jobs:
+          910b/performance:
+            - tests/performance/functions/test_expand_pools_and_append_tail.py
+          910b/triton:
+            - tests/functions/test_expand_pools_and_append_tail.py
+          950/performance:
+            - tests/performance/functions/test_expand_pools_and_append_tail.py
+          950/triton:
+            - tests/functions/test_expand_pools_and_append_tail.py
+      - paths:
+          - tests/functions/test_expand_pools_and_append_tail.py
+        jobs:
+          910b/triton:
+            - tests/functions/test_expand_pools_and_append_tail.py
+          950/triton:
+            - tests/functions/test_expand_pools_and_append_tail.py
+      - paths:
+          - tests/performance/functions/test_expand_pools_and_append_tail.py
+        jobs:
+          910b/performance:
+            - tests/performance/functions/test_expand_pools_and_append_tail.py
+          950/performance:
+            - tests/performance/functions/test_expand_pools_and_append_tail.py
   flash_attention:
     rules:
       - paths:
