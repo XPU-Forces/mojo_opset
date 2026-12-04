@@ -12,6 +12,8 @@ from pathlib import Path
 
 import torch
 
+from tests.performance._workload import StatefulWorkload
+
 SAMPLE_PREFIX = "mojo_perf_sample_"
 
 
@@ -98,6 +100,11 @@ def kernel_spans(
     return samples
 
 
+def _prepare(function):
+    if isinstance(function, StatefulWorkload):
+        function.prepare()
+
+
 def measure(
     fn,
     adapter,
@@ -134,27 +141,32 @@ def measure(
         raise ValueError("rotate requires at least two independent callables")
     cursor = 0
 
-    def invoke():
+    def next_workload():
         nonlocal cursor
         function = functions[cursor % len(functions)]
         cursor += 1
-        return function()
+        return function
 
     synchronize = adapter.runtime.synchronize
 
     for function in functions:
+        _prepare(function)
         function()  # Initialize every rotated instance, including saved backward state.
     for _ in range(warmup):
-        invoke()
+        function = next_workload()
+        _prepare(function)
+        function()
     synchronize()  # Includes lazy imports, JIT and autotuning, all outside measurement.
 
     metrics = {}
     if "e2e" in timers:
         e2e = []
         for _ in range(repeats):
+            function = next_workload()
+            _prepare(function)
             synchronize()
             start = time.perf_counter_ns()
-            result = invoke()
+            result = function()
             synchronize()
             e2e.append((time.perf_counter_ns() - start) / 1000)
             del result
@@ -168,11 +180,16 @@ def measure(
         start_event.record()
         end_event.record()
         synchronize()
+        if batch != 1 and any(isinstance(function, StatefulWorkload) for function in functions):
+            raise ValueError("Event batching is unavailable for workloads that reset between calls")
         for _ in range(repeats):
+            calls = [next_workload() for _ in range(batch)]
+            for function in calls:
+                _prepare(function)
             synchronize()
             start_event.record()
-            for _ in range(batch):
-                result = invoke()
+            for function in calls:
+                result = function()
                 del result
             end_event.record()
             synchronize()
@@ -183,9 +200,11 @@ def measure(
         profile_fn = functions[0]
         flush_buffer = make_flush_buffer() if make_flush_buffer is not None else None
         for _ in range(warmup):
+            _prepare(profile_fn)
             profile_fn()
         synchronize()
         for index in range(repeats):
+            _prepare(profile_fn)
             if flush_buffer is not None:
                 flush_buffer.fill_(index + 1)
             synchronize()
