@@ -13,6 +13,7 @@ from mojo_opset import functions as F
 from mojo_opset import preload
 from mojo_opset.functions._dispatch import load_impl
 from tests._checks import assert_close
+from tests._checks import assert_dual_close
 from tests._compile import compile_fullgraph
 
 OP = "indexed_gate_rms_norm_scale_shift_infer"
@@ -362,16 +363,55 @@ def _call(args, implementation):
     return F.indexed_gate_rms_norm_scale_shift_infer(*args, implementation=implementation)
 
 
-def _check(actual, expected, args):
+def _check_metadata(actual, args):
     assert len(actual) == 2
-    for output, reference in zip(actual, expected):
+    for output in actual:
         assert output.shape == args[0].shape and output.dtype == torch.bfloat16
         assert output.device == args[0].device and output.is_contiguous()
-        assert_close(output, reference, torch.bfloat16)
         if output.numel():
             assert all(output.data_ptr() != x.data_ptr() for x in args[:-1])
     if actual[0].numel():
         assert actual[0].data_ptr() != actual[1].data_ptr()
+
+
+def _golden(residual, gate, branch, weight, shift, scale, indices, eps):
+    residual, gate, branch, weight, shift, scale = (x.float() for x in (residual, gate, branch, weight, shift, scale))
+    updated = residual + gate.index_select(0, indices) * branch
+    # RMSNorm consumes the BF16 residual. Both golden returns expose their FP32 values before output casts.
+    values = updated.to(torch.bfloat16).float()
+    variance = values.square().mean(dim=-1, keepdim=True)
+    normalized = values * torch.rsqrt(variance + eps) * weight
+    modulated = normalized * (1 + scale.index_select(0, indices)) + shift.index_select(0, indices)
+    return updated, modulated
+
+
+def _cpu_references(args):
+    residual, gate, branch, weight, shift, scale, indices = (x.cpu() for x in args[:-1])
+    eps = args[-1]
+    baseline = tuple(torch.empty(residual.shape, dtype=torch.bfloat16, device="cpu") for _ in range(2))
+    golden = tuple(torch.empty(residual.shape, dtype=torch.float32, device="cpu") for _ in range(2))
+    # Bound per-row temporary storage for the large model cases. The checks still aggregate over each full output.
+    rows_per_chunk = max(1, (1 << 20) // residual.size(1))
+    for start in range(0, residual.size(0), rows_per_chunk):
+        rows = slice(start, start + rows_per_chunk)
+        inputs = (residual[rows], gate, branch[rows], weight, shift, scale, indices[rows], eps)
+        for dest, value in zip(baseline, _call(inputs, "torch")):
+            dest[rows] = value
+        for dest, value in zip(golden, _golden(*inputs)):
+            dest[rows] = value
+    return baseline, golden
+
+
+def _check_accuracy(actual, args, *, reference_args=None):
+    _check_metadata(actual, args)
+    baseline, golden = _cpu_references(args if reference_args is None else reference_args)
+    assert_dual_close(actual[0], baseline[0], golden[0], torch.bfloat16, tier=1, name="updated_residual")
+    assert_dual_close(actual[1], baseline[1], golden[1], torch.bfloat16, tier=1, name="modulated")
+
+
+def _check_graph(actual, eager, args):
+    _check_metadata(actual, args)
+    assert_close(actual, eager, torch.bfloat16)
 
 
 @pytest.mark.parametrize("case", CASE_PARAMS)
@@ -384,9 +424,8 @@ def test_accuracy(accuracy_backend, case):
         return
     args = make_case(case, device)
     before = tuple(x.clone() for x in args[:-1])
-    expected = _call(args, "torch")
     actual = _call(args, implementation)
-    _check(actual, expected, args)
+    _check_accuracy(actual, args)
     for source, snapshot in zip(args[:-1], before):
         assert torch.equal(source, snapshot)
     if case["id"] == "cuda_affine_boundary":
@@ -411,7 +450,7 @@ def test_fullgraph(accuracy_backend, case, backend):
             if step:
                 args[0].add_(0.25)
                 args[6].copy_((args[6] + 1) % case["conditions"])
-            _check(compiled(*args), _call(args, "torch"), args)
+            _check_graph(compiled(*args), _call(args, implementation), args)
     finally:
         torch._dynamo.reset()
 
@@ -441,13 +480,13 @@ def test_npu_graph(accuracy_backend, case):
             args[6].copy_((args[6] + 1) % case["conditions"])
         graph.replay()
         torch.npu.synchronize()
-        _check(actual, _call(args, "torch"), args)
+        _check_graph(actual, _call(args, implementation), args)
 
 
 def test_default_dispatch(accuracy_backend):
     _, _, device = accuracy_backend
     args = make_case(CASES[0], device)
-    _check(_call(args, None), _call(args, "torch"), args)
+    _check_accuracy(_call(args, None), args)
 
 
 @pytest.mark.parametrize("mode", ("empty", "strided", "storage_offset", "stream"))
@@ -478,7 +517,26 @@ def test_boundaries(accuracy_backend, mode):
         stream.synchronize()
     else:
         actual = _call(args, implementation)
-    _check(actual, _call(args, "torch"), args)
+    _check_accuracy(actual, args)
+
+
+@pytest.mark.parametrize("pattern", ("imbalanced_residual", "large_mean_small_variance"))
+def test_accuracy_stress(accuracy_backend, pattern):
+    implementation, _, device = accuracy_backend
+    args = make_case(dict(CASES[4], rows=257, hidden_size=5376), device)
+    residual, gate, branch, weight, _, _, _, _ = args
+    gate.mul_(0.25).add_(0.75)
+    weight.mul_(0.125).add_(1.0)
+    if pattern == "imbalanced_residual":
+        midpoint = residual.size(0) // 2
+        residual[:midpoint].mul_(16).add_(16)
+        branch[:midpoint].mul_(1 / 16)
+        residual[midpoint:].mul_(1 / 16)
+        branch[midpoint:].mul_(16).add_(16)
+    else:
+        residual.mul_(0.25).add_(32)
+        branch.mul_(0.0625)
+    _check_accuracy(_call(args, implementation), args)
 
 
 @pytest.mark.parametrize("conditions", (18, 24))
@@ -491,7 +549,7 @@ def test_large_condition_tables(accuracy_backend, conditions):
         indices_segments=[dict(start=0, rows=128, condition=0), dict(start=128, rows=129, condition=conditions - 1)],
     )
     args = make_model_case(case, device)
-    _check(_call(args, implementation), _call(args, "torch"), args)
+    _check_accuracy(_call(args, implementation), args)
 
 
 def test_condition_table_large_row_stride(accuracy_backend):
@@ -517,10 +575,10 @@ def test_condition_table_large_row_stride(accuracy_backend):
             wide_table[row].copy_(args[slot][row])
         wide_args[slot] = wide_table
 
-    _check(_call(wide_args, "triton"), _call(args, "torch"), wide_args)
+    _check_accuracy(_call(wide_args, "triton"), wide_args, reference_args=args)
     for slot in (0, 2, 6):
         args[slot] = wide_args[slot] = args[slot][:1]
-    _check(_call(wide_args, "triton"), _call(args, "torch"), wide_args)
+    _check_accuracy(_call(wide_args, "triton"), wide_args, reference_args=args)
 
 
 def test_schema_and_fake(accuracy_backend):
@@ -545,6 +603,20 @@ def test_reference_rounding():
     updated, output = _call(args, "torch")
     assert torch.equal(updated, args[0])
     assert torch.equal(output, torch.full_like(output, 1.2265625))
+    golden_updated, golden_output = _golden(*args)
+    assert golden_updated.dtype == golden_output.dtype == torch.float32
+    expected_fp32 = torch.rsqrt(torch.tensor(1 + args[-1], dtype=torch.float32)) * 1.125 * 1.09375
+    assert torch.equal(golden_output, expected_fp32.expand_as(golden_output))
+
+    # A gated update exactly halfway between BF16 values rounds before RMSNorm.
+    residual = torch.ones((1, 2), dtype=torch.bfloat16)
+    gate = torch.full((1, 2), 1 / 256, dtype=torch.bfloat16)
+    branch = torch.tensor([[1, 0]], dtype=torch.bfloat16)
+    weight = torch.ones(2, dtype=torch.bfloat16)
+    zeros = torch.zeros_like(gate)
+    updated_fp32, modulated_fp32 = _golden(residual, gate, branch, weight, zeros, zeros, torch.tensor([0]), 0.0)
+    assert torch.equal(updated_fp32, torch.tensor([[1 + 1 / 256, 1]]))
+    assert torch.equal(modulated_fp32, torch.ones_like(modulated_fp32))
     # Rounding the RMS result before the affine operation gives a different value.
     premature = (torch.full_like(output, 1.125) * (1 + args[5]) + args[4]).to(torch.bfloat16)
     assert not torch.equal(output, premature)
