@@ -51,9 +51,17 @@ _LARGE_BD = 2048
 _LARGE_BD_FWD_MEM_MULT = 5.5
 _LARGE_BD_BWD_MEM_MULT = 16.0
 _LARGE_BD_BWD_RECOMPUTE_MEM_MULT = 22.0
-# Largest D that uses an exact (non-power-of-2) BD. Beyond this the UB budget caps
-# BD at 4096 and D > BD raises, so there is nothing to gain from going higher.
-_EXACT_BD_MAX = 4096
+# Largest D that uses an exact (non-power-of-2) BD. Measured on Ascend950PR
+# through the public wrapper (T=256, BT=1, cold compile) with the heaviest flags
+# (HAS_WEIGHT+HAS_BIAS+HAS_DRESIDUAL+RECOMPUTE_OUTPUT, STORE_DRESIDUAL=False):
+# bwd recompute fits UB at D=5280 and overflows at D=5300, so 5280 is the
+# 2-byte-input ceiling. A 4-byte input (fp32) adds a full-width fp32 load buffer
+# and overflows earlier: fwd and bwd both fit at D=4200 and fwd already overflows
+# at D=4300, so the fp32 ceiling is 4200. Above these cutoffs BD falls back to
+# PoT, where bwd already fails for D>4096; the exact path is what makes that range
+# runnable at all.
+_EXACT_BD_MAX = 5280
+_EXACT_BD_MAX_FP32 = 4200
 
 # ACTIVATION constexpr: 0 = swish/silu, 1 = sigmoid
 _ACTIVATION_SWISH = 0
@@ -112,12 +120,12 @@ _AUTOTUNE_BT_VALS = (1, 2, 4, 8, 16, 32, 64, 128)
 _AUTOTUNE_FWD_CONFIGS = [
     triton.Config({'BT': bt, 'EVEN_SHAPE': even})
     for bt in _AUTOTUNE_BT_VALS
-    for even in (True,)
+    for even in (False, True)
 ]
 _AUTOTUNE_BWD_CONFIGS = [
     triton.Config({'BT': bt, 'EVEN_SHAPE': even})
     for bt in _AUTOTUNE_BT_VALS
-    for even in (True,)
+    for even in (False, True)
 ]
 
 
@@ -174,6 +182,7 @@ def _get_rms_norm_gated_tiles(
     is_forward: bool,
     *,
     recompute_output: bool = False,
+    dtype_size: int = 4,
 ) -> tuple[int, int]:
     """Return (BD, BT) for row-tiled kernels under UB constraints."""
     # BD: fit feature dim with BT=1 using a single-row budget.
@@ -188,19 +197,20 @@ def _get_rms_norm_gated_tiles(
     # cap it. Measured on Ascend950PR: D=1200 fwd -64.9% / bwd -64.0%, D=50 fwd
     # -46.6% / bwd -41.3%. A smaller BD also frees UB budget for a larger BT, which
     # halves the tile count and therefore the SET_FLAG/WAIT_FLAG sync pairs.
-    # Exact BD is kept up to _EXACT_BD_MAX. Above that the UB budget caps BD at 4096
-    # anyway (D > BD raises below), so the PoT branch is only a safety net for the
-    # multi-buffered large-tile path; it was calibrated against PoT shapes, so do not
-    # widen this further without re-measuring _LARGE_BD_*_MEM_MULT.
+    # Exact BD is kept up to the measured dtype-dependent ceiling. Above that the
+    # UB budget caps BD and D > BD raises below, so the PoT branch is only a safety
+    # net for the multi-buffered large-tile path; it was calibrated against PoT
+    # shapes, so do not widen this further without re-measuring _LARGE_BD_*_MEM_MULT.
     # Measured on Ascend950PR (T=8192, fp32): D=2049 fwd 641.0 -> 210.5 us (-67.2%),
     # D=3000 fwd 534.4 -> 234.3 us (-56.2%). Both also fix a pre-existing bwd UB
     # overflow at BD=4096 (needed 2491392 bits vs 1200000 available).
+    exact_max = _EXACT_BD_MAX if dtype_size <= 2 else _EXACT_BD_MAX_FP32
     BD = compute_ub_block_size(
         dim_size=D,
         memory_multiplier=_BD_MEM_MULT,
         safety_margin=_UB_SAFETY_MARGIN,
         fallback=_FALLBACK_MAX_BD,
-        desired=(D if D <= _EXACT_BD_MAX else triton.next_power_of_2(D)),
+        desired=(D if D <= exact_max else triton.next_power_of_2(D)),
     )
     if D > BD:
         raise RuntimeError(
@@ -232,12 +242,14 @@ def _launch_config(
     *,
     is_forward: bool,
     recompute_output: bool = False,
+    dtype_size: int = 4,
 ) -> tuple[int, int, int]:
     """Return (BD, BT, NS) for a grid-stride launch over T rows."""
     BD, BT = _get_rms_norm_gated_tiles(
         D=D,
         is_forward=is_forward,
         recompute_output=recompute_output,
+        dtype_size=dtype_size,
     )
     # BT here is only the host UB-model bound; the kernels autotune the launched BT,
     # so NS must not depend on it (idle programs just store their zeroed dw/db rows).
@@ -516,7 +528,15 @@ def rms_norm_gated_fwd(
         residual_out = None
     rstd = torch.empty((T,), dtype=torch.float, device=x.device)
 
-    BD, _, NS = _launch_config(T=T, D=D, device_index=x.device.index, is_forward=True)
+    dtype_size = max(
+        x.dtype.itemsize,
+        g.dtype.itemsize,
+        y.dtype.itemsize,
+        residual.dtype.itemsize if residual is not None else 0,
+    )
+    BD, _, NS = _launch_config(
+        T=T, D=D, device_index=x.device.index, is_forward=True, dtype_size=dtype_size
+    )
     act_id = _activation_id(activation=activation)
     rms_norm_gated_fwd_kernel[(NS,)](
         x=x,
@@ -569,12 +589,19 @@ def rms_norm_gated_bwd(
     dresidual_in = torch.empty_like(x) if has_residual and dx.dtype != x.dtype else None
     y = torch.empty(T, D, dtype=dy.dtype, device=dy.device) if recompute_output else None
 
+    dtype_size = max(
+        x.dtype.itemsize,
+        g.dtype.itemsize,
+        dy.dtype.itemsize,
+        dresidual.dtype.itemsize if dresidual is not None else 0,
+    )
     BD, _, NS = _launch_config(
         T=T,
         D=D,
         device_index=x.device.index,
         is_forward=False,
         recompute_output=recompute_output,
+        dtype_size=dtype_size,
     )
 
     dw = torch.empty((NS, D), dtype=torch.float, device=weight.device) if weight is not None else None
