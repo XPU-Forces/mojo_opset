@@ -3,6 +3,7 @@
 from mojo_opset.utils._exports import extend_bindings as _extend_bindings
 
 OPS = {
+    "mhc_coefficients": "mhc_coefficients",
     "gemm": "dense_gemm",
     "mxfp8_dequant_gemm": "dense_gemm",
     "mxfp4_gemm": "dense_gemm",
