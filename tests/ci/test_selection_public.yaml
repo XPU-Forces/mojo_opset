@@ -33,6 +33,24 @@ common:
       910b/*: full
       950/*: full
 operators:
+  mhc_coefficients:
+    rules:
+      - paths:
+          - mojo_opset/functions/mhc_coefficients.py
+          - mojo_opset/kernels/npu_a2_triton/mhc_coefficients.py
+          - mojo_opset/kernels/npu_a5_triton/mhc_coefficients.py
+          - mojo_opset/kernels/torch/mhc_coefficients.py
+          - tests/functions/test_mhc_coefficients.py
+          - tests/performance/functions/test_mhc_coefficients.py
+        jobs:
+          910b/triton:
+            - tests/functions/test_mhc_coefficients.py
+          910b/performance:
+            - tests/performance/functions/test_mhc_coefficients.py
+          950/triton:
+            - tests/functions/test_mhc_coefficients.py
+          950/performance:
+            - tests/performance/functions/test_mhc_coefficients.py
   apply_penalties_temperature:
     rules:
       - paths:
