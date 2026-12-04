@@ -1,4 +1,4 @@
-"""Shard whole pytest parameter groups across jobs, with one worker per NPU."""
+"""Select affected tests, then shard whole pytest parameter groups across jobs, with one worker per NPU."""
 
 import argparse
 import os
@@ -49,7 +49,7 @@ def worker(args):
     )
     shard = GroupedShard(args.shard_offset + args.worker, args.shard_count)
     status = pytest.main([
-        "-q", "tests/functions", "tests/modules", "--mojo-target", "npu.a2",
+        "-q", *(args.tests or ("tests/functions", "tests/modules")), "--mojo-target", "npu.a2",
         "--mojo-implementation", args.implementation, "--check", "all", "-ra",
         f"--junitxml=test-results/worker-{args.worker}.xml",
     ], plugins=[shard])
@@ -58,7 +58,27 @@ def worker(args):
     return int(status)
 
 
+def resolve_targets(args):
+    """Resolve the CI test selection for this job; None means there is nothing to run."""
+    from ci_selection import resolve
+
+    selection = resolve(f"910b/{args.implementation}")
+    reason = f" ({selection.reason})" if selection.reason else ""
+    print(f"Test selection for 910b/{args.implementation}: {selection.mode}{reason}", flush=True)
+    for path in selection.changed:
+        print(f"  changed: {path}", flush=True)
+    for path in selection.files:
+        print(f"  selected: {path}", flush=True)
+    if selection.mode == "empty":
+        print("No tests selected for this job; skipping the NPU run.", flush=True)
+        return None
+    return selection.targets
+
+
 def run_all(args):
+    targets = resolve_targets(args)
+    if targets is None:
+        return 0
     import torch
     import torch_npu  # noqa: F401
 
@@ -87,7 +107,8 @@ def run_all(args):
                 log = files.enter_context((reports / f"worker-{rank}.log").open("w"))
                 command = [sys.executable, str(Path(__file__).resolve()), "--implementation", args.implementation,
                            "--cards", str(args.cards), "--worker", str(rank),
-                           "--shard-offset", str(args.shard_offset), "--shard-count", str(args.shard_count)]
+                           "--shard-offset", str(args.shard_offset), "--shard-count", str(args.shard_count),
+                           "--tests", *targets]
                 processes[rank] = subprocess.Popen(command, env=env, stdout=log, stderr=subprocess.STDOUT)
                 print(f"Started worker {rank} on device {device}", flush=True)
             pending = dict(processes)
@@ -129,6 +150,7 @@ if __name__ == "__main__":
     parser.add_argument("--shard-offset", type=int, default=0)
     parser.add_argument("--shard-count", type=int)
     parser.add_argument("--worker", type=int)
+    parser.add_argument("--tests", nargs="*", help="test targets chosen by the selection step")
     args = parser.parse_args()
     if args.shard_count is None:
         args.shard_count = args.cards
