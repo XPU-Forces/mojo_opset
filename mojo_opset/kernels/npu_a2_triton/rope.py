@@ -20,12 +20,37 @@ ROPE_TOKEN_BLOCK_SIZE_TABLE = {
 }
 
 SRAM_ALIGNMENT = 32
+_MOJO_UB_LIMIT_BYTES = 192 * 1024
+_MOJO_ROPE_UB_SAFETY_FACTOR = 4
 
 
 # When the half RoPE dimension satisfies the SRAM byte-alignment requirement,
 # we can leverage a more efficient extension API to perform the RoPE computation.
 def _is_half_rope_dim_aligned(half_rope_dim: int, dtype_size: int = 2) -> bool:
     return (half_rope_dim * dtype_size) % SRAM_ALIGNMENT == 0
+
+
+def _mojo_limit_token_block_size_by_ub(
+    token_block_size: int,
+    n_qh: int,
+    n_kh: int,
+    rope_dim: int,
+    compute_dtype_size: int,
+) -> int:
+    denominator = (n_qh + n_kh) * rope_dim * compute_dtype_size * _MOJO_ROPE_UB_SAFETY_FACTOR
+    max_allowed_block_size = _MOJO_UB_LIMIT_BYTES // denominator
+    return max(1, min(token_block_size, max_allowed_block_size))
+
+
+def _get_token_block_size_opt(
+    n_qh: int,
+    n_kh: int,
+    rope_dim: int,
+    compute_dtype_size: int,
+) -> int:
+    return _mojo_limit_token_block_size_by_ub(
+        _get_token_block_size(n_qh, n_kh), n_qh, n_kh, rope_dim, compute_dtype_size
+    )
 
 
 def _get_token_block_size(n_qh: int, n_kh: int) -> int:
@@ -227,54 +252,39 @@ def _rope_inplace_kernel(
 
         global_seq_offsets = seq_offsets
 
-        cos_token_ptr = cos_ptr + batch_idx * cos_batch_stride + seq_offsets[:, None] * cos_seq_stride
-        sin_token_ptr = sin_ptr + batch_idx * sin_batch_stride + seq_offsets[:, None] * sin_seq_stride
-
         half_rope_dim_offsets = tl.arange(0, half_rope_dim)
-        half_rope_dim_mask = half_rope_dim_offsets < half_rope_dim
+        tile_mask = seq_mask[:, None, None]
+        cos_base = cos_ptr + batch_idx * cos_batch_stride + seq_offsets[:, None, None] * cos_seq_stride
+        sin_base = sin_ptr + batch_idx * sin_batch_stride + seq_offsets[:, None, None] * sin_seq_stride
 
-        cos_block_1 = tl.load(
-            cos_token_ptr + half_rope_dim_offsets[None, :],
-            mask=seq_mask[:, None] & half_rope_dim_mask[None, :],
-            other=0,
-        )
-        sin_block_1 = tl.load(
-            sin_token_ptr + half_rope_dim_offsets[None, :],
-            mask=seq_mask[:, None] & half_rope_dim_mask[None, :],
-            other=0,
-        )
+        cos_tile_1 = tl.load(cos_base + half_rope_dim_offsets[None, None, :], mask=tile_mask, other=0.0)
+        sin_tile_1 = tl.load(sin_base + half_rope_dim_offsets[None, None, :], mask=tile_mask, other=0.0)
         if CAST_CACHE_TO_FP32:
-            cos_block_1 = cos_block_1.to(tl.float32)
-            sin_block_1 = sin_block_1.to(tl.float32)
+            cos_tile_1 = cos_tile_1.to(tl.float32)
+            sin_tile_1 = sin_tile_1.to(tl.float32)
         if CACHE_HALVES_REPEATED:
-            cos_block_2 = cos_block_1
-            sin_block_2 = sin_block_1
+            cos_tile_2 = cos_tile_1
+            sin_tile_2 = sin_tile_1
         else:
-            cos_block_2 = tl.load(
-                cos_token_ptr + half_rope_dim + half_rope_dim_offsets[None, :],
-                mask=seq_mask[:, None] & half_rope_dim_mask[None, :],
-                other=0,
+            cos_tile_2 = tl.load(
+                cos_base + half_rope_dim + half_rope_dim_offsets[None, None, :],
+                mask=tile_mask,
+                other=0.0,
             )
-            sin_block_2 = tl.load(
-                sin_token_ptr + half_rope_dim + half_rope_dim_offsets[None, :],
-                mask=seq_mask[:, None] & half_rope_dim_mask[None, :],
-                other=0,
+            sin_tile_2 = tl.load(
+                sin_base + half_rope_dim + half_rope_dim_offsets[None, None, :],
+                mask=tile_mask,
+                other=0.0,
             )
             if CAST_CACHE_TO_FP32:
-                cos_block_2 = cos_block_2.to(tl.float32)
-                sin_block_2 = sin_block_2.to(tl.float32)
+                cos_tile_2 = cos_tile_2.to(tl.float32)
+                sin_tile_2 = sin_tile_2.to(tl.float32)
 
         head_q_offsets = tl.arange(0, n_qh)
         head_k_offsets = tl.arange(0, n_kh)
 
-        cos_tile_1 = tl.reshape(cos_block_1, (TOKEN_BLOCK_SIZE, 1, half_rope_dim), can_reorder=True)
-        cos_tile_2 = tl.reshape(cos_block_2, (TOKEN_BLOCK_SIZE, 1, half_rope_dim), can_reorder=True)
-        sin_tile_1 = tl.reshape(sin_block_1, (TOKEN_BLOCK_SIZE, 1, half_rope_dim), can_reorder=True)
-        sin_tile_2 = tl.reshape(sin_block_2, (TOKEN_BLOCK_SIZE, 1, half_rope_dim), can_reorder=True)
-
         if ALIGNED:
             rope_dim_offsets = tl.arange(0, rope_dim)
-            rope_dim_mask = rope_dim_offsets < rope_dim
 
             q_offsets = (
                 batch_idx * q_batch_stride
@@ -283,14 +293,12 @@ def _rope_inplace_kernel(
                 + nope_dim
                 + rope_dim_offsets[None, None, :]
             )
-            q_mask = seq_mask[:, None, None] & (head_q_offsets[None, :, None] < n_qh) & rope_dim_mask[None, None, :]
-
-            q_tile = tl.load(q_ptr + q_offsets, mask=q_mask, other=0.0).to(sin_block_1.dtype)
+            q_tile = tl.load(q_ptr + q_offsets, mask=tile_mask, other=0.0).to(tl.float32)
             q_tile = _compute_rope(
                 q_tile, sin_tile_1, sin_tile_2, cos_tile_1, cos_tile_2,
                 n_qh, half_rope_dim, TOKEN_BLOCK_SIZE, INVERSE,
-            )
-            tl.store(q_ptr + q_offsets, q_tile, mask=q_mask)
+            ).to(q_ptr.dtype.element_ty)
+            tl.store(q_ptr + q_offsets, q_tile, mask=tile_mask)
 
             k_offsets = (
                 batch_idx * k_batch_stride
@@ -299,14 +307,12 @@ def _rope_inplace_kernel(
                 + nope_dim
                 + rope_dim_offsets[None, None, :]
             )
-            k_mask = seq_mask[:, None, None] & (head_k_offsets[None, :, None] < n_kh) & rope_dim_mask[None, None, :]
-
-            k_tile = tl.load(k_ptr + k_offsets, mask=k_mask, other=0).to(sin_block_1.dtype)
+            k_tile = tl.load(k_ptr + k_offsets, mask=tile_mask, other=0.0).to(tl.float32)
             k_tile = _compute_rope(
                 k_tile, sin_tile_1, sin_tile_2, cos_tile_1, cos_tile_2,
                 n_kh, half_rope_dim, TOKEN_BLOCK_SIZE, INVERSE,
-            )
-            tl.store(k_ptr + k_offsets, k_tile, mask=k_mask)
+            ).to(k_ptr.dtype.element_ty)
+            tl.store(k_ptr + k_offsets, k_tile, mask=tile_mask)
         else:
             q_offsets_half1 = (
                 batch_idx * q_batch_stride
@@ -323,17 +329,13 @@ def _rope_inplace_kernel(
                 + half_rope_dim
                 + half_rope_dim_offsets[None, None, :]
             )
-            q_half_mask = (
-                seq_mask[:, None, None] & (head_q_offsets[None, :, None] < n_qh) & half_rope_dim_mask[None, None, :]
-            )
-
-            q_tile_1 = tl.load(q_ptr + q_offsets_half1, mask=q_half_mask, other=0.0).to(sin_block_1.dtype)
-            q_tile_2 = tl.load(q_ptr + q_offsets_half2, mask=q_half_mask, other=0.0).to(sin_block_1.dtype)
+            q_tile_1 = tl.load(q_ptr + q_offsets_half1, mask=tile_mask, other=0.0).to(tl.float32)
+            q_tile_2 = tl.load(q_ptr + q_offsets_half2, mask=tile_mask, other=0.0).to(tl.float32)
             new_q_1, new_q_2 = _compute_rope_separated(
                 q_tile_1, q_tile_2, sin_tile_1, sin_tile_2, cos_tile_1, cos_tile_2, INVERSE,
             )
-            tl.store(q_ptr + q_offsets_half1, new_q_1, mask=q_half_mask)
-            tl.store(q_ptr + q_offsets_half2, new_q_2, mask=q_half_mask)
+            tl.store(q_ptr + q_offsets_half1, new_q_1.to(q_ptr.dtype.element_ty), mask=tile_mask)
+            tl.store(q_ptr + q_offsets_half2, new_q_2.to(q_ptr.dtype.element_ty), mask=tile_mask)
 
             k_offsets_half1 = (
                 batch_idx * k_batch_stride
@@ -350,17 +352,13 @@ def _rope_inplace_kernel(
                 + half_rope_dim
                 + half_rope_dim_offsets[None, None, :]
             )
-            k_half_mask = (
-                seq_mask[:, None, None] & (head_k_offsets[None, :, None] < n_kh) & half_rope_dim_mask[None, None, :]
-            )
-
-            k_tile_1 = tl.load(k_ptr + k_offsets_half1, mask=k_half_mask, other=0.0).to(sin_block_1.dtype)
-            k_tile_2 = tl.load(k_ptr + k_offsets_half2, mask=k_half_mask, other=0.0).to(sin_block_1.dtype)
+            k_tile_1 = tl.load(k_ptr + k_offsets_half1, mask=tile_mask, other=0.0).to(tl.float32)
+            k_tile_2 = tl.load(k_ptr + k_offsets_half2, mask=tile_mask, other=0.0).to(tl.float32)
             new_k_1, new_k_2 = _compute_rope_separated(
                 k_tile_1, k_tile_2, sin_tile_1, sin_tile_2, cos_tile_1, cos_tile_2, INVERSE,
             )
-            tl.store(k_ptr + k_offsets_half1, new_k_1, mask=k_half_mask)
-            tl.store(k_ptr + k_offsets_half2, new_k_2, mask=k_half_mask)
+            tl.store(k_ptr + k_offsets_half1, new_k_1.to(k_ptr.dtype.element_ty), mask=tile_mask)
+            tl.store(k_ptr + k_offsets_half2, new_k_2.to(k_ptr.dtype.element_ty), mask=tile_mask)
 
 
 def _normalize_to_bsnd(
@@ -485,7 +483,7 @@ def _rope_fwd_impl(
     half_rope_dim = rope_dim // 2
 
     is_aligned = _is_half_rope_dim_aligned(half_rope_dim)
-    token_block_size = _get_token_block_size(n_q_head, n_kv_head)
+    token_block_size = _get_token_block_size_opt(n_q_head, n_kv_head, rope_dim, 4)
     # The table is tuned for repeated cache halves. General unaligned caches
     # keep four sin/cos tiles live and need a smaller A2 local-memory tile.
     if not is_aligned and not cache_halves_repeated:
@@ -588,7 +586,7 @@ def _rope_bwd_impl(
     half_rope_dim = rope_dim // 2
 
     is_aligned = _is_half_rope_dim_aligned(half_rope_dim)
-    token_block_size = _get_token_block_size(n_q_head, n_kv_head)
+    token_block_size = _get_token_block_size_opt(n_q_head, n_kv_head, rope_dim, 4)
     if not is_aligned and not cache_halves_repeated:
         token_block_size = min(token_block_size, 16)
     num_seq_blocks = (seq_len + token_block_size - 1) // token_block_size
