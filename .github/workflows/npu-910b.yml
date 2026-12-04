@@ -111,6 +111,9 @@ jobs:
         with:
           persist-credentials: false
           submodules: ${{ matrix.implementation == 'native' && 'recursive' || 'false' }}
+          # Full history is required to diff the change against its base revision
+          # for CI test selection.
+          fetch-depth: 0
 
       - name: Install dependencies
         timeout-minutes: 10
