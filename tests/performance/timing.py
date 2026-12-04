@@ -100,11 +100,6 @@ def kernel_spans(
     return samples
 
 
-def _prepare(function):
-    if isinstance(function, StatefulWorkload):
-        function.prepare()
-
-
 def measure(
     fn,
     adapter,
@@ -141,32 +136,42 @@ def measure(
         raise ValueError("rotate requires at least two independent callables")
     cursor = 0
 
-    def next_workload():
+    def invoke():
         nonlocal cursor
         function = functions[cursor % len(functions)]
         cursor += 1
-        return function
+        return function()
+
+    def prepare_next():
+        function = functions[cursor % len(functions)]
+        if isinstance(function, StatefulWorkload):
+            function.prepare()
+
+    stateful = any(isinstance(function, StatefulWorkload) for function in functions)
+    if stateful and "event" in timers and batch != 1:
+        raise ValueError("Event batching is unavailable for workloads that reset between calls")
 
     synchronize = adapter.runtime.synchronize
 
     for function in functions:
-        _prepare(function)
+        if isinstance(function, StatefulWorkload):
+            function.prepare()
         function()  # Initialize every rotated instance, including saved backward state.
     for _ in range(warmup):
-        function = next_workload()
-        _prepare(function)
-        function()
+        if stateful:
+            prepare_next()
+        invoke()
     synchronize()  # Includes lazy imports, JIT and autotuning, all outside measurement.
 
     metrics = {}
     if "e2e" in timers:
         e2e = []
         for _ in range(repeats):
-            function = next_workload()
-            _prepare(function)
+            if stateful:
+                prepare_next()
             synchronize()
             start = time.perf_counter_ns()
-            result = function()
+            result = invoke()
             synchronize()
             e2e.append((time.perf_counter_ns() - start) / 1000)
             del result
@@ -180,16 +185,13 @@ def measure(
         start_event.record()
         end_event.record()
         synchronize()
-        if batch != 1 and any(isinstance(function, StatefulWorkload) for function in functions):
-            raise ValueError("Event batching is unavailable for workloads that reset between calls")
         for _ in range(repeats):
-            calls = [next_workload() for _ in range(batch)]
-            for function in calls:
-                _prepare(function)
+            if stateful:
+                prepare_next()
             synchronize()
             start_event.record()
-            for function in calls:
-                result = function()
+            for _ in range(batch):
+                result = invoke()
                 del result
             end_event.record()
             synchronize()
@@ -198,13 +200,16 @@ def measure(
 
     def profile_samples():
         profile_fn = functions[0]
+        prepare_profile = profile_fn.prepare if isinstance(profile_fn, StatefulWorkload) else None
         flush_buffer = make_flush_buffer() if make_flush_buffer is not None else None
         for _ in range(warmup):
-            _prepare(profile_fn)
+            if prepare_profile is not None:
+                prepare_profile()
             profile_fn()
         synchronize()
         for index in range(repeats):
-            _prepare(profile_fn)
+            if prepare_profile is not None:
+                prepare_profile()
             if flush_buffer is not None:
                 flush_buffer.fill_(index + 1)
             synchronize()
