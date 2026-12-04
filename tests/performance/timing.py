@@ -12,6 +12,8 @@ from pathlib import Path
 
 import torch
 
+from tests.performance._workload import StatefulWorkload
+
 SAMPLE_PREFIX = "mojo_perf_sample_"
 
 
@@ -140,11 +142,24 @@ def measure(
         cursor += 1
         return function()
 
+    def prepare_next():
+        function = functions[cursor % len(functions)]
+        if isinstance(function, StatefulWorkload):
+            function.prepare()
+
+    stateful = any(isinstance(function, StatefulWorkload) for function in functions)
+    if stateful and "event" in timers and batch != 1:
+        raise ValueError("Event batching is unavailable for workloads that reset between calls")
+
     synchronize = adapter.runtime.synchronize
 
     for function in functions:
+        if isinstance(function, StatefulWorkload):
+            function.prepare()
         function()  # Initialize every rotated instance, including saved backward state.
     for _ in range(warmup):
+        if stateful:
+            prepare_next()
         invoke()
     synchronize()  # Includes lazy imports, JIT and autotuning, all outside measurement.
 
@@ -152,6 +167,8 @@ def measure(
     if "e2e" in timers:
         e2e = []
         for _ in range(repeats):
+            if stateful:
+                prepare_next()
             synchronize()
             start = time.perf_counter_ns()
             result = invoke()
@@ -169,6 +186,8 @@ def measure(
         end_event.record()
         synchronize()
         for _ in range(repeats):
+            if stateful:
+                prepare_next()
             synchronize()
             start_event.record()
             for _ in range(batch):
@@ -181,11 +200,16 @@ def measure(
 
     def profile_samples():
         profile_fn = functions[0]
+        prepare_profile = profile_fn.prepare if isinstance(profile_fn, StatefulWorkload) else None
         flush_buffer = make_flush_buffer() if make_flush_buffer is not None else None
         for _ in range(warmup):
+            if prepare_profile is not None:
+                prepare_profile()
             profile_fn()
         synchronize()
         for index in range(repeats):
+            if prepare_profile is not None:
+                prepare_profile()
             if flush_buffer is not None:
                 flush_buffer.fill_(index + 1)
             synchronize()
