@@ -11,6 +11,10 @@
 
 #include "swa/registration.h"
 
+#ifdef MOJO_NATIVE_WITH_MAGI_ATTENTION
+#include "magi_attention/host.h"
+#endif
+
 #ifdef MOJO_NATIVE_WITH_VWN
 #include "vwn/host.h"
 #endif
@@ -34,6 +38,13 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
 #endif
 #ifdef MOJO_NATIVE_WITH_DENSE_GEMM
     mojo::native::RegisterDenseGemm(m);
+#endif
+#ifdef MOJO_NATIVE_WITH_MAGI_ATTENTION
+    m.def("magi_attention_cube_cores", &mojo::native::a5::MagiAttentionCubeCores);
+    m.def("magi_attention_forward", &mojo::native::a5::MagiAttentionForward);
+    m.def("magi_attention_forward_dropout", &mojo::native::a5::MagiAttentionForwardDropout);
+    m.def("magi_attention_backward", &mojo::native::a5::MagiAttentionBackward);
+    m.def("magi_attention_backward_dropout", &mojo::native::a5::MagiAttentionBackwardDropout);
 #endif
 }
 
