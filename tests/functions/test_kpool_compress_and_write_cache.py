@@ -11,11 +11,13 @@ from mojo_opset import Target
 from mojo_opset import functions as F
 from mojo_opset import preload
 from mojo_opset.functions._dispatch import load_impl
+from tests._checks import assert_dual_close
 from tests._compile import compile_fullgraph
 
 HEAD = 128
 PAGE = 64
 FP8 = torch.float8_e4m3fn
+HADAMARD_SCALE = HEAD**-0.5
 
 
 @dataclass(frozen=True)
@@ -30,6 +32,7 @@ class Case:
     mode: str = "write"
     seed: int = 20261103
     page: int = PAGE
+    large_mean_logits: bool = False
 
 
 PERF_CASES = [
@@ -49,15 +52,23 @@ CORRECTNESS_CASES = [
     Case("all_masked", 5, 4, layout="all_masked"),
     Case("write_return", 8, 16, round_scale=False, mode="write_return"),
     Case("return_only", 3, 4, mode="return"),
+    Case("large_mean_logits_p4", 65, 4, mode="write_return", large_mean_logits=True),
+    Case("large_mean_logits_p16", 33, 16, round_scale=False, mode="write_return", large_mean_logits=True),
 ]
 
 
 def make_inputs(case):
     rng = torch.Generator().manual_seed(case.seed)
     shape = (case.n, case.pool, HEAD)
-    k = torch.randn(shape, generator=rng).to(torch.bfloat16)
-    score = torch.randn(shape, generator=rng).to(k.dtype)
+    k = torch.randn(shape, generator=rng)
+    score = torch.randn(shape, generator=rng)
     ape = torch.randn((case.pool, HEAD), generator=rng)
+    if case.large_mean_logits:
+        k = k * 0.5 + 1.5
+        score = score * 0.0625
+        # FP32 bias supplies the common shift without erasing BF16 score differences.
+        ape = ape * 0.0625 + 128.0
+    k, score = k.bfloat16(), score.bfloat16()
     cache = torch.full((case.blocks, case.page, HEAD + 4), 0xA5, dtype=torch.uint8)
     loc = torch.arange(case.n, dtype=getattr(torch, case.index))
     mask = None
@@ -70,6 +81,19 @@ def make_inputs(case):
         loc.fill_(-1)
         mask = torch.zeros(case.n, dtype=torch.bool)
     return cache, k, score, ape, loc, mask
+
+
+def rotated_keys(x):
+    for stride in (1, 2, 4, 8, 16, 32, 64):
+        pairs = x.reshape(x.shape[0], HEAD // (2 * stride), 2, stride)
+        a, b = pairs.unbind(2)
+        x = torch.stack((a + b, a - b), dim=2).reshape(x.shape[0], HEAD)
+    return x * HADAMARD_SCALE
+
+
+def quantization_scale(x, rounded):
+    scale = x.abs().amax(dim=1).clamp_min(1e-4) * (1 / 448.0)
+    return torch.exp2(torch.ceil(torch.log2(scale))) if rounded else scale
 
 
 def reference(case, k, score, ape, mask):
@@ -93,25 +117,24 @@ def reference(case, k, score, ape, mask):
     pool_hi = (pooled + pool_error).bfloat16().float()
     pool_radius = torch.maximum(pooled_bf16 - pool_lo, pool_hi - pooled_bf16)
 
-    x = pooled_bf16
-    for stride in (1, 2, 4, 8, 16, 32, 64):
-        pairs = x.reshape(x.shape[0], HEAD // (2 * stride), 2, stride)
-        a, b = pairs.unbind(2)
-        x = torch.stack((a + b, a - b), dim=2).reshape(x.shape[0], HEAD)
-    normalization = 0.08838834764831845
-    rotated = x * normalization
+    rotated = rotated_keys(pooled_bf16)
     # Each Hadamard coefficient has the same magnitude. A BF16 midpoint
     # crossing before rotation can therefore affect even near-zero outputs.
     radius = (
         pool_radius.sum(dim=1, keepdim=True) + 8 * eps * pooled_bf16.abs().sum(dim=1, keepdim=True)
-    ) * normalization
+    ) * HADAMARD_SCALE
     x = rotated.bfloat16().float()
     lower = (rotated - radius).bfloat16().float()
     upper = (rotated + radius).bfloat16().float()
-    scale = x.abs().amax(dim=1).clamp_min(1e-4) * (1 / 448.0)
-    if case.round_scale:
-        scale = torch.exp2(torch.ceil(torch.log2(scale)))
-    return (x / scale[:, None]).clamp(-448, 448).to(FP8), scale, lower, upper
+    scale = quantization_scale(x, case.round_scale)
+    keys = (x / scale[:, None]).clamp(-448, 448).to(FP8)
+
+    # Evaluate the same stored inputs in FP64 through pooling and rotation.
+    # The golden pre-quantization keys let the baseline account for FP8 rounding.
+    golden_weights = (score.double() + ape.double()).softmax(dim=1)
+    golden_keys = rotated_keys((k.double() * golden_weights).sum(dim=1))
+    golden_scale = quantization_scale(golden_keys, case.round_scale)
+    return (keys, scale, lower, upper), (golden_keys, golden_scale)
 
 
 def offsets(loc, page):
@@ -124,7 +147,20 @@ def offsets(loc, page):
     )
 
 
-def check_payload(actual_k, actual_scale, expected_k, expected_scale, lower, upper, rounded):
+def check_payload(actual_k, actual_scale, baseline, golden, rounded, *, name):
+    expected_k, expected_scale, lower, upper = baseline
+    golden_keys, golden_scale = golden
+    # Scale is computed from BF16 rotated keys. Dequantization also includes the FP8 rounding.
+    observed = actual_k.float()
+    assert_dual_close(actual_scale, expected_scale, golden_scale, torch.bfloat16, tier=1, name=f"{name} scale")
+    assert_dual_close(
+        observed * actual_scale[:, None],
+        expected_k.float() * expected_scale[:, None],
+        golden_keys,
+        FP8,
+        tier=1,
+        name=f"{name} dequantized keys",
+    )
     torch.testing.assert_close(actual_scale, expected_scale, rtol=0 if rounded else 0.008, atol=0)
     actual = actual_k.view(torch.uint8).to(torch.int16)
     expected = expected_k.view(torch.uint8).to(torch.int16)
@@ -132,7 +168,6 @@ def check_payload(actual_k, actual_scale, expected_k, expected_scale, lower, upp
     actual = torch.where(actual >= 128, 128 - actual, actual)
     expected = torch.where(expected >= 128, 128 - expected, expected)
     delta = (actual - expected).abs()
-    observed = actual_k.float()
     # Compare in numeric space against the FP8-rounded endpoints using the
     # scale already checked above. This keeps the allowance local to each value.
     scale = actual_scale[:, None]
@@ -143,7 +178,7 @@ def check_payload(actual_k, actual_scale, expected_k, expected_scale, lower, upp
     if bad.any():
         row, column = bad.nonzero()[0].tolist()
         raise AssertionError(
-            f"FP8 mismatch at row {row}, dim {column}: got {observed[row, column].item()}, "
+            f"{name} FP8 mismatch at row {row}, dim {column}: got {observed[row, column].item()}, "
             f"expected {expected_k[row, column].float().item()}, "
             f"interval [{lo[row, column].item()}, {hi[row, column].item()}], "
             f"scale {actual_scale[row].item()}, max code distance {delta.max().item()}"
@@ -152,7 +187,7 @@ def check_payload(actual_k, actual_scale, expected_k, expected_scale, lower, upp
 
 def check(case, original, device_values, result):
     cache, k, score, ape, loc, mask = original
-    expected_k, expected_scale, lower, upper = reference(case, k, score, ape, mask)
+    baseline, golden = reference(case, k, score, ape, mask)
     actual = device_values[0].cpu()
     untouched = torch.ones(cache.numel(), dtype=torch.bool)
     if case.mode != "return":
@@ -161,11 +196,10 @@ def check(case, original, device_values, result):
         check_payload(
             flat[k_off].view(FP8),
             flat[s_off].flatten().view(torch.float32),
-            expected_k,
-            expected_scale,
-            lower,
-            upper,
+            baseline,
+            golden,
             case.round_scale,
+            name="cache",
         )
         untouched[k_off] = False
         untouched[s_off] = False
@@ -176,15 +210,7 @@ def check(case, original, device_values, result):
             raise AssertionError("unexpected returned tensors")
     else:
         result_k, result_scale = (value.cpu() for value in result)
-        check_payload(
-            result_k,
-            result_scale,
-            expected_k,
-            expected_scale,
-            lower,
-            upper,
-            case.round_scale,
-        )
+        check_payload(result_k, result_scale, baseline, golden, case.round_scale, name="return")
     for initial, final in zip(original[1:], device_values[1:]):
         if initial is not None and not torch.equal(initial, final.cpu()):
             raise AssertionError("an input tensor changed")
