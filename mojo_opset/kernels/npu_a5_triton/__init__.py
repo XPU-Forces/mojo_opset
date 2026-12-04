@@ -20,6 +20,7 @@ OPS = {
     "embedding_nf4_dequant": "over_encoding.embedding",
     "over_encoding_decode": "over_encoding.fused_over_encoding",
     "indexed_gate_infer": "indexed_gate",
+    "indexed_scale_shift_": "indexed_scale_shift_",
     "lightning_indexer": "lightning_indexer",
     "indexer_k_norm_rope_store": "indexer_k_norm_rope_store",
     "store_lowrank": "store_lowrank",
