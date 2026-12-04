@@ -34,6 +34,7 @@ supported shapes, dtypes and options.
 | `join_prob_reject_sampling` | triton | triton |
 | `layer_norm_gated` | triton | triton |
 | `layer_norm_infer` | triton | triton |
+| `mhc_coefficients` | triton | triton |
 | `layer_norm_quant` | torch_npu | torch_npu |
 | `lightning_indexer` | triton | triton |
 | `mhc_post` | triton | triton |

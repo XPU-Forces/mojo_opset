@@ -37,6 +37,7 @@ from .indexer import lightning_indexer
 from .layernorm_gated import layer_norm_gated
 from .indexer_k_norm_rope_store import indexer_k_norm_rope_store
 from .kv_cache import store_paged_kv_cache
+from .mhc_coefficients import mhc_coefficients
 from .mhc_post import mhc_post
 from .moe_finalize_routing import moe_finalize_routing
 from .multimodal_rope_infer import multimodal_rope_infer
@@ -89,7 +90,6 @@ __all__ = [
     "gemm",
     "mxfp8_dequant_gemm",
     "mxfp4_gemm",
-
     "apply_penalties_temperature",
     "causal_conv1d",
     "causal_conv1d_update_state_infer",
@@ -117,6 +117,7 @@ __all__ = [
     "join_prob_reject_sampling",
     "layer_norm_gated",
     "layer_norm_infer",
+    "mhc_coefficients",
     "layer_norm_quant",
     "lightning_indexer",
     "mhc_post",
