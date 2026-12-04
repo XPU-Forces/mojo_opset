@@ -1566,6 +1566,48 @@ operators:
             - tests/performance/functions/test_quantization.py
           950/performance:
             - tests/performance/functions/test_quantization.py
+  moe_router_topk:
+    rules:
+      - paths:
+          - mojo_opset/functions/moe_router_topk.py
+          - mojo_opset/kernels/torch/moe_router_topk.py
+        jobs:
+          910b/performance:
+            - tests/performance/functions/test_moe_router_topk.py
+          910b/triton:
+            - tests/functions/test_moe_router_topk.py
+          950/performance:
+            - tests/performance/functions/test_moe_router_topk.py
+          950/triton:
+            - tests/functions/test_moe_router_topk.py
+      - paths:
+          - mojo_opset/kernels/npu_a2_triton/moe_router_topk.py
+        jobs:
+          910b/performance:
+            - tests/performance/functions/test_moe_router_topk.py
+          910b/triton:
+            - tests/functions/test_moe_router_topk.py
+      - paths:
+          - mojo_opset/kernels/npu_a5_triton/moe_router_topk.py
+        jobs:
+          950/performance:
+            - tests/performance/functions/test_moe_router_topk.py
+          950/triton:
+            - tests/functions/test_moe_router_topk.py
+      - paths:
+          - tests/functions/test_moe_router_topk.py
+        jobs:
+          910b/triton:
+            - tests/functions/test_moe_router_topk.py
+          950/triton:
+            - tests/functions/test_moe_router_topk.py
+      - paths:
+          - tests/performance/functions/test_moe_router_topk.py
+        jobs:
+          910b/performance:
+            - tests/performance/functions/test_moe_router_topk.py
+          950/performance:
+            - tests/performance/functions/test_moe_router_topk.py
   multimodal_rope_infer:
     rules:
       - paths:

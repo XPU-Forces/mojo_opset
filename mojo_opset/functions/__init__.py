@@ -15,6 +15,7 @@ from .flex_attention_v2 import flex_attention_v2
 from .fused_quantization import dequant_swiglu_quant
 from .fused_quantization import layer_norm_quant
 from .fused_quantization import moe_dynamic_quant
+from .moe_router_topk import moe_router_topk
 from .fused_quantization import residual_add_layer_norm_quant
 from .fused_quantization import residual_add_rms_norm_quant
 from .fused_quantization import rms_norm_quant
@@ -92,6 +93,7 @@ __all__ = [
     "layer_norm_quant",
     "lightning_indexer",
     "moe_dynamic_quant",
+    "moe_router_topk",
     "multimodal_rope_infer",
     "n_gram_decode",
     "n_gram_prefill",
