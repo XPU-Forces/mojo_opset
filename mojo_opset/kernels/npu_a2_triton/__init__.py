@@ -43,6 +43,7 @@ OPS = {
     "residual_add_layer_norm_infer": "fused_add_layernorm",
     "residual_add_rms_norm_infer": "fused_add_rmsnorm",
     "causal_conv1d": "convolution",
+    "causal_conv1d_fwd": "causal_conv1d_fwd",
     "flash_attention": "swa",
     "flash_attention_infer": "swa",
     "silu": "silu",
