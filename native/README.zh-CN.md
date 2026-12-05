@@ -2,7 +2,7 @@
 
 [English](README.md)
 
-主包包含 Python/Triton 代码。独立的 provider 二进制库包提供预编译的 Native 二进制产物，构建在 **native/mojo_opset_lib/&lt;provider&gt;/** 下；C/C++ 源码与构建配置位于 **native/**。其中 **&lt;provider&gt;** 是架构或「架构/SKU」路径，例如 **npu_a2**、内部共享的 **npu_a5** 或公开的 **npu_a5/sku_950pr**。公共函数分派至 Python 算子包装层，由包装层按需懒加载对应的扩展模块，用户无需直接导入这些扩展。A2 与 A5 Host 函数均注册为 C++ Dispatcher 算子并通过 **torch.ops** 调用，扩展模块本身仅负责加载算子注册。PyTorch 在进入这些 C++ 算子时会释放 GIL；Host 启动函数统一通过 **mojo::native::submit** 将算子提交至 NPU 任务队列，在入队前提取裸指针并在回调中按值持有张量引用，不调用冗余的 **recordStream**。
+主包包含 Python/Triton 代码。独立的 provider 二进制库包提供预编译的 Native 二进制产物，构建在 **native/mojo_opset_lib/&lt;provider&gt;/** 下；C/C++ 源码与构建配置位于 **native/**。其中 **&lt;provider&gt;** 是架构或「架构/SKU」路径，例如 **npu_a2**、内部共享的 **npu_a5** 或公开的 **npu_a5/sku_950pr**。公共函数分派至 Python 算子包装层，由包装层按需懒加载对应的扩展模块，用户无需直接导入这些扩展。A2 与 A5 Host 函数均注册为 C++ Dispatcher 算子并通过 **torch.ops** 调用，扩展模块本身仅负责加载算子注册。PyTorch 在进入这些 C++ 算子时会释放 GIL；Host 启动函数统一通过 **mojo::native::submit** 将算子提交至 NPU 任务队列，在入队前提取裸指针并在回调中按值持有参与计算的张量或其底层存储引用，不调用冗余的 **recordStream**。
 
 ```text
 native/
@@ -21,6 +21,27 @@ native/
       sku_950pr/          # 公开 950PR 包
 ```
 
+## Native 算子实现规范
+
+所有 NPU Native 算子须遵循以下规范，以保证 A2 与 A5 在编译方式、GIL 安全、流保序、显存复用及进程退出阶段的行为一致：
+
+1. **编译与启动（ASC CMake + `<<<...>>>`）**：
+   - 统一通过 **mojo_native_asc_library**（**.asc** 源码）和 **`<<<...>>>`** 方式编译与启动核函数，不再新增旧式 **ascendc_library** 目标或分散手写的 **bisheng** 脚本。
+   - **`<<<...>>>`** 启动包装函数须在启动前后调用 **aclrtGetLastError(aclrtLastErrLevel::ACL_RT_THREAD_LEVEL)** 清空并取回错误码，再交由 **mojo::native::CheckAcl** 校验。
+2. **注册与 GIL 安全（TORCH_LIBRARY_IMPL）**：
+   - 所有计算算子以及涉及 NPU 显存分配/拷贝的规划器，必须通过 Python 侧 **define** / **register_lazy** 与 C++ 侧 **TORCH_LIBRARY_IMPL**（**PrivateUse1** 或 **CPU**）注册；通过 **torch.ops** 进入 C++ 实现时 PyTorch 会自动释放 GIL。
+   - 禁止通过 **PYBIND11_MODULE** 的 **m.def** 为计算算子或触碰 NPU 分配器/任务队列的函数新增未释放 GIL 的入口；仅纯只读元数据查询例外，自定义有状态绑定中的阻塞或同步方法须显式加 **py::gil_scoped_release**。
+3. **异步队列提交与显存生命周期（mojo::native::submit）**：
+   - 单流计算算子统一使用 **c10_npu::getCurrentNPUStream(...).stream(false)** 获取当前流，并通过 **mojo::native::submit**（**OpCommand::RunOpApiV2**）异步入队；禁止用 **stream(true)** 强制排空队列引入同步气泡，也禁止跳过队列在主线程直发核函数。
+   - 必须在提交线程入队前提取全部 **data_ptr()** 裸指针，防止 FSDP 调用 **untyped_storage().resize_(0)** 在后台线程执行前将复用存储的指针置空（触发 AICore 507015）。
+   - 回调按值持有所有参与计算的 **at::Tensor** 对象或其底层 **c10::Storage** 句柄（输入、输出、内部 **.contiguous()** / **.to(...)** 临时张量及 workspace）与 **aclrtStream**；在实现方便时推荐按值持有 **c10::Storage** 以避免将 **TensorImpl** 元数据带入 **release_thread**。禁止在回调内手工执行 **payload->reset()**。
+   - 单流计算算子禁止无条件调用 **NPUCachingAllocator::recordStream**，使释放后的显存块可在同一条流上立即原地复用。跨流或通信类算子自行维护流同步，不适用该单流计算算子约定。
+4. **C++ 进程级缓存与退出期析构安全**：
+   - 禁止在全局或函数局部 **static** 容器中直接持有 NPU **at::Tensor**，避免进程退出时在 **torch_npu** / ACL 运行时 teardown 之后触发静态析构崩溃。如确需进程级缓存，应限制缓存容量（如 LRU）并采用堆分配避免静态析构，或仅缓存纯主机侧元数据。
+5. **回归测试与 CI 选例**：
+   - 单流 NPU Native 计算算子须覆盖 **tests/_checks.py** 中的 4 项队列与显存回归校验：**check_nondefault_stream_lifetime**、**check_interleaved_streams**、**check_queued_storage_resize** 与 **check_stream_storage_retirement**。
+   - 新增、迁移或删除 Native 源码、绑定文件、Python 包装层或测试文件时，须同步维护 **tests/ci/test_selection_public.yaml**（内部绑定同步维护内部 CI 选例表）。
+
 ## 新增算子
 
 ### 1. 源码与编译
@@ -34,7 +55,7 @@ native/
 
 不要为每个算子单独引入新的 Python 扩展模块入口。C++ 函数名与签名在不同架构间可以存在差异，由 Python 包装层对齐公共接口契约。仅将真正跨算子共享的 NPU 辅助函数放入 **common/npu.h**。
 
-在 **host.cpp** 中，基于当前流执行的计算算子必须在调用 **mojo::native::submit** 的提交线程上提前提取 **data_ptr()**（防止 FSDP 调用 **untyped_storage().resize_(0)** 在后台线程执行前将复用存储的张量指针置空），在回调函数中按值捕获所有参与计算的 **at::Tensor** 对象（输入、输出、内部 **.contiguous()** / **.to(...)** 临时张量及 workspace）与 **aclrtStream**，且不调用 **NPUCachingAllocator::recordStream**，使释放后的显存块可在同一条流上立即原地复用。
+在 **host.cpp** 与核函数包装层中，需遵循下文[Native 算子实现规范](#native-算子实现规范)中关于 ASC 启动、**TORCH_LIBRARY_IMPL** 注册、异步队列提交、显存生命周期、C++ 进程级缓存与回归测试的统一约定。
 
 算子的 **CMakeLists.txt** 通常包含：
 

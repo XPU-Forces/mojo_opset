@@ -13,7 +13,8 @@ operators and called through `torch.ops`. The
 extension module itself only loads registrations. PyTorch releases the GIL
 when entering these C++ operators; host launchers submit kernels to the NPU task
 queue via `mojo::native::submit`, extracting raw pointers before enqueueing and
-capturing tensors by value without redundant `recordStream` calls.
+retaining participating tensors or storages by value without redundant
+`recordStream` calls.
 
 ```text
 native/
@@ -31,6 +32,63 @@ native/
     npu_a5/               # private shared A5 package
       sku_950pr/          # public 950PR package
 ```
+
+## Native operator implementation rules
+
+All NPU native operators must follow these rules so compilation, GIL safety,
+stream ordering, allocator reuse, and process teardown stay consistent across A2
+and A5:
+
+1. **Compilation and launch (ASC CMake + `<<<...>>>`)**:
+   - Build device kernels with `mojo_native_asc_library` (`.asc` sources) and
+     `<<<...>>>` launches. Do not add legacy `ascendc_library` targets or
+     standalone `bisheng` build scripts.
+   - Each `<<<...>>>` launch wrapper must clear and query
+     `aclrtGetLastError(aclrtLastErrLevel::ACL_RT_THREAD_LEVEL)` around the
+     launch and pass the returned `aclError` to `mojo::native::CheckAcl`.
+2. **Registration and GIL safety (`TORCH_LIBRARY_IMPL`)**:
+   - Register compute operators and any planner/helper that allocates or copies
+     NPU tensors via Python `define` / `register_lazy` and C++
+     `TORCH_LIBRARY_IMPL` (`PrivateUse1` or `CPU`). PyTorch releases the GIL
+     automatically before entering `torch.ops` C++ kernels.
+   - Do not expose new compute or allocator-touching entries through
+     `PYBIND11_MODULE` `m.def` without releasing the GIL. Pure read-only
+     metadata queries are acceptable; custom stateful bindings must guard
+     blocking or device-synchronizing methods with `py::gil_scoped_release`.
+3. **Async queue submission and memory lifetime (`mojo::native::submit`)**:
+   - Single-stream compute operators must obtain the caller's stream with
+     `c10_npu::getCurrentNPUStream(...).stream(false)` and enqueue launches via
+     `mojo::native::submit` (`OpCommand::RunOpApiV2`). Do not flush the queue
+     with `stream(true)` and do not bypass the task queue with direct host
+     launches.
+   - Extract all raw `data_ptr()` pointers on the submitting thread before
+     calling `mojo::native::submit` so FSDP `untyped_storage().resize_(0)`
+     cannot zero aliased storage pointers before the worker thread launches.
+   - Retain all participating `at::Tensor` objects or their underlying
+     `c10::Storage` handles (inputs, outputs, internal `.contiguous()` /
+     `.to(...)` temporaries, and workspaces) plus `aclrtStream` by value in the
+     callback. Retaining `c10::Storage` is preferred when convenient because it
+     avoids carrying `TensorImpl` metadata to `release_thread`. Do not call
+     manual `payload->reset()` inside the callback.
+   - Omit unconditional `NPUCachingAllocator::recordStream` on single-stream
+     compute operators so freed blocks can be reused immediately on the same
+     stream. Cross-stream or communication operators manage their own stream
+     synchronization and are outside this single-stream compute rule.
+4. **Process-wide C++ caches and teardown safety**:
+   - Do not store NPU `at::Tensor` objects directly inside global or
+     function-local `static` containers whose destructors run during C++ static
+     teardown after `torch_npu` / ACL finalization. If a process-wide cache is
+     required, bound its capacity (e.g., LRU) and heap-allocate the cache state
+     (or cache host-only metadata) so device tensors are not freed during static
+     teardown.
+5. **Regression tests and CI selection**:
+   - Single-stream NPU native compute operators must be covered by the four
+     queue and lifetime regression helpers in `tests/_checks.py`:
+     `check_nondefault_stream_lifetime`, `check_interleaved_streams`,
+     `check_queued_storage_resize`, and `check_stream_storage_retirement`.
+   - Keep `tests/ci/test_selection_public.yaml` (and the internal CI selection
+     table for private bindings) updated whenever native source files, bindings,
+     wrappers, or tests are added, moved, or removed.
 
 ## Adding an operator
 
@@ -51,13 +109,9 @@ Do not introduce a separate Python module entry for each operator. C++ names
 and signatures may differ across architectures; Python wrappers must align
 the public contract. Reuse `common/npu.h` only for genuinely shared NPU helpers.
 
-In `host.cpp`, current-stream compute operators must extract `data_ptr()` on the
-submitting thread before calling `mojo::native::submit` (preventing FSDP
-`untyped_storage().resize_(0)` from zeroing aliased storage pointers before the
-worker thread runs), capture all participating `at::Tensor` objects (inputs,
-outputs, internal `.contiguous()` / `.to(...)` temporaries, and workspace) plus
-`aclrtStream` by value in the callback, and omit `NPUCachingAllocator::recordStream`
-so freed blocks can be reused immediately on the same stream.
+In `host.cpp`, follow the [Native operator implementation rules](#native-operator-implementation-rules)
+below for ASC kernel launches, `TORCH_LIBRARY_IMPL` registration, queue
+submission, memory retention, C++ caches, and regression tests.
 
 An operator's `CMakeLists.txt` typically contains:
 

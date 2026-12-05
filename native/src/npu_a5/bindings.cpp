@@ -11,9 +11,11 @@
 #include "dense_gemm/host.h"
 #endif
 
+#ifdef MOJO_NATIVE_HAS_PRIVATE_BINDINGS
 namespace mojo::native::a5 {
 void BindPrivate(pybind11::module_& m);
 }
+#endif
 
 namespace {
 #ifdef MOJO_NATIVE_WITH_TOPK
@@ -31,7 +33,7 @@ std::tuple<std::optional<at::Tensor>, at::Tensor> TopKInferOp(
 
 // The module loads registrations; C++ dispatcher operators enter through torch.ops.
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
-#if __has_include("bindings_private.cpp")
+#ifdef MOJO_NATIVE_HAS_PRIVATE_BINDINGS
     mojo::native::a5::BindPrivate(m);
 #else
     (void)m;
