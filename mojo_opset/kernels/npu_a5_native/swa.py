@@ -1,5 +1,6 @@
 from functools import lru_cache
 import math
+
 from typing import Optional
 from typing import Tuple
 
@@ -7,12 +8,39 @@ import torch
 
 from mojo_opset.utils.target import detect_target
 
+from ._extension import _ACTIVE
+from ._extension import _CUSTOM_OP_TAGS
+from ._extension import _LIBRARY
+from ._extension import _LIBRARY_950PR
+from ._extension import _check_dispatch_device
 from ._extension import load_ops
+from ._extension import register_lazy
+
+for _lib in (_LIBRARY, _LIBRARY_950PR):
+    _lib.define(
+        "native_swa_infer(Tensor q, Tensor k, Tensor v, Tensor cu_q_lens, Tensor cu_k_lens, "
+        "bool is_causal, SymInt? local_window_size, SymInt? global_window_size, "
+        "float softmax_scale, bool gqa_interleave) -> Tensor",
+        tags=_CUSTOM_OP_TAGS,
+    )
+    _lib.define(
+        "swa_fwd(Tensor q, Tensor k, Tensor v, Tensor cu_q_lens, Tensor cu_k_lens, "
+        "bool is_causal, SymInt? local_window_size, SymInt? global_window_size, "
+        "float softmax_scale, bool gqa_interleave, bool output_f32) -> (Tensor, Tensor, Tensor)",
+        tags=_CUSTOM_OP_TAGS,
+    )
+    _lib.define(
+        "swa_bwd(Tensor grad_output, Tensor q, Tensor k, Tensor v, Tensor output, Tensor softmax_lse, "
+        "Tensor cu_q_lens, Tensor cu_k_lens, SymInt local_window_size, bool gqa_interleave, "
+        "SymInt global_window_size, float softmax_scale) -> (Tensor, Tensor, Tensor)",
+        tags=_CUSTOM_OP_TAGS,
+    )
 
 
-def _ops(symbols=("launch_swa",)):
+@lru_cache(maxsize=None)
+def _ops(symbols=("native_swa_infer",)):
     try:
-        return load_ops("npu_a5", "mojo_native_a5", symbols)
+        return load_ops("npu_a5", "mojo_npu_native_a5", symbols)
     except ImportError as shared_error:
         target = detect_target()
         if target.platform == "npu" and target.sku != "950pr":
@@ -22,7 +50,7 @@ def _ops(symbols=("launch_swa",)):
                 "the public 950PR provider cannot serve this runtime."
             ) from shared_error
         try:
-            return load_ops("npu_a5/sku_950pr", "mojo_native_a5_950pr", symbols)
+            return load_ops("npu_a5/sku_950pr", "mojo_npu_native_a5_950pr", symbols)
         except ImportError as sku_error:
             raise ImportError(
                 "Native A5 SWA extension could not be loaded from either "
@@ -33,15 +61,43 @@ def _ops(symbols=("launch_swa",)):
             ) from sku_error
 
 
-@lru_cache(maxsize=1)
-def _launcher():
-    return _ops().launch_swa.default
+def _bind_resolved_ops(symbols, ops):
+    global _native_swa_infer_op, _swa_fwd_op, _swa_bwd_op
+    if "native_swa_infer" in symbols:
+        _native_swa_infer_op = ops.native_swa_infer.default
+    if "swa_fwd" in symbols:
+        _swa_fwd_op = ops.swa_fwd.default
+    if "swa_bwd" in symbols:
+        _swa_bwd_op = ops.swa_bwd.default
 
 
-@lru_cache(maxsize=1)
-def _training_launchers():
-    ops = _ops(("launch_swa_training", "launch_swa_backward"))
-    return ops.launch_swa_training.default, ops.launch_swa_backward.default
+def _register_swa_op(name: str, fake_fn, symbols=None):
+    required_symbols = (name,) if symbols is None else symbols
+    qualname = f"mojo_npu_native_a5::{name}"
+    qualname_950pr = f"mojo_npu_native_a5_950pr::{name}"
+    torch.library.register_fake(qualname)(fake_fn)
+    torch.library.register_fake(qualname_950pr)(fake_fn)
+    register_lazy(name, provider="npu_a5/sku_950pr", namespace="mojo_npu_native_a5_950pr")
+
+    @torch.library.impl(qualname, "CompositeExplicitAutograd")
+    def _lazy(*args, **kwargs):
+        active = getattr(_ACTIVE, "ops", None)
+        if active is None:
+            active = _ACTIVE.ops = set()
+        if qualname in active:
+            raise NotImplementedError(
+                f"Could not dispatch '{qualname}' to registered 'PrivateUse1' kernel."
+            )
+        ops = _ops(required_symbols)
+        _check_dispatch_device(qualname, "PrivateUse1", args, kwargs)
+        _bind_resolved_ops(required_symbols, ops)
+        active.add(qualname)
+        try:
+            return getattr(ops, name).default(*args, **kwargs)
+        finally:
+            active.discard(qualname)
+
+    return getattr(torch.ops.mojo_npu_native_a5, name).default
 
 
 def _normalize_windows(
@@ -90,7 +146,69 @@ def _validate_training_options(
         raise ValueError("AscendC SWA training requires a finite positive softmax_scale")
 
 
-@torch.library.custom_op("mojo_npu_native_a5::native_swa_infer", mutates_args=())
+def _native_swa_infer_fake(
+    q, k, v, cu_q_lens, cu_k_lens, is_causal, local_window_size, global_window_size, softmax_scale, gqa_interleave
+):
+    if local_window_size is None or global_window_size is None:
+        raise ValueError("AscendC SWA requires explicit local and global window sizes")
+    return torch.empty_like(q)
+
+
+def _swa_fwd_fake(
+    q,
+    k,
+    v,
+    cu_q_lens,
+    cu_k_lens,
+    is_causal,
+    local_window_size,
+    global_window_size,
+    softmax_scale,
+    gqa_interleave,
+    output_f32,
+):
+    output_cache = q.new_empty(q.shape, dtype=torch.float32) if output_f32 else q.new_empty((0,), dtype=torch.float32)
+    return torch.empty_like(q), q.new_empty((q.shape[1], q.shape[0]), dtype=torch.float32), output_cache
+
+
+def _swa_bwd_fake(
+    grad_output,
+    q,
+    k,
+    v,
+    output,
+    softmax_lse,
+    cu_q_lens,
+    cu_k_lens,
+    local_window_size,
+    gqa_interleave,
+    global_window_size,
+    softmax_scale,
+):
+    return torch.empty_like(q), torch.empty_like(k), torch.empty_like(v)
+
+
+_DEFAULT_NATIVE_SWA_INFER_OP = _register_swa_op("native_swa_infer", _native_swa_infer_fake)
+_DEFAULT_SWA_FWD_OP = _register_swa_op("swa_fwd", _swa_fwd_fake, symbols=("swa_fwd", "swa_bwd"))
+_DEFAULT_SWA_BWD_OP = _register_swa_op("swa_bwd", _swa_bwd_fake, symbols=("swa_fwd", "swa_bwd"))
+_native_swa_infer_op = _DEFAULT_NATIVE_SWA_INFER_OP
+_swa_fwd_op = _DEFAULT_SWA_FWD_OP
+_swa_bwd_op = _DEFAULT_SWA_BWD_OP
+
+_orig_ops_cache_clear = _ops.cache_clear
+
+
+def _clear_ops_cache():
+    global _native_swa_infer_op, _swa_fwd_op, _swa_bwd_op
+    _orig_ops_cache_clear()
+    _native_swa_infer_op = _DEFAULT_NATIVE_SWA_INFER_OP
+    _swa_fwd_op = _DEFAULT_SWA_FWD_OP
+    _swa_bwd_op = _DEFAULT_SWA_BWD_OP
+
+
+_ops.cache_clear = _clear_ops_cache
+
+
 def native_swa_infer_fwd(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -103,9 +221,7 @@ def native_swa_infer_fwd(
     softmax_scale: float,
     gqa_interleave: bool,
 ) -> torch.Tensor:
-    if local_window_size is None or global_window_size is None:
-        raise ValueError("AscendC SWA requires explicit local and global window sizes")
-    return _launcher()(
+    return _native_swa_infer_op(
         q,
         k,
         v,
@@ -115,65 +231,8 @@ def native_swa_infer_fwd(
         local_window_size,
         global_window_size,
         softmax_scale,
-        int(gqa_interleave),
-        0,
+        gqa_interleave,
     )
-
-
-@native_swa_infer_fwd.register_fake
-def _native_swa_infer_fake(
-    q, k, v, cu_q_lens, cu_k_lens, is_causal, local_window_size, global_window_size, softmax_scale, gqa_interleave
-):
-    return torch.empty_like(q)
-
-
-@torch.library.custom_op(
-    "mojo_npu_native_a5::swa_fwd",
-    mutates_args=(),
-    schema="(Tensor q, Tensor k, Tensor v, Tensor cu_q_lens, Tensor cu_k_lens, "
-           "bool is_causal, SymInt? local_window_size, SymInt? global_window_size, "
-           "float softmax_scale, bool gqa_interleave, bool output_f32) -> (Tensor, Tensor, Tensor)",
-)
-def _swa_fwd_op(
-    q: torch.Tensor,
-    k: torch.Tensor,
-    v: torch.Tensor,
-    cu_q_lens: torch.Tensor,
-    cu_k_lens: torch.Tensor,
-    is_causal: bool,
-    local_window_size: Optional[int],
-    global_window_size: Optional[int],
-    softmax_scale: float,
-    gqa_interleave: bool,
-    output_f32: bool,
-) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    return _training_launchers()[0](
-        q,
-        k,
-        v,
-        cu_q_lens,
-        cu_k_lens,
-        is_causal,
-        local_window_size,
-        global_window_size,
-        softmax_scale,
-        int(gqa_interleave),
-        output_f32,
-        0,
-    )
-
-
-@_swa_fwd_op.register_fake
-def _swa_fwd_fake(
-    q, k, v, cu_q_lens, cu_k_lens, is_causal, local_window_size, global_window_size,
-    softmax_scale, gqa_interleave, output_f32
-):
-    output_cache = (
-        q.new_empty(q.shape, dtype=torch.float32)
-        if output_f32
-        else q.new_empty((0,), dtype=torch.float32)
-    )
-    return torch.empty_like(q), q.new_empty((q.shape[1], q.shape[0]), dtype=torch.float32), output_cache
 
 
 def swa_fwd(
@@ -189,9 +248,7 @@ def swa_fwd(
     gqa_interleave: bool,
     output_f32: bool = False,
 ):
-    local_window_size, global_window_size = _normalize_windows(
-        k, local_window_size, global_window_size
-    )
+    local_window_size, global_window_size = _normalize_windows(k, local_window_size, global_window_size)
     _validate_training_options(
         q,
         k,
@@ -219,62 +276,6 @@ def swa_fwd(
     return output, softmax_lse, output_cache if output_f32 else None
 
 
-@torch.library.custom_op(
-    "mojo_npu_native_a5::swa_bwd",
-    mutates_args=(),
-    schema="(Tensor grad_output, Tensor q, Tensor k, Tensor v, Tensor output, Tensor softmax_lse, "
-           "Tensor cu_q_lens, Tensor cu_k_lens, SymInt local_window_size, bool gqa_interleave, "
-           "SymInt global_window_size, float softmax_scale) -> (Tensor, Tensor, Tensor)",
-)
-def _swa_bwd_op(
-    grad_output: torch.Tensor,
-    q: torch.Tensor,
-    k: torch.Tensor,
-    v: torch.Tensor,
-    output: torch.Tensor,
-    softmax_lse: torch.Tensor,
-    cu_q_lens: torch.Tensor,
-    cu_k_lens: torch.Tensor,
-    local_window_size: int,
-    gqa_interleave: bool,
-    global_window_size: int,
-    softmax_scale: float,
-) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    grad_q, grad_k, grad_v, _ = _training_launchers()[1](
-        q,
-        k,
-        v,
-        output,
-        grad_output,
-        softmax_lse,
-        cu_q_lens,
-        cu_k_lens,
-        local_window_size,
-        int(gqa_interleave),
-        global_window_size,
-        softmax_scale,
-    )
-    return grad_q, grad_k, grad_v
-
-
-@_swa_bwd_op.register_fake
-def _swa_bwd_fake(
-    grad_output,
-    q,
-    k,
-    v,
-    output,
-    softmax_lse,
-    cu_q_lens,
-    cu_k_lens,
-    local_window_size,
-    gqa_interleave,
-    global_window_size,
-    softmax_scale,
-):
-    return torch.empty_like(q), torch.empty_like(k), torch.empty_like(v)
-
-
 def swa_bwd(
     grad_output: torch.Tensor,
     q: torch.Tensor,
@@ -290,9 +291,7 @@ def swa_bwd(
     softmax_scale: float,
     gqa_interleave: bool,
 ):
-    local_window_size, global_window_size = _normalize_windows(
-        k, local_window_size, global_window_size
-    )
+    local_window_size, global_window_size = _normalize_windows(k, local_window_size, global_window_size)
     _validate_training_options(
         q,
         k,

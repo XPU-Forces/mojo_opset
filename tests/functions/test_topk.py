@@ -356,11 +356,11 @@ def test_fp32_native_bounds(accuracy_backend, width, k):
     implementation, _, device = accuracy_backend
     if implementation == "torch":
         pytest.skip("native host bounds")
-    from mojo_opset.kernels.npu_a5_native.topk import _launcher
+    from mojo_opset.kernels.npu_a5_native.topk import _topk_forward
 
     x = torch.empty(3, width, dtype=torch.float32, device=device)
     with pytest.raises(RuntimeError):
-        _launcher()(x, k, None, False, None, None, 2147483647, -float("inf"), True, True)
+        _topk_forward(x, k, None, False, None, None, 2147483647, -float("inf"), True, True)
 
 
 @pytest.fixture

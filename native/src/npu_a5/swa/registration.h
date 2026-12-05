@@ -1,5 +1,9 @@
 #pragma once
 
+#include <ATen/core/Tensor.h>
+#include <cstdint>
+#include <optional>
+#include <tuple>
 #include <torch/library.h>
 
 #ifdef MOJO_NATIVE_WITH_SWA
@@ -11,20 +15,58 @@
 
 namespace mojo::native {
 
-static inline void RegisterSwa(torch::Library& m) {
 #ifdef MOJO_NATIVE_WITH_SWA
-    m.def("launch_swa(Tensor query, Tensor key, Tensor value, Tensor cu_q_lens, Tensor cu_kv_lens, "
-          "bool is_causal, int local_window_size, int global_window_size, float scale, "
-          "int gqa_layout, int block_dim) -> Tensor", &LaunchSwaCurrentStream);
-    m.def("launch_swa_training(Tensor query, Tensor key, Tensor value, Tensor cu_q_lens, Tensor cu_kv_lens, "
-          "bool is_causal, int local_window_size, int global_window_size, float scale, "
-          "int gqa_layout, bool output_f32, int block_dim) -> (Tensor, Tensor, Tensor)",
-          &LaunchSwaTrainingCurrentStream);
+static inline at::Tensor NativeSwaInferOp(
+    const at::Tensor &q, const at::Tensor &k, const at::Tensor &v,
+    const at::Tensor &cu_q_lens, const at::Tensor &cu_k_lens, bool is_causal,
+    std::optional<int64_t> local_window_size,
+    std::optional<int64_t> global_window_size, double softmax_scale,
+    bool gqa_interleave) {
+  TORCH_CHECK_VALUE(local_window_size.has_value() && global_window_size.has_value(),
+                    "AscendC SWA requires explicit local and global window sizes");
+  return LaunchSwaCurrentStream(q, k, v, cu_q_lens, cu_k_lens, is_causal,
+                                *local_window_size, *global_window_size,
+                                softmax_scale, gqa_interleave ? 1 : 0, 0);
+}
+
+static inline std::tuple<at::Tensor, at::Tensor, at::Tensor> SwaFwdOp(
+    const at::Tensor &q, const at::Tensor &k, const at::Tensor &v,
+    const at::Tensor &cu_q_lens, const at::Tensor &cu_k_lens, bool is_causal,
+    std::optional<int64_t> local_window_size,
+    std::optional<int64_t> global_window_size, double softmax_scale,
+    bool gqa_interleave, bool output_f32) {
+  return LaunchSwaTrainingCurrentStream(
+      q, k, v, cu_q_lens, cu_k_lens, is_causal,
+      local_window_size.value_or(-1), global_window_size.value_or(0),
+      softmax_scale, gqa_interleave ? 1 : 0, output_f32, 0);
+}
+#endif
+
+#ifdef MOJO_NATIVE_WITH_SWA_BACKWARD
+static inline std::tuple<at::Tensor, at::Tensor, at::Tensor> SwaBwdOp(
+    const at::Tensor &grad_output, const at::Tensor &q, const at::Tensor &k,
+    const at::Tensor &v, const at::Tensor &output,
+    const at::Tensor &softmax_lse, const at::Tensor &cu_q_lens,
+    const at::Tensor &cu_k_lens, int64_t local_window_size,
+    bool gqa_interleave, int64_t global_window_size, double softmax_scale) {
+  auto [grad_q, grad_k, grad_v, workspace] = LaunchSwaBackwardCurrentStream(
+      q, k, v, output, grad_output, softmax_lse, cu_q_lens, cu_k_lens,
+      local_window_size, gqa_interleave ? 1 : 0, global_window_size,
+      softmax_scale);
+  (void)workspace;
+  return {grad_q, grad_k, grad_v};
+}
+#endif
+
+static inline void RegisterSwa(torch::Library &m) {
+#ifdef MOJO_NATIVE_WITH_SWA
+  m.impl("native_swa_infer", TORCH_FN(NativeSwaInferOp));
+#endif
+#if defined(MOJO_NATIVE_WITH_SWA) && defined(MOJO_NATIVE_WITH_SWA_BACKWARD)
+  m.impl("swa_fwd", TORCH_FN(SwaFwdOp));
 #endif
 #ifdef MOJO_NATIVE_WITH_SWA_BACKWARD
-    m.def("launch_swa_backward(Tensor q, Tensor k, Tensor v, Tensor out, Tensor dout, Tensor softmax_lse, "
-          "Tensor cu_q_lens, Tensor cu_kv_lens, int window_left, int gqa_layout, int global_window, "
-          "float scale) -> (Tensor, Tensor, Tensor, Tensor)", &LaunchSwaBackwardCurrentStream);
+  m.impl("swa_bwd", TORCH_FN(SwaBwdOp));
 #endif
 }
 

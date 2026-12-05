@@ -5,10 +5,6 @@
 #include <torch_npu/csrc/core/npu/NPUStream.h>
 
 #include "acl/acl.h"
-#include "aclrtlaunch_varlen_fa.h"
-#include "aclrtlaunch_varlen_fa_full.h"
-#include "aclrtlaunch_varlen_fa_full_fp16.h"
-#include "aclrtlaunch_varlen_fa_fp16.h"
 #include "varlen_fa_tiling.h"
 
 #include <algorithm>
@@ -22,6 +18,9 @@
 #include <vector>
 
 namespace mojo::native {
+aclError LaunchVarlenFaKernel(uint32_t block_dim, aclrtStream stream, bool is_fp16, bool is_causal, void *query,
+                              void *key, void *value, void *mask, void *cu_q, void *cu_k, void *output,
+                              void *workspace, void *tiling);
 namespace {
 
 constexpr uint32_t kDim = 128;
@@ -141,10 +140,7 @@ at::Tensor GetCausalTemplateMask(const at::Tensor &query) {
 
 void ValidateInputs(const at::Tensor &query, const at::Tensor &key, const at::Tensor &value, const at::Tensor &cu_q_lens,
                     const at::Tensor &cu_k_lens, int64_t gqa_layout) {
-  TORCH_CHECK(query.device().type() == c10::DeviceType::PrivateUse1 &&
-                  key.device().type() == c10::DeviceType::PrivateUse1 &&
-                  value.device().type() == c10::DeviceType::PrivateUse1,
-              "query/key/value must be NPU tensors");
+  TORCH_CHECK(is_npu(query) && is_npu(key) && is_npu(value), "query/key/value must be NPU tensors");
   TORCH_CHECK(key.device() == query.device() && value.device() == query.device(),
               "query/key/value must be on the same device");
   TORCH_CHECK(cu_q_lens.device() == query.device() && cu_k_lens.device() == query.device(),
@@ -271,29 +267,18 @@ at::Tensor LaunchVarlenFaCurrentStream(const at::Tensor &query, const at::Tensor
                                    output.data_ptr(), workspace.data_ptr(), tiling.data_ptr()};
   const bool fp16 = query.scalar_type() == at::kHalf;
   submit("mojo_a2_varlen_fa", [keep, args, block_dim, stream, fp16, is_causal]() {
-    if (fp16) {
-      if (is_causal) {
-        CheckAcl(ACLRT_LAUNCH_KERNEL(varlen_fa_fp16)(block_dim, stream, args[0], args[1], args[2], args[3], args[4],
-                                                     args[5], args[6], args[7], args[8]),
-                 "launch varlen_fa_fp16");
-      } else {
-        CheckAcl(ACLRT_LAUNCH_KERNEL(varlen_fa_full_fp16)(block_dim, stream, args[0], args[1], args[2], args[3],
-                                                          args[4], args[5], args[6], args[7], args[8]),
-                 "launch varlen_fa_full_fp16");
-      }
-    } else {
-      if (is_causal) {
-        CheckAcl(ACLRT_LAUNCH_KERNEL(varlen_fa)(block_dim, stream, args[0], args[1], args[2], args[3], args[4], args[5],
-                                                args[6], args[7], args[8]),
-                 "launch varlen_fa");
-      } else {
-        CheckAcl(ACLRT_LAUNCH_KERNEL(varlen_fa_full)(block_dim, stream, args[0], args[1], args[2], args[3], args[4],
-                                                     args[5], args[6], args[7], args[8]),
-                 "launch varlen_fa_full");
-      }
-    }
+    CheckAcl(LaunchVarlenFaKernel(block_dim, stream, fp16, is_causal, args[0], args[1], args[2], args[3], args[4],
+                                  args[5], args[6], args[7], args[8]),
+             "launch varlen_fa");
   });
   return output;
+}
+
+at::Tensor VarlenFaInfer(const at::Tensor &query, const at::Tensor &key, const at::Tensor &value,
+                         const at::Tensor &cu_q_lens, const at::Tensor &cu_k_lens, bool is_causal,
+                         double scale, bool gqa_interleave) {
+  return LaunchVarlenFaCurrentStream(query, key, value, cu_q_lens, cu_k_lens, is_causal, scale,
+                                     gqa_interleave ? 1 : 0, 0);
 }
 
 }  // namespace mojo::native

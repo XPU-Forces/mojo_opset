@@ -19,10 +19,11 @@ def test_dense_gemm(benchmark, perf_environment, op, packed_sf, m, n, k):
     selected = implementation or resolve_implementation(op, Target.parse(target))
     if selected == "native":
         try:
-            from mojo_opset_lib.npu_a5 import _native
+            import mojo_opset.kernels.npu_a5_native.dense_gemm  # noqa: F401
+            from mojo_opset.kernels.npu_a5_native._extension import load_ops
 
-            getattr(_native, "dense_gemm")
-        except (ImportError, AttributeError):
+            load_ops("npu_a5", "mojo_npu_native_a5", ("dense_gemm",))
+        except ImportError:
             pytest.skip("dense_gemm native build requires CANN 9.2+")
 
     def factory():

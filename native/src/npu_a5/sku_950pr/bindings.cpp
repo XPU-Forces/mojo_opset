@@ -3,9 +3,9 @@
 
 #include "../swa/registration.h"
 
-PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {}
+PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) { (void)m; }
 
 // Keep the public provider independent so it can coexist with the shared lib.
-TORCH_LIBRARY(mojo_native_a5_950pr, m) {
+TORCH_LIBRARY_IMPL(mojo_npu_native_a5_950pr, PrivateUse1, m) {
     mojo::native::RegisterSwa(m);
 }

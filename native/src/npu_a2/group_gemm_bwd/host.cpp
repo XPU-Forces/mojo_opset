@@ -1,9 +1,14 @@
 #include "../common/group_gemm_host.h"
 #include "host.h"
-#include "aclrtlaunch_mojo_a2_group_wgrad_bf16.h"
-#include "aclrtlaunch_mojo_a2_group_wgrad_fp16.h"
+
 namespace mojo::native::a2 {
-at::Tensor GroupGemmWgrad(const at::Tensor &x, const at::Tensor &w, const at::Tensor &counts) {
+aclError LaunchGroupGemmWgrad(uint32_t cores, aclrtStream stream, bool is_bf16, void *input, void *weight,
+                              void *counts, void *output, const GroupTiling &tiling);
+
+at::Tensor GroupGemmWgrad(const at::Tensor &x_in, const at::Tensor &w_in, const at::Tensor &counts_in) {
+  auto x = x_in.contiguous();
+  auto w = w_in.contiguous();
+  auto counts = counts_in.to(x.device(), at::kInt).contiguous();
   validate_group(x, w, counts, true);
   c10::DeviceGuard guard(x.device());
   const int64_t m = x.size(1), n = w.size(1), k = x.size(0);
@@ -22,13 +27,9 @@ at::Tensor GroupGemmWgrad(const at::Tensor &x, const at::Tensor &w, const at::Te
   void *const out_ptr = out.data_ptr();
   submit("mojo_a2_group_wgrad",
          [x, w, counts, out, x_ptr, w_ptr, counts_ptr, out_ptr, dtype, tiling, cores, stream]() mutable {
-           if (dtype == at::kBFloat16) {
-             CheckAcl(aclrtlaunch_mojo_a2_group_wgrad_bf16(cores, stream, x_ptr, w_ptr, counts_ptr, out_ptr, &tiling),
-                      "A2 grouped matmul launch");
-             return;
-           }
-           if (dtype == at::kHalf) {
-             CheckAcl(aclrtlaunch_mojo_a2_group_wgrad_fp16(cores, stream, x_ptr, w_ptr, counts_ptr, out_ptr, &tiling),
+           if (dtype == at::kBFloat16 || dtype == at::kHalf) {
+             CheckAcl(LaunchGroupGemmWgrad(cores, stream, dtype == at::kBFloat16, x_ptr, w_ptr, counts_ptr,
+                                           out_ptr, tiling),
                       "A2 grouped matmul launch");
              return;
            }

@@ -28,7 +28,7 @@ inline CoreCounts core_counts(c10::DeviceIndex device) {
   return counts;
 }
 inline void tensor(const at::Tensor &value, const char *name) {
-  TORCH_CHECK(value.defined() && value.is_privateuseone(), name, " must be an NPU tensor");
+  TORCH_CHECK(value.defined() && is_npu(value), name, " must be an NPU tensor");
   TORCH_CHECK(value.is_contiguous(), name, " must be contiguous");
 }
 using mojo::native::submit;

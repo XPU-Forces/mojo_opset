@@ -2,7 +2,7 @@
 
 [English](README.md)
 
-主包包含 Python/Triton 代码。独立的 provider 二进制库包提供预编译的 Native 二进制产物，构建在 **native/mojo_opset_lib/&lt;provider&gt;/** 下；C/C++ 源码与构建配置位于 **native/**。其中 **&lt;provider&gt;** 是架构或「架构/SKU」路径，例如 **npu_a2**、内部共享的 **npu_a5** 或公开的 **npu_a5/sku_950pr**。公共函数分派至 Python 算子包装层，由包装层按需懒加载对应的扩展模块，用户无需直接导入这些扩展。A5 Host 函数注册为 C++ 算子并通过 **torch.ops** 调用（包括 VWN、SWA 和 LightningIndexer），扩展模块本身仅负责触发注册。PyTorch 在进入这些 C++ 算子时会释放 GIL；Host 启动函数统一通过 **mojo::native::submit** 将算子提交至 NPU 任务队列，在入队前提取裸指针并在回调中按值持有张量引用，不调用冗余的 **recordStream**。
+主包包含 Python/Triton 代码。独立的 provider 二进制库包提供预编译的 Native 二进制产物，构建在 **native/mojo_opset_lib/&lt;provider&gt;/** 下；C/C++ 源码与构建配置位于 **native/**。其中 **&lt;provider&gt;** 是架构或「架构/SKU」路径，例如 **npu_a2**、内部共享的 **npu_a5** 或公开的 **npu_a5/sku_950pr**。公共函数分派至 Python 算子包装层，由包装层按需懒加载对应的扩展模块，用户无需直接导入这些扩展。A2 与 A5 Host 函数均注册为 C++ Dispatcher 算子并通过 **torch.ops** 调用，扩展模块本身仅负责加载算子注册。PyTorch 在进入这些 C++ 算子时会释放 GIL；Host 启动函数统一通过 **mojo::native::submit** 将算子提交至 NPU 任务队列，在入队前提取裸指针并在回调中按值持有张量引用，不调用冗余的 **recordStream**。
 
 ```text
 native/
@@ -39,45 +39,62 @@ native/
 算子的 **CMakeLists.txt** 通常包含：
 
 ```cmake
-mojo_native_kernel(example_kernel kernel/entry.cpp
+mojo_native_asc_library(example_kernel kernel/entry.asc
     DEFINITIONS EXAMPLE_OPTION=1
 )
 mojo_native_operator(example example_kernel)
 ```
 
-**mojo_native_kernel** 用于创建 AscendC 库目标（如需使用 CATLASS 可追加 **CATLASS**）。**mojo_native_operator** 将 **host.cpp** 与列出的 Kernel 库链接至 **_native**，并启用宏 **MOJO_NATIVE_WITH_EXAMPLE**。存在多个特化实例时可列出多个 Kernel 目标；顶层构建脚本会自动发现各算子的编译配置。
+**mojo_native_asc_library** 用于创建 ASC Kernel 库目标（如需使用 CATLASS 或 Torch 可追加 **CATLASS** 或 **TORCH**）。**mojo_native_operator** 将 **host.cpp** 与列出的 Kernel 库链接至 **_native**，并启用宏 **MOJO_NATIVE_WITH_EXAMPLE**。顶层构建脚本会自动发现各算子的编译配置。
 
 ### 2. 架构绑定
 
-更新 **native/src/&lt;provider&gt;/bindings.cpp**。以在 **example/host.h** 中声明了 **mojo::native::LaunchExample** 的 A5 算子为例：
+更新 **native/src/&lt;provider&gt;/bindings.cpp**（内部算子则更新 **bindings_private.cpp**）。以在 **example/host.h** 中声明了 **mojo::native::ExampleForward** 的 A5 算子为例：
 
 ```cpp
 #ifdef MOJO_NATIVE_WITH_EXAMPLE
 #include "example/host.h"
 #endif
 
-TORCH_LIBRARY(mojo_native_a5, m) {
+TORCH_LIBRARY_IMPL(mojo_npu_native_a5, PrivateUse1, m) {
 #ifdef MOJO_NATIVE_WITH_EXAMPLE
-  m.def("launch_example(Tensor input) -> Tensor", &mojo::native::LaunchExample);
+  m.impl("example", TORCH_FN(mojo::native::ExampleForward));
 #endif
   // Other operators in this architecture.
 }
 ```
 
-在已有的 Dispatcher 注册块中追加条目，不要为同一命名空间创建第二个 **TORCH_LIBRARY** 块；保留现有的空 **PYBIND11_MODULE** 作为模块导入入口。共享 A5 provider 使用 **mojo_native_a5**，公开 950PR SWA provider 使用 **mojo_native_a5_950pr**，以便两个动态库可在同一进程中加载而不触发重复注册。两者的 SWA schema 共用 **src/npu_a5/swa/registration.h**。已注册在独立算子族命名空间（如 SR、MXFP8）下的算子保持原命名空间，现有 A2 pybind 绑定不在本次 A5 迁移范围内。
+在已有的 **TORCH_LIBRARY_IMPL** 注册块中追加条目，保留现有的空 **PYBIND11_MODULE** 作为模块导入入口。算子 schema 与 Fake 实现在 Python 侧（**FRAGMENT** 库）声明，C++ 动态库在 **PrivateUse1**（或 Host 侧规划器的 **CPU**）分发键上注册后端实现。A2 使用 **mojo_npu_native_a2**，共享 A5 provider 使用 **mojo_npu_native_a5**，公开 950PR SWA provider 使用 **mojo_npu_native_a5_950pr**，以便两个 A5 动态库可在同一进程中加载而不触发重复注册；两者的 SWA 注册逻辑共用 **src/npu_a5/swa/registration.h**。
 
 编译宏由构建规则自动开启，用于在单次构建选择中筛选算子，同时由 CMake 选择对应架构/SKU 的绑定与源码文件。
 
 ### 3. Python 接口与测试
 
-新增 **mojo_opset/kernels/&lt;arch&gt;_native/[sku_&lt;name&gt;/]&lt;operator&gt;.py**，可参考 [SWA 包装层](../mojo_opset/kernels/npu_a5_native/swa.py)：
+新增 **mojo_opset/kernels/&lt;arch&gt;_native/[sku_&lt;name&gt;/]&lt;operator&gt;.py**，可参考 [A2 SwiGLU](../mojo_opset/kernels/npu_a2_native/swiglu.py) 或 [SWA 包装层](../mojo_opset/kernels/npu_a5_native/swa.py)：
 
-1. 按需懒加载对应的产物模块（将路径中的 **/** 替换为 **.**，例如 **mojo_opset_lib.npu_a5._native**），随后解析其 **torch.ops** 条目。使用 A5 的 **load_ops** 辅助函数检查当前所选构建的算子注册状态，不要将 Host 函数作为 pybind 模块的属性直接调用。
-2. 注册带有正确可变性（mutation）schema 的叶子 **torch.library.custom_op**，并提供描述输出元数据的 Fake 实现。
+```python
+import torch
+
+from ._extension import define
+from ._extension import register_lazy
+
+define("example(Tensor input) -> Tensor")
+
+
+@torch.library.register_fake("mojo_npu_native_a5::example")
+def _fake_example(input):
+    return torch.empty_like(input, memory_format=torch.contiguous_format)
+
+
+example_fwd = register_lazy("example")
+```
+
+1. 使用 **._extension** 中的 **define(...)** 声明算子 schema，并注册 **@torch.library.register_fake** 实现以在不导入 Native 二进制库的前提下描述输出张量元数据。
+2. 通过 **._extension** 中的 **register_lazy(...)** 绑定算子（跨多个 provider 解析时使用 **load_ops(...)**，参考 [SWA 包装层](../mojo_opset/kernels/npu_a5_native/swa.py)）。**CompositeExplicitAutograd** 回退实现会在首次真实调用时按需导入 **mojo_opset_lib.&lt;provider&gt;._native** 并校验 **PrivateUse1** 注册状态；后续调用通过 **torch.ops** 直接分发至 C++ 实现，热路径不经过 Python 回调。
 3. 按功能层期望的函数签名导出 **{op_id}_fwd** 以及（按需）**{op_id}_bwd**。叶子包装层不注册 backward。
 4. 将 **op_id: module_name** 添加到对应 provider 的 **__init__.py** 的 **OPS** 映射中；仅针对特定 SKU 的代码使用精确匹配目标的 **OVERRIDES** 条目（如 [A5 native](../mojo_opset/kernels/npu_a5_native/__init__.py) 对 950PR 的配置）。
 5. 若该实现需作为默认后端，更新对应的 **mojo_opset/config/*.yaml** 条目。
-6. 在 [tests/ci/test_selection_public.yaml](../tests/ci/test_selection_public.yaml)（内部绑定则对应内部 CI 映射表）中登记算子的 Python 包装层、Native 源码目录/头文件（如 **native/src/&lt;provider&gt;/&lt;operator&gt;/**）以及精度/性能测试文件；删除或迁移算子实现时同步清理失效路径。
+6. 在 [tests/ci/test_selection_public.yaml](../tests/ci/test_selection_public.yaml)（内部绑定则对应内部 CI 映射表）中登记算子的 Python 包装层（及 **._extension.py**）、Native 源码目录/头文件（如 **native/src/&lt;provider&gt;/&lt;operator&gt;/**）以及精度/性能测试文件；删除或迁移算子实现时同步清理失效路径。
 
 对于已有公共算子，应在保持公共 API 不变的前提下维护其语义一致；对于全新的语义操作，还需补充 **torch_reference** 参考实现、公共函数与导出项（仅在必要时新增 Module）。不要将不兼容的 Native 语义强行塞入现有接口：**native_swa_infer** 与 **varlen_fa_infer** 均为临时的独立迁移接口。
 
@@ -118,11 +135,11 @@ A2 **flash_attention** 使用 **fa_fwd/** 与 **fa_bwd/** 中的训练 Kernel；
 
 ```sh
 git submodule update --init native/third_party/catlass
-CATLASS_ROOT="$PWD/native/third_party/catlass" SOC_VERSION=Ascend910B2 \
+CATLASS_ROOT="$PWD/native/third_party/catlass" \
   bash native/build.sh npu_a2 varlen_fa
 ```
 
-CATLASS 使用公开[上游仓库](https://gitee.com/ascend/catlass)，构建期间不会自动联网拉取；支持通过外部 **CATLASS_ROOT** 指定路径，发布的 Wheel 包仅包含其许可证而不打包其源码树。默认 SoC 目标为 A2 **Ascend910B1** 与公开 A5 包 **Ascend950PR_9579**，可根据目标设备覆盖 **SOC_VERSION**。共享 A5 SWA 源码面向 **dav-3510** 编译，并在运行时查询硬件核心资源。
+CATLASS 使用公开[上游仓库](https://gitee.com/ascend/catlass)，构建期间不会自动联网拉取；支持通过外部 **CATLASS_ROOT** 指定路径，发布的 Wheel 包仅包含其许可证而不打包其源码树。ASC 目标架构由 **&lt;provider&gt;** 自动选择（**npu_a2** 对应 **dav-2201**，**npu_a5** 与 **npu_a5/sku_950pr** 对应 **dav-3510**），Kernel 在运行时查询硬件核心资源。
 
 ## 产物与打包
 

@@ -20,7 +20,7 @@
     {
       "source": "rotary_embedding_training/rope_backward.cpp",
       "sha256": "6a7d905f4c8ee5f4810c27919da52caa03ed844bfe415fe3ea347bef2598deac",
-      "destination": "kernel.cpp"
+      "destination": "kernel.asc"
     }
   ]
 }

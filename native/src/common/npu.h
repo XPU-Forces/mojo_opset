@@ -14,6 +14,18 @@
 
 namespace mojo::native {
 
+inline bool is_npu(const at::Tensor &tensor) {
+  return tensor.is_privateuseone();
+}
+
+inline bool is_npu(const c10::Device &device) {
+  return device.type() == c10::DeviceType::PrivateUse1;
+}
+
+inline c10::Device npu_device(c10::DeviceIndex index = -1) {
+  return c10::Device(c10::DeviceType::PrivateUse1, index);
+}
+
 inline void CheckAcl(aclError ret, const char *what) {
   if (ret == ACL_ERROR_NONE) {
     return;

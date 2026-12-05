@@ -2,31 +2,25 @@
 
 import torch
 
-from ._extension import launcher
+from ._extension import define
+from ._extension import register_lazy
+
+define("group_gemm(Tensor x, Tensor weight, Tensor counts, bool trans_weight) -> Tensor")
+define("group_gemm_wgrad(Tensor dy, Tensor x, Tensor counts) -> Tensor")
 
 
-@torch.library.custom_op("mojo_npu_native_a2::group_gemm", mutates_args=())
-def group_gemm_fwd(x: torch.Tensor, weight: torch.Tensor, counts: torch.Tensor, trans_weight: bool) -> torch.Tensor:
-    return launcher("group_gemm")(
-        x.contiguous(), weight.contiguous(), counts.to(device=x.device, dtype=torch.int32).contiguous(), trans_weight
-    )
-
-
-@group_gemm_fwd.register_fake
+@torch.library.register_fake("mojo_npu_native_a2::group_gemm")
 def _fake_fwd(x, weight, counts, trans_weight):
     return x.new_empty((x.shape[0], weight.shape[1 if trans_weight else 2]))
 
 
-@torch.library.custom_op("mojo_npu_native_a2::group_gemm_wgrad", mutates_args=())
-def _wgrad(dy: torch.Tensor, x: torch.Tensor, counts: torch.Tensor) -> torch.Tensor:
-    return launcher("group_gemm_wgrad")(
-        dy.contiguous(), x.contiguous(), counts.to(device=x.device, dtype=torch.int32).contiguous()
-    )
-
-
-@_wgrad.register_fake
+@torch.library.register_fake("mojo_npu_native_a2::group_gemm_wgrad")
 def _fake_wgrad(dy, x, counts):
     return x.new_empty((counts.numel(), dy.shape[1], x.shape[1]))
+
+
+group_gemm_fwd = register_lazy("group_gemm")
+_wgrad = register_lazy("group_gemm_wgrad")
 
 
 def group_gemm_bwd(dy, x, weight, counts, trans_weight, need_input, need_weight):

@@ -5,6 +5,11 @@
 
 common:
   - paths:
+      - native/cmake/npu.cmake
+    jobs:
+      910b/native: full
+      950/native: full
+  - paths:
       - native/src/npu_a2/common/torch_utils.h
     jobs:
       910b/native: full
@@ -561,7 +566,6 @@ operators:
           - native/src/npu_a2/common/fa_dropmask.h
           - native/src/npu_a2/common/fa_host.h
           - native/src/npu_a2/common/fa_util.h
-          - native/src/npu_a2/common/kernel_types.cmake
           - native/src/npu_a2/fa_bwd/**
           - native/src/npu_a2/fa_fwd/**
         jobs:
@@ -898,8 +902,10 @@ operators:
       - paths:
           - mojo_opset/functions/gemm.py
           - mojo_opset/kernels/_dense_gemm.py
+          - mojo_opset/kernels/npu_a5_native/_extension.py
           - mojo_opset/kernels/npu_a5_native/dense_gemm.py
           - mojo_opset/kernels/torch/dense_gemm.py
+          - native/src/common/npu.h
           - native/src/npu_a5/dense_gemm/**
         jobs:
           950/native:
@@ -967,7 +973,6 @@ operators:
           - native/src/npu_a2/common/group_gemm_training_main_loop.h
           - native/src/npu_a2/common/group_gemm_training_utils.h
           - native/src/npu_a2/common/group_tiling.h
-          - native/src/npu_a2/common/kernel_types.cmake
           - native/src/npu_a2/common/math_utils.h
           - native/src/npu_a2/group_gemm_bwd/**
           - native/src/npu_a2/group_gemm_fwd/**
@@ -1635,8 +1640,10 @@ operators:
       - paths:
           - mojo_opset/functions/gemm.py
           - mojo_opset/kernels/_dense_gemm.py
+          - mojo_opset/kernels/npu_a5_native/_extension.py
           - mojo_opset/kernels/npu_a5_native/dense_gemm.py
           - mojo_opset/kernels/torch/dense_gemm.py
+          - native/src/common/npu.h
           - native/src/npu_a5/dense_gemm/**
         jobs:
           950/native:
@@ -1658,8 +1665,10 @@ operators:
       - paths:
           - mojo_opset/functions/gemm.py
           - mojo_opset/kernels/_dense_gemm.py
+          - mojo_opset/kernels/npu_a5_native/_extension.py
           - mojo_opset/kernels/npu_a5_native/dense_gemm.py
           - mojo_opset/kernels/torch/dense_gemm.py
+          - native/src/common/npu.h
           - native/src/npu_a5/dense_gemm/**
         jobs:
           950/native:
@@ -3156,7 +3165,6 @@ operators:
           - native/src/common/npu.h
           - native/src/npu_a2/common/common.h
           - native/src/npu_a2/common/data_copy_utils.h
-          - native/src/npu_a2/common/kernel_types.cmake
           - native/src/npu_a2/common/math_utils.h
           - native/src/npu_a2/common/rope_host.h
           - native/src/npu_a2/common/rope_tiling.h
@@ -4062,7 +4070,6 @@ operators:
           - mojo_opset/kernels/npu_a2_native/_extension.py
           - mojo_opset/kernels/npu_a2_native/swiglu.py
           - native/src/common/npu.h
-          - native/src/npu_a2/common/kernel_types.cmake
           - native/src/npu_a2/common/swiglu_device.h
           - native/src/npu_a2/common/swiglu_host.h
           - native/src/npu_a2/swiglu_bwd/**
@@ -4387,6 +4394,7 @@ operators:
     rules:
       - paths:
           - mojo_opset/functions/attention.py
+          - mojo_opset/kernels/npu_a2_native/_extension.py
           - mojo_opset/kernels/npu_a2_native/varlen_fa.py
           - mojo_opset/kernels/torch/varlen_fa.py
           - native/src/common/npu.h

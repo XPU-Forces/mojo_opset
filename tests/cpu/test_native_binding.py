@@ -19,16 +19,17 @@ from mojo_opset.kernels.npu_a5_native import topk
 
 @pytest.fixture(
     params=[
-        ("npu_a2", "varlen_fa", "launch_varlen_fa"),
-        ("npu_a5", "swa", "launch_swa"),
-        ("npu_a5", "topk", "topk_forward"),
+        ("npu_a2", "varlen_fa", "mojo_npu_native_a2", "varlen_fa_infer"),
+        ("npu_a5", "swa", "mojo_npu_native_a5", "native_swa_infer"),
+        ("npu_a5", "topk", "mojo_npu_native_a5", "topk_infer"),
     ]
 )
 def native_binding(request, monkeypatch):
-    provider, op, symbol = request.param
+    provider, op, namespace, symbol = request.param
     arch, *sku = provider.split("/")
     wrapper_path = f"{arch}_native." + (".".join(sku) + "." if sku else "") + op
     wrapper = importlib.import_module(f"mojo_opset.kernels.{wrapper_path}")
+    ext = importlib.import_module(f"mojo_opset.kernels.{arch}_native._extension")
     package_name = "mojo_opset_lib." + provider.replace("/", ".")
     components = package_name.split(".")
     for length in range(1, len(components) + 1):
@@ -42,85 +43,192 @@ def native_binding(request, monkeypatch):
     if wrapper is swa:
         monkeypatch.setitem(sys.modules, "mojo_opset_lib.npu_a5.sku_950pr", None)
         monkeypatch.delitem(sys.modules, "mojo_opset_lib.npu_a5.sku_950pr._native", raising=False)
+        swa._ops.cache_clear()
     ops = SimpleNamespace()
-    if arch == "npu_a5":
-        monkeypatch.setattr(torch.ops, "mojo_native_a5", ops, raising=False)
-    wrapper._launcher.cache_clear()
-    yield provider, symbol, wrapper, package, ops
-    wrapper._launcher.cache_clear()
+    monkeypatch.setattr(torch.ops, namespace, ops, raising=False)
+    yield provider, namespace, symbol, wrapper, ext, package, ops
+    if wrapper is swa:
+        swa._ops.cache_clear()
 
 
 def test_launcher_selection_caching_and_rebuild_diagnostics(native_binding, monkeypatch):
-    provider, symbol, wrapper, package, ops = native_binding
+    provider, namespace, symbol, wrapper, ext, package, ops = native_binding
+    qualname = f"{namespace}::{symbol}"
 
     def launch(*args):
         pass
 
-    extension = SimpleNamespace(**{symbol: launch})
-    monkeypatch.setattr(package, "_native", extension, raising=False)
-    if provider == "npu_a5":
-        monkeypatch.setitem(sys.modules, "mojo_opset_lib.npu_a5._native", ModuleType("_native"))
-        setattr(ops, symbol, SimpleNamespace(default=launch))
-        monkeypatch.setattr(extension, symbol, None)
-    assert wrapper._launcher() is launch
-    monkeypatch.setattr(extension, symbol, None)
-    if provider == "npu_a5":
-        setattr(ops, symbol, None)
-    assert wrapper._launcher() is launch
+    def load_for_op():
+        if provider == "npu_a2":
+            return ext.load_ops((symbol,))
+        if wrapper is swa:
+            return swa._ops((symbol,))
+        return ext.load_ops(provider, namespace, (symbol,))
+
+    module_name = "mojo_opset_lib." + provider.replace("/", ".") + "._native"
+    monkeypatch.setitem(sys.modules, module_name, ModuleType("_native"))
+    setattr(ops, symbol, SimpleNamespace(default=launch))
+    monkeypatch.setattr(
+        torch._C,
+        "_dispatch_has_kernel_for_dispatch_key",
+        lambda qn, key: qn == qualname and key == "PrivateUse1",
+    )
+    assert getattr(load_for_op(), symbol).default is launch
 
     for missing_module in (False, True):
-        wrapper._launcher.cache_clear()
+        if wrapper is swa:
+            swa._ops.cache_clear()
         if missing_module:
             monkeypatch.delattr(package, "_native", raising=False)
-            monkeypatch.setitem(sys.modules, "mojo_opset_lib." + provider.replace("/", ".") + "._native", None)
+            monkeypatch.setitem(sys.modules, module_name, None)
         else:
-            monkeypatch.setattr(package, "_native", SimpleNamespace(), raising=False)
-            if provider == "npu_a5":
-                monkeypatch.setitem(sys.modules, "mojo_opset_lib.npu_a5._native", ModuleType("_native"))
+            monkeypatch.setitem(sys.modules, module_name, ModuleType("_native"))
+            monkeypatch.setattr(torch._C, "_dispatch_has_kernel_for_dispatch_key", lambda qn, key: False)
         with pytest.raises(ImportError, match=f"build.sh {provider}"):
-            wrapper._launcher()
+            load_for_op()
 
-    wrapper._launcher.cache_clear()
+    if wrapper is swa:
+        swa._ops.cache_clear()
     package_name = "mojo_opset_lib." + provider.replace("/", ".")
     monkeypatch.setitem(sys.modules, package_name, None)
     with pytest.raises(ImportError, match=re.escape(package_name + "._native")) as exc_info:
-        wrapper._launcher()
+        load_for_op()
     assert f"bash build.sh {provider}" in str(exc_info.value)
     assert isinstance(exc_info.value.__cause__, ImportError)
 
 
 def test_swa_provider_resolution_and_sku_isolation(monkeypatch):
+    real_a5_ops = torch.ops.mojo_npu_native_a5
+    real_950pr_ops = torch.ops.mojo_npu_native_a5_950pr
     if "torch_npu" not in sys.modules:
         monkeypatch.setitem(sys.modules, "torch_npu", ModuleType("torch_npu"))
     monkeypatch.setattr(swa, "detect_target", lambda: SimpleNamespace(platform="npu", sku="950pr"))
     monkeypatch.setitem(sys.modules, "mojo_opset_lib.npu_a5._native", None)
     monkeypatch.setitem(sys.modules, "mojo_opset_lib.npu_a5.sku_950pr._native", ModuleType("_native"))
     for training in (False, True):
-        symbols = ("launch_swa_training", "launch_swa_backward") if training else ("launch_swa",)
+        swa._ops.cache_clear()
+        symbols = ("swa_fwd", "swa_bwd") if training else ("native_swa_infer",)
         ops = SimpleNamespace(**{name: SimpleNamespace(default=lambda: None) for name in symbols})
-        monkeypatch.setattr(torch.ops, "mojo_native_a5_950pr", ops, raising=False)
+        monkeypatch.setattr(torch.ops, "mojo_npu_native_a5_950pr", ops, raising=False)
+        monkeypatch.setattr(
+            torch._C,
+            "_dispatch_has_kernel_for_dispatch_key",
+            lambda qn, key, symbols=symbols: key == "PrivateUse1"
+            and qn in {f"mojo_npu_native_a5_950pr::{s}" for s in symbols},
+        )
         assert swa._ops(symbols) is ops
 
+    swa._ops.cache_clear()
     monkeypatch.setattr(swa, "detect_target", lambda: SimpleNamespace(platform="npu", sku="950dt"))
     monkeypatch.setitem(sys.modules, "mojo_opset_lib.npu_a5._native", None)
     with pytest.raises(ImportError, match="cannot serve this runtime"):
         swa._ops()
 
+    swa._ops.cache_clear()
     monkeypatch.setattr(swa, "detect_target", lambda: SimpleNamespace(platform="npu", sku="950pr"))
     for provider in ("npu_a5", "npu_a5.sku_950pr"):
         monkeypatch.setitem(sys.modules, f"mojo_opset_lib.{provider}._native", ModuleType("_native"))
-    shared = SimpleNamespace(launch_swa_training=SimpleNamespace(default=lambda: None))
+    shared = SimpleNamespace(swa_fwd=SimpleNamespace(default=lambda: None))
     public = SimpleNamespace(
-        launch_swa_training=SimpleNamespace(default=lambda: None),
-        launch_swa_backward=SimpleNamespace(default=lambda: None),
+        swa_fwd=SimpleNamespace(default=lambda: None),
+        swa_bwd=SimpleNamespace(default=lambda: None),
     )
-    monkeypatch.setattr(torch.ops, "mojo_native_a5", shared, raising=False)
-    monkeypatch.setattr(torch.ops, "mojo_native_a5_950pr", public, raising=False)
-    swa._training_launchers.cache_clear()
+    monkeypatch.setattr(torch.ops, "mojo_npu_native_a5", shared, raising=False)
+    monkeypatch.setattr(torch.ops, "mojo_npu_native_a5_950pr", public, raising=False)
+    monkeypatch.setattr(
+        torch._C,
+        "_dispatch_has_kernel_for_dispatch_key",
+        lambda qn, key: key == "PrivateUse1"
+        and qn in {
+            "mojo_npu_native_a5::swa_fwd",
+            "mojo_npu_native_a5_950pr::swa_fwd",
+            "mojo_npu_native_a5_950pr::swa_bwd",
+        },
+    )
     try:
-        assert swa._training_launchers() == (public.launch_swa_training.default, public.launch_swa_backward.default)
+        assert swa._ops(("swa_fwd", "swa_bwd")) is public
     finally:
-        swa._training_launchers.cache_clear()
+        swa._ops.cache_clear()
+
+    # When only the public 950PR provider is available, the first call resolves
+    # the provider via the Python fallback and rebinds the active op handles to
+    # mojo_npu_native_a5_950pr so subsequent calls dispatch directly without
+    # re-entering the Python fallback.
+    monkeypatch.setattr(torch.ops, "mojo_npu_native_a5", real_a5_ops, raising=False)
+    monkeypatch.setattr(torch.ops, "mojo_npu_native_a5_950pr", real_950pr_ops, raising=False)
+    monkeypatch.setitem(sys.modules, "mojo_opset_lib.npu_a5._native", None)
+    monkeypatch.setitem(sys.modules, "mojo_opset_lib.npu_a5.sku_950pr._native", ModuleType("_native"))
+    monkeypatch.setattr(
+        torch._C,
+        "_dispatch_has_kernel_for_dispatch_key",
+        lambda qn, key: key == "PrivateUse1"
+        and qn in {
+            "mojo_npu_native_a5_950pr::native_swa_infer",
+            "mojo_npu_native_a5_950pr::swa_fwd",
+            "mojo_npu_native_a5_950pr::swa_bwd",
+        },
+    )
+    orig_ops = swa._ops
+    counts = {"ops": 0, "fallback": 0, "infer": 0, "fwd": 0, "bwd": 0}
+
+    def counting_ops(symbols=("native_swa_infer",)):
+        counts["ops"] += 1
+        return orig_ops(symbols)
+
+    counting_ops.cache_clear = orig_ops.cache_clear
+    monkeypatch.setattr(swa, "_ops", counting_ops)
+    monkeypatch.setattr(
+        swa,
+        "_check_dispatch_device",
+        lambda qualname, key, args, kwargs: counts.__setitem__("fallback", counts["fallback"] + 1),
+    )
+    cpu_lib = torch.library.Library("mojo_npu_native_a5_950pr", "IMPL", "CPU")
+    cpu_lib.impl(
+        "native_swa_infer",
+        lambda q, k, v, cu_q, cu_k, is_causal, lw, gw, scale, interleave: (
+            counts.__setitem__("infer", counts["infer"] + 1) or torch.zeros_like(q)
+        ),
+    )
+    cpu_lib.impl(
+        "swa_fwd",
+        lambda q, k, v, cu_q, cu_k, is_causal, lw, gw, scale, interleave, out_f32: (
+            counts.__setitem__("fwd", counts["fwd"] + 1)
+            or (
+                torch.zeros_like(q),
+                q.new_zeros((q.shape[1], q.shape[0]), dtype=torch.float32),
+                q.new_zeros(q.shape if out_f32 else (0,), dtype=torch.float32),
+            )
+        ),
+    )
+    cpu_lib.impl(
+        "swa_bwd",
+        lambda dout, q, k, v, out, lse, cu_q, cu_k, lw, interleave, gw, scale: (
+            counts.__setitem__("bwd", counts["bwd"] + 1)
+            or (torch.zeros_like(q), torch.zeros_like(k), torch.zeros_like(v))
+        ),
+    )
+    try:
+        q = torch.zeros(16, 8, 128, dtype=torch.bfloat16)
+        k = torch.zeros(16, 1, 128, dtype=torch.bfloat16)
+        v = torch.zeros_like(k)
+        cu_lens = torch.tensor([0, 16], dtype=torch.int32)
+
+        swa.native_swa_infer_fwd(q, k, v, cu_lens, cu_lens, True, 15, 0, 128**-0.5, False)
+        swa.native_swa_infer_fwd(q, k, v, cu_lens, cu_lens, True, 15, 0, 128**-0.5, False)
+        assert counts["infer"] == 2
+        assert counts["ops"] == 1
+        assert counts["fallback"] == 1
+
+        out, lse, _ = swa.swa_fwd(q, k, v, cu_lens, cu_lens, True, 15, 0, 128**-0.5, False)
+        swa.swa_bwd(out, q, k, v, out, lse, cu_lens, cu_lens, True, 15, 0, 128**-0.5, False)
+        out, lse, _ = swa.swa_fwd(q, k, v, cu_lens, cu_lens, True, 15, 0, 128**-0.5, False)
+        swa.swa_bwd(out, q, k, v, out, lse, cu_lens, cu_lens, True, 15, 0, 128**-0.5, False)
+        assert counts["fwd"] == 2 and counts["bwd"] == 2
+        assert counts["ops"] == 2
+        assert counts["fallback"] == 2
+    finally:
+        cpu_lib._destroy()
+        swa._ops.cache_clear()
 
 
 def test_public_native_lazy_bindings():
@@ -136,7 +244,9 @@ def test_public_native_lazy_bindings():
 
 @pytest.mark.parametrize("dtype,return_value", [(torch.bfloat16, True), (torch.bfloat16, False), (torch.float32, True)])
 def test_topk_and_swa_fake_do_not_load_native_library(monkeypatch, dtype, return_value):
-    monkeypatch.setattr(topk, "_launcher", lambda: pytest.fail("fake execution attempted to load native library"))
+    from mojo_opset.kernels.npu_a5_native import _extension as a5_ext
+
+    monkeypatch.setattr(a5_ext, "load_ops", lambda *a, **kw: pytest.fail("fake execution attempted to load native library"))
     with FakeTensorMode():
         x = torch.empty(3, 640, dtype=dtype)
         end = torch.empty(3, dtype=torch.int32) if dtype == torch.bfloat16 else None
@@ -150,7 +260,7 @@ def test_topk_and_swa_fake_do_not_load_native_library(monkeypatch, dtype, return
             assert values.shape == indices.shape and values.dtype == x.dtype and values.device == x.device
             assert values.stride(0) * values.element_size() == 32
 
-    monkeypatch.setattr(swa, "_training_launchers", lambda: pytest.fail("fake execution loaded native library"))
+    monkeypatch.setattr(swa, "_ops", lambda *a, **kw: pytest.fail("fake execution loaded native library"))
     with FakeTensorMode():
         q = torch.empty(16, 8, 128, dtype=torch.bfloat16)
         k = torch.empty(16, 1, 128, dtype=torch.bfloat16)

@@ -30,7 +30,7 @@ std::tuple<std::optional<at::Tensor>, at::Tensor> TopKForward(
     const std::optional<at::Tensor>& output_idx_offset, int64_t idx_fill,
     double value_fill, bool return_value, bool abort_when_nan_found) {
     const bool fp32 = input.scalar_type() == at::kFloat;
-    TORCH_CHECK(input.is_privateuseone() && (input.scalar_type() == at::kBFloat16 || fp32) && input.dim() == 2,
+    TORCH_CHECK(is_npu(input) && (input.scalar_type() == at::kBFloat16 || fp32) && input.dim() == 2,
                 "native topk_infer requires a 2D BF16 or FP32 NPU tensor");
     const c10::DeviceGuard guard(input.device());
     const auto batch = input.size(0), width = input.size(1);
@@ -81,9 +81,7 @@ std::tuple<std::optional<at::Tensor>, at::Tensor> TopKForward(
         static_cast<int32_t>(idx_fill), static_cast<float>(value_fill), abort_when_nan_found,
         c10::BFloat16(static_cast<float>(value_fill)).x, kernel_stream};
     mojo::native::submit("mojo_a5_topk", [input, end, output_idx_offset, values, indices, args, fp32, cores]() {
-        if (fp32) LaunchRescanTopK(args, cores);
-        else LaunchTopK(args);
-        CheckAcl(aclrtGetLastError(aclrtLastErrLevel::ACL_RT_THREAD_LEVEL), "DeepSelect TopK launch");
+        CheckAcl(fp32 ? LaunchRescanTopK(args, cores) : LaunchTopK(args), "DeepSelect TopK launch");
     });
     return {values, indices};
 }

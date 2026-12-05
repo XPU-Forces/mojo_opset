@@ -1,41 +1,33 @@
-from functools import lru_cache
-from typing import Optional
-from typing import Tuple
-
 import torch
 
-from ._extension import load_ops
+from ._extension import _LIBRARY
+from ._extension import define
+from ._extension import register_lazy
 
-
-@lru_cache(maxsize=1)
-def _launcher():
-    return load_ops("npu_a5", "mojo_native_a5", ("topk_forward",)).topk_forward.default
-
-
-@torch.library.custom_op(
-    "mojo_npu_native_a5::topk_infer", mutates_args=(),
-    schema="(Tensor input, int topk, Tensor? end, bool sorted_index, Tensor? output_idx_offset, "
-           "int idx_oob_fill_value, float value_oob_fill_value, bool return_value, bool abort_when_nan_found) "
-           "-> (Tensor?, Tensor)",
+define(
+    "topk_infer(Tensor input, int topk, Tensor? end, bool sorted_index, Tensor? output_idx_offset, "
+    "int idx_oob_fill_value, float value_oob_fill_value, bool return_value, bool abort_when_nan_found) "
+    "-> (Tensor?, Tensor)"
 )
-def _topk(
-    input: torch.Tensor,
-    topk: int,
-    end: Optional[torch.Tensor],
-    sorted_index: bool,
-    output_idx_offset: Optional[torch.Tensor],
-    idx_oob_fill_value: int,
-    value_oob_fill_value: float,
-    return_value: bool,
-    abort_when_nan_found: bool,
-) -> Tuple[Optional[torch.Tensor], torch.Tensor]:
-    return _launcher()(input, topk, end, sorted_index, None, output_idx_offset,
-                       idx_oob_fill_value, value_oob_fill_value, return_value, abort_when_nan_found)
+_LIBRARY.define(
+    "topk_forward(Tensor input, int k, Tensor? end, bool sorted_index, Tensor(a!)? output_idx, "
+    "Tensor? output_idx_offset, int idx_fill, float value_fill, bool return_value, "
+    "bool abort_when_nan_found) -> (Tensor?, Tensor(a!))"
+)
 
 
-@_topk.register_fake
-def _topk_fake(input, topk, end, sorted_index, output_idx_offset,
-               idx_oob_fill_value, value_oob_fill_value, return_value, abort_when_nan_found):
+@torch.library.register_fake("mojo_npu_native_a5::topk_infer")
+def _topk_fake(
+    input,
+    topk,
+    end,
+    sorted_index,
+    output_idx_offset,
+    idx_oob_fill_value,
+    value_oob_fill_value,
+    return_value,
+    abort_when_nan_found,
+):
     def output(dtype, elements_per_block):
         stride = (topk + elements_per_block - 1) // elements_per_block * elements_per_block
         return input.new_empty_strided((input.shape[0], topk), (stride, 1), dtype=dtype)
@@ -46,10 +38,43 @@ def _topk_fake(input, topk, end, sorted_index, output_idx_offset,
     return values, indices
 
 
-def topk_infer_fwd(input, topk, end, sorted_index, output_idx, output_idx_offset,
-                   idx_oob_fill_value, value_oob_fill_value, return_value, abort_when_nan_found):
+_topk = register_lazy("topk_infer")
+_topk_forward = register_lazy("topk_forward")
+
+
+def topk_infer_fwd(
+    input,
+    topk,
+    end,
+    sorted_index,
+    output_idx,
+    output_idx_offset,
+    idx_oob_fill_value,
+    value_oob_fill_value,
+    return_value,
+    abort_when_nan_found,
+):
     if output_idx is None:
-        return _topk(input, topk, end, sorted_index, output_idx_offset,
-                     idx_oob_fill_value, value_oob_fill_value, return_value, abort_when_nan_found)
-    return _launcher()(input, topk, end, sorted_index, output_idx, output_idx_offset,
-                       idx_oob_fill_value, value_oob_fill_value, return_value, abort_when_nan_found)
+        return _topk(
+            input,
+            topk,
+            end,
+            sorted_index,
+            output_idx_offset,
+            idx_oob_fill_value,
+            value_oob_fill_value,
+            return_value,
+            abort_when_nan_found,
+        )
+    return _topk_forward(
+        input,
+        topk,
+        end,
+        sorted_index,
+        output_idx,
+        output_idx_offset,
+        idx_oob_fill_value,
+        value_oob_fill_value,
+        return_value,
+        abort_when_nan_found,
+    )

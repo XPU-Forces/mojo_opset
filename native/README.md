@@ -8,8 +8,8 @@ Here `<provider>` is an architecture or architecture/SKU path, for example
 `npu_a2`, private shared `npu_a5`, or public `npu_a5/sku_950pr`.
 Public functions dispatch to Python kernel
 wrappers, which lazily load the matching extension; users do not import these
-extensions directly. A5 host functions are registered as C++ operators and
-called through `torch.ops`, including VWN, SWA and LightningIndexer. The
+extensions directly. A2 and A5 host functions are registered as C++ dispatcher
+operators and called through `torch.ops`. The
 extension module itself only loads registrations. PyTorch releases the GIL
 when entering these C++ operators; host launchers submit kernels to the NPU task
 queue via `mojo::native::submit`, extracting raw pointers before enqueueing and
@@ -62,43 +62,46 @@ so freed blocks can be reused immediately on the same stream.
 An operator's `CMakeLists.txt` typically contains:
 
 ```cmake
-mojo_native_kernel(example_kernel kernel/entry.cpp
+mojo_native_asc_library(example_kernel kernel/entry.asc
     DEFINITIONS EXAMPLE_OPTION=1
 )
 mojo_native_operator(example example_kernel)
 ```
 
-`mojo_native_kernel` creates an AscendC library; add `CATLASS` if needed.
+`mojo_native_asc_library` creates an ASC kernel library; add `CATLASS` or
+`TORCH` if needed.
 `mojo_native_operator` links `host.cpp` and the listed kernel libraries into
-`_native`, enabling `MOJO_NATIVE_WITH_EXAMPLE`. List multiple kernel targets
-for specializations. The top level discovers operator recipes automatically.
+`_native`, enabling `MOJO_NATIVE_WITH_EXAMPLE`. The top level discovers
+operator recipes automatically.
 
 ### 2. Architecture binding
 
-Update `native/src/<provider>/bindings.cpp`. For an A5 example with
-`mojo::native::LaunchExample` declared in `example/host.h`:
+Update `native/src/<provider>/bindings.cpp` (or `bindings_private.cpp` for
+internal operators). For an A5 example with `mojo::native::ExampleForward`
+declared in `example/host.h`:
 
 ```cpp
 #ifdef MOJO_NATIVE_WITH_EXAMPLE
 #include "example/host.h"
 #endif
 
-TORCH_LIBRARY(mojo_native_a5, m) {
+TORCH_LIBRARY_IMPL(mojo_npu_native_a5, PrivateUse1, m) {
 #ifdef MOJO_NATIVE_WITH_EXAMPLE
-  m.def("launch_example(Tensor input) -> Tensor", &mojo::native::LaunchExample);
+  m.impl("example", TORCH_FN(mojo::native::ExampleForward));
 #endif
   // Other operators in this architecture.
 }
 ```
 
-Add to the existing dispatcher registration block; do not create a second
-`TORCH_LIBRARY` block for the same namespace. Keep the existing, empty
-`PYBIND11_MODULE` as the module import entry. The shared A5 provider uses
-`mojo_native_a5`; the public 950PR SWA provider uses `mojo_native_a5_950pr` so
-both libraries can be loaded in one process without duplicate registration.
-Their SWA schemas share `src/npu_a5/swa/registration.h`. Operators already
-registered in family-specific namespaces (SR, MXFP8) keep
-those namespaces. Existing A2 pybind bindings are outside this A5 migration.
+Add to the existing `TORCH_LIBRARY_IMPL` registration block; keep the existing,
+empty `PYBIND11_MODULE` as the module import entry. Operator schemas and fake
+implementations are declared in Python (`FRAGMENT` library), while C++ binaries
+register backend implementations on `PrivateUse1` (or `CPU` for host-side
+planners). A2 uses `mojo_npu_native_a2`, the shared A5 provider uses
+`mojo_npu_native_a5`, and the public 950PR SWA provider uses
+`mojo_npu_native_a5_950pr` so both A5 libraries can be loaded in one process
+without duplicate registration. Their SWA registrations share
+`src/npu_a5/swa/registration.h`.
 
 The macro is enabled automatically by the recipe. It selects operators within
 one build selection, while CMake selects the architecture/SKU's binding/source files.
@@ -106,14 +109,36 @@ one build selection, while CMake selects the architecture/SKU's binding/source f
 ### 3. Python interface and tests
 
 Add `mojo_opset/kernels/<arch>_native/[sku_<name>/]<operator>.py`; use
+[A2 SwiGLU](../mojo_opset/kernels/npu_a2_native/swiglu.py) or
 [the SWA wrapper](../mojo_opset/kernels/npu_a5_native/swa.py) as an example:
 
-1. Lazily import the matching artifact module (replace `/` with `.`), for example
-   `mojo_opset_lib.npu_a5._native`, then resolve its `torch.ops` entry. Use the
-   A5 `load_ops` helper to check the selected build's registrations. Do not
-   call host functions as attributes of the pybind module.
-2. Register a leaf `torch.library.custom_op` with the correct mutation schema
-   and a fake implementation describing output metadata.
+```python
+import torch
+
+from ._extension import define
+from ._extension import register_lazy
+
+define("example(Tensor input) -> Tensor")
+
+
+@torch.library.register_fake("mojo_npu_native_a5::example")
+def _fake_example(input):
+    return torch.empty_like(input, memory_format=torch.contiguous_format)
+
+
+example_fwd = register_lazy("example")
+```
+
+1. Declare the operator schema with `define(...)` from `._extension` and
+   register a `@torch.library.register_fake` implementation describing output
+   metadata without importing native binaries.
+2. Bind the operator through `register_lazy(...)` from `._extension` (or
+   `load_ops(...)` when resolving across multiple providers, as in
+   [the SWA wrapper](../mojo_opset/kernels/npu_a5_native/swa.py)). The
+   `CompositeExplicitAutograd` fallback lazily imports
+   `mojo_opset_lib.<provider>._native` on the first real call and verifies the
+   `PrivateUse1` registration; subsequent calls dispatch directly to C++
+   through `torch.ops` without a Python callback on the hot path.
 3. Export `{op_id}_fwd` and, when needed, `{op_id}_bwd` with the functional
    layer's expected signatures. Leaf wrappers do not register backward.
 4. Add `op_id: module_name` to the provider's `__init__.py` `OPS` mapping.
@@ -121,11 +146,12 @@ Add `mojo_opset/kernels/<arch>_native/[sku_<name>/]<operator>.py`; use
    [A5 native](../mojo_opset/kernels/npu_a5_native/__init__.py) does for 950PR.
 5. Update the appropriate `mojo_opset/config/*.yaml` entry if this should be
    the default implementation.
-6. Register the operator's Python wrapper, native source directories/headers
-   (such as `native/src/<provider>/<operator>/**`) and accuracy/performance
-   test files in [tests/ci/test_selection_public.yaml](../tests/ci/test_selection_public.yaml) (or the
-   corresponding internal CI table for private bindings), and remove stale
-   paths when deleting or migrating an implementation.
+6. Register the operator's Python wrapper (and `._extension.py`), native source
+   directories/headers (such as `native/src/<provider>/<operator>/**`) and
+   accuracy/performance test files in
+   [tests/ci/test_selection_public.yaml](../tests/ci/test_selection_public.yaml)
+   (or the corresponding internal CI table for private bindings), and remove
+   stale paths when deleting or migrating an implementation.
 
 For an existing public operator, preserve its semantics without changing the
 public API. For a new semantic operation, also add a `torch_reference`
@@ -188,16 +214,16 @@ v1.1.0 commit `3a28eb7bfc5fe4621f13d7aa5d39ccabd163e191`):
 
 ```sh
 git submodule update --init native/third_party/catlass
-CATLASS_ROOT="$PWD/native/third_party/catlass" SOC_VERSION=Ascend910B2 \
+CATLASS_ROOT="$PWD/native/third_party/catlass" \
   bash native/build.sh npu_a2 varlen_fa
 ```
 
 CATLASS uses the public [upstream](https://gitee.com/ascend/catlass), with no
 automatic build-time fetch. An external `CATLASS_ROOT` is supported. Wheels
 include its license, not its source tree.
-Default SoCs are A2 `Ascend910B1` and the public A5 package
-`Ascend950PR_9579`; override `SOC_VERSION` for the intended supported device.
-Shared A5 SWA sources compile for `dav-3510` and query runtime core resources.
+ASC target architectures are selected by `<provider>` (`dav-2201` for `npu_a2`,
+`dav-3510` for `npu_a5` and `npu_a5/sku_950pr`), while kernels query runtime
+core resources.
 
 ## Artifacts and packaging
 

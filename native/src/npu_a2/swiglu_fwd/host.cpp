@@ -1,11 +1,13 @@
 #include "../common/swiglu_host.h"
 #include "host.h"
-#include "aclrtlaunch_mojo_a2_swiglu_forward_bf16.h"
-#include "aclrtlaunch_mojo_a2_swiglu_forward_fp16.h"
-#include "aclrtlaunch_mojo_a2_swiglu_forward_fp32.h"
+#include <vector>
 
 namespace mojo::native::a2 {
-at::Tensor SwigluForward(const at::Tensor &a, const at::Tensor &b) {
+aclError LaunchSwigluForward(uint32_t cores, aclrtStream stream, int dtype, void *a, void *b, void *output,
+                             uint64_t elements);
+
+namespace {
+at::Tensor LaunchSwigluForwardTensor(const at::Tensor &a, const at::Tensor &b) {
   validate_swiglu(a, b);
   auto output = at::empty_like(a);
   if (!a.numel())
@@ -15,24 +17,26 @@ at::Tensor SwigluForward(const at::Tensor &a, const at::Tensor &b) {
   const auto stream = npu_stream.stream(false);
   const uint32_t cores = core_counts(a.get_device()).vector;
   const uint64_t elements = a.numel();
-  const auto dtype = a.scalar_type();
+  const int dtype = a.scalar_type() == at::kBFloat16 ? 0 : (a.scalar_type() == at::kFloat ? 2 : 1);
   void *const a_ptr = a.data_ptr();
   void *const b_ptr = b.data_ptr();
   void *const out_ptr = output.data_ptr();
   submit("mojo_a2_swiglu", [a, b, output, a_ptr, b_ptr, out_ptr, dtype, elements, stream, cores]() {
-    aclError status;
-    if (dtype == at::kBFloat16) {
-      status = aclrtlaunch_mojo_a2_swiglu_forward_bf16(cores, stream, a_ptr, b_ptr, nullptr,
-                                                       out_ptr, nullptr, elements);
-    } else if (dtype == at::kFloat) {
-      status = aclrtlaunch_mojo_a2_swiglu_forward_fp32(cores, stream, a_ptr, b_ptr, nullptr,
-                                                       out_ptr, nullptr, elements);
-    } else {
-      status = aclrtlaunch_mojo_a2_swiglu_forward_fp16(cores, stream, a_ptr, b_ptr, nullptr,
-                                                       out_ptr, nullptr, elements);
-    }
-    CheckAcl(status, "A2 SwiGLU");
+    CheckAcl(LaunchSwigluForward(cores, stream, dtype, a_ptr, b_ptr, out_ptr, elements), "A2 SwiGLU");
   });
   return output;
+}
+} // namespace
+
+at::Tensor SwigluForward(const at::Tensor &a, const at::Tensor &b,
+                         const std::optional<at::Tensor> &scales) {
+  if (!scales.has_value()) {
+    return LaunchSwigluForwardTensor(a.contiguous(), b.contiguous());
+  }
+  auto output = LaunchSwigluForwardTensor(a.to(at::kFloat).contiguous(), b.to(at::kFloat).contiguous());
+  auto row_sizes = a.sizes().slice(0, a.dim() > 0 ? a.dim() - 1 : 0);
+  std::vector<int64_t> scale_shape(row_sizes.begin(), row_sizes.end());
+  scale_shape.push_back(1);
+  return (output * scales->to(at::kFloat).reshape(scale_shape)).to(a.scalar_type());
 }
 } // namespace mojo::native::a2

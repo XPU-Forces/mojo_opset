@@ -207,8 +207,9 @@ def _wrapper_names(package, module):
     for node in tree.body:
         if isinstance(node, ast.ImportFrom):
             names.update(alias.asname or alias.name for alias in node.names)
-        elif isinstance(node, ast.Assign) and isinstance(node.value, ast.Name) and node.value.id in names:
-            names.update(target.id for target in node.targets if isinstance(target, ast.Name))
+        elif isinstance(node, ast.Assign):
+            if (isinstance(node.value, ast.Name) and node.value.id in names) or isinstance(node.value, ast.Call):
+                names.update(target.id for target in node.targets if isinstance(target, ast.Name))
     return names
 
 
