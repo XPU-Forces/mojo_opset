@@ -5,15 +5,61 @@ import torch.nn.functional as _F
 
 from torch.nn.attention.flex_attention import BlockMask
 from torch.nn.attention.flex_attention import _convert_mask_to_block_mask
-from torch.nn.attention.flex_attention import _dense_to_ordered
+from torch.nn.attention.flex_attention import _dense_to_ordered as _torch_dense_to_ordered
+from torch.nn.attention.flex_attention import _ordered_to_dense as _torch_ordered_to_dense
 from torch.nn.attention.flex_attention import create_mask as _torch_create_mask
 from torch.nn.attention.flex_attention import noop_mask
 
+from mojo_opset.utils.attention_dropout import _mark_verified_block_mask
 from mojo_opset.utils.target import get_torch_device as _get_torch_device
 
 _STRIPE_TARGET_BYTES = 256 * 1024**2
 
 _BYTES_PER_MASK_ELEMENT = 8
+_SORT_CHUNK_ELEMENTS = 4 * 1024**2
+
+
+def binary_mask_to_ordered(dense_mask):
+    """Encode a 0/1 BlockMask with stable column order and int32 metadata."""
+    if dense_mask.device.type != "npu":
+        return _torch_dense_to_ordered(dense_mask)
+
+    integer_mask = dense_mask.to(torch.int32)
+    counts = integer_mask.sum(dim=-1)
+    # Binary values are exact in FP32; CANN's FP32 stable Sort uses vector cores.
+    if integer_mask.numel() <= _SORT_CHUNK_ELEMENTS:
+        indices = torch.argsort(integer_mask.to(torch.float32), dim=-1, descending=True, stable=True)
+    else:
+        columns = integer_mask.shape[-1]
+        rows = integer_mask.reshape(-1, columns)
+        indices = torch.empty_like(rows, memory_format=torch.contiguous_format)
+        rows_per_chunk = max(_SORT_CHUNK_ELEMENTS // columns, 1)
+        # Sort rows independently to bound CANN's FP32 Sort workspace.
+        for start in range(0, rows.shape[0], rows_per_chunk):
+            chunk = rows[start : start + rows_per_chunk].to(torch.float32)
+            ordered = torch.argsort(chunk, dim=-1, descending=True, stable=True)
+            indices[start : start + rows_per_chunk].copy_(ordered.to(torch.int32))
+        indices = indices.reshape(integer_mask.shape)
+    return counts.to(torch.int32).contiguous(), indices.to(torch.int32).contiguous()
+
+
+def ordered_mask_to_dense(num_blocks_in_row, col_indices):
+    """Rebuild binary BlockMask metadata with the NPU integer scatter-add path."""
+    if col_indices.device.type != "npu":
+        return _torch_ordered_to_dense(num_blocks_in_row, col_indices)
+    if col_indices.numel() == 0:
+        return torch.empty_like(col_indices, dtype=torch.int32, memory_format=torch.contiguous_format)
+
+    columns = col_indices.shape[-1]
+    indices = col_indices.reshape(-1, columns).to(torch.int64)
+    valid = torch.arange(columns, dtype=torch.int32, device=col_indices.device) < num_blocks_in_row.reshape(-1, 1)
+    # Preserve indexed assignment's negative indices and its discarded padding column.
+    indices = torch.where(indices < 0, indices + columns + 1, indices)
+    destinations = torch.where(valid, indices, columns)
+    output = torch.zeros((indices.shape[0], columns + 1), dtype=torch.int32, device=col_indices.device)
+    output.scatter_add_(1, destinations, valid.to(torch.int32))
+    # Repeated valid indices still represent one visible block.
+    return (output[:, :columns] > 0).to(torch.int32).reshape(col_indices.shape).contiguous()
 
 
 def _create_sparse_block_from_block_mask(block_mask, mask_mod, seq_lengths, Q_BLOCK_SIZE=128, KV_BLOCK_SIZE=128):
@@ -21,7 +67,7 @@ def _create_sparse_block_from_block_mask(block_mask, mask_mod, seq_lengths, Q_BL
 
     def ordered(mask):
         # Explicit copy avoids singleton-view argsort failures on some torch_npu/CANN versions.
-        return _dense_to_ordered(mask.clone(memory_format=torch.contiguous_format))
+        return binary_mask_to_ordered(mask.clone(memory_format=torch.contiguous_format))
 
     partial, full = block_mask
     kv_num_blocks, kv_indices = ordered(partial)
@@ -167,6 +213,8 @@ def _assemble_packed_block_mask(
     packed_block_mask.packed_partial_mask = packed_partial_mask
     packed_block_mask.partial_mask_offsets = partial_mask_offsets
     packed_block_mask.partial_block_table = partial_block_table
+    if block_flags.shape[:2] == (1, 1):
+        _mark_verified_block_mask(packed_block_mask)
     return packed_block_mask
 
 
@@ -227,6 +275,7 @@ def create_block_mask_patched(
     global_per_row_count = torch.zeros(Q_num_blocks, dtype=torch.int32, device=device)
     packed_tiles_list = []
     running_total = 0
+    running_active = 0
     has_full_blocks = False
     for qs_block in range(0, Q_num_blocks, stripe_q_blocks):
         qe_block = min(qs_block + stripe_q_blocks, Q_num_blocks)
@@ -257,6 +306,7 @@ def create_block_mask_patched(
         )
         packed_tiles_list.append(packed_tiles)
         running_total += num_partial
+        running_active += stripe_partial + stripe_full
         del stripe_mask, flags, partial_bool, per_row_count
     if running_total > 0:
         packed_partial_mask = torch.cat(packed_tiles_list, dim=0)
@@ -274,6 +324,7 @@ def create_block_mask_patched(
         KV_BLOCK_SIZE,
     )
     packed_block_mask.has_full_blocks = has_full_blocks
+    packed_block_mask.active_kv_blocks = running_active
     del block_flags, global_per_row_count
     return packed_block_mask
 

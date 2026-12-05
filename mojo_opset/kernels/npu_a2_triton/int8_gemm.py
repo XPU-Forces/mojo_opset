@@ -14,6 +14,7 @@ import triton.language as tl
 
 from mojo_opset.kernels._npu_triton_utils import get_num_cores
 from mojo_opset.kernels._weight_cache import PreparedWeightCache
+from mojo_opset.kernels._npu_triton_utils import libentry
 
 # Padding alignment — must be divisible by every BLOCK size in the autotune configs.
 # BLOCK_M ∈ {64, 128}  → pad M to 128
@@ -43,6 +44,7 @@ def _get_autotune_configs():
     ]
 
 
+@libentry()
 @triton.autotune(configs=_get_autotune_configs(), key=["M", "N", "K"])
 @triton.jit
 def _int8_gemm_dequant_kernel(

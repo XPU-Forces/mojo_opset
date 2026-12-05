@@ -3,6 +3,7 @@ import triton
 import triton.language as tl
 
 from mojo_opset.kernels._npu_triton_utils import get_num_cores
+from mojo_opset.kernels._npu_triton_utils import libentry
 
 
 @triton.jit
@@ -52,7 +53,26 @@ def get_autotune_config():
     ]
 
 
-@triton.autotune(configs=get_autotune_config(), key=["N", "K"])
+def _prune_bkmajor_configs(configs, named_args, **kwargs):
+    n = named_args.get("N", kwargs.get("N"))
+    a = named_args.get("A", kwargs.get("A"))
+    elem_bytes = a.element_size() if a is not None else 2
+    # Transposing a 64 KiB B tile into L0B overflows load2d destination bounds
+    # whenever N has a partial tail tile (N % BLOCK_N != 0) or FP32 doubles tile bytes.
+    pruned = [
+        cfg
+        for cfg in configs
+        if (n % cfg.kwargs["BLOCK_N"] == 0 and elem_bytes <= 2)
+        or cfg.kwargs["BLOCK_N"] * cfg.kwargs["BLOCK_K"] <= 16384
+    ]
+    return pruned or configs
+
+
+@triton.autotune(
+    configs=get_autotune_config(),
+    key=["N", "K"],
+    prune_configs_by={"early_config_prune": _prune_bkmajor_configs},
+)
 @triton.jit
 def _m_grouped_matmul_bKmajor_kernel(
     A,
@@ -100,13 +120,13 @@ def _m_grouped_matmul_bKmajor_kernel(
                 b_ptrs = b_ptrs_base + k * BLOCK_K
                 a = tl.load(
                     a_ptrs,
-                    mask=msk_m[:, None] and (offs_k[None, :] < K - k * BLOCK_K),
+                    mask=msk_m[:, None] & (offs_k[None, :] < K - k * BLOCK_K),
                     other=0.0,
                 )
                 # tl.extra.cann.extension.compile_hint(a, "dot_pad_only_k")
                 b = tl.load(
                     b_ptrs,
-                    mask=msk_n[:, None] and (offs_k[None, :] < (K - k * BLOCK_K)),
+                    mask=msk_n[:, None] & (offs_k[None, :] < (K - k * BLOCK_K)),
                     other=0.0,
                 )
                 b = tl.trans(b)
@@ -117,7 +137,7 @@ def _m_grouped_matmul_bKmajor_kernel(
             offs_cm = (group_start + task_m_idx * BLOCK_M) + tl.arange(0, BLOCK_M)
             offs_cn = (task_n_idx * BLOCK_N) + tl.arange(0, BLOCK_N)
             c_ptrs = C + N * offs_cm[:, None] + offs_cn[None, :]
-            c_mask = (offs_cm[:, None] < group_end) and (offs_cn[None, :] < N)
+            c_mask = (offs_cm[:, None] < group_end) & (offs_cn[None, :] < N)
             tl.store(c_ptrs, c, mask=c_mask)
         last_count = cur_count % total_cores
         group_start = group_end
@@ -175,13 +195,13 @@ def _m_grouped_matmul_bNmajor_kernel(
                 b_ptrs = b_ptrs_base + k * BLOCK_K * strideBK
                 a = tl.load(
                     a_ptrs,
-                    mask=msk_m[:, None] and (offs_ak[None, :] < K - k * BLOCK_K),
+                    mask=msk_m[:, None] & (offs_ak[None, :] < K - k * BLOCK_K),
                     other=0.0,
                 )
                 # tl.extra.cann.extension.compile_hint(a, "dot_pad_only_k")
                 b = tl.load(
                     b_ptrs,
-                    mask=(offs_bk[:, None] < (group_idx * K + K - k * BLOCK_K)) and msk_n[None, :],
+                    mask=(offs_bk[:, None] < (group_idx * K + K - k * BLOCK_K)) & msk_n[None, :],
                     other=0.0,
                 )
                 # tl.extra.cann.extension.compile_hint(b, "dot_pad_only_k")
@@ -191,7 +211,7 @@ def _m_grouped_matmul_bNmajor_kernel(
             offs_cm = (group_start + task_m_idx * BLOCK_M) + tl.arange(0, BLOCK_M)
             offs_cn = (task_n_idx * BLOCK_N) + tl.arange(0, BLOCK_N)
             c_ptrs = C + N * offs_cm[:, None] + offs_cn[None, :]
-            c_mask = (offs_cm[:, None] < group_end) and (offs_cn[None, :] < N)
+            c_mask = (offs_cm[:, None] < group_end) & (offs_cn[None, :] < N)
             tl.store(c_ptrs, c, mask=c_mask)
         last_count = cur_count % total_cores
         group_start = group_end
@@ -220,20 +240,24 @@ def m_grouped_matmul_impl(
 
 def k_grouped_mm_autotune_config():
     return [
-        triton.Config({"BLOCK_M": 128, "BLOCK_N": 256, "BLOCK_K": 256, "BLOCK_TRESHHOLD": 4}),
-        triton.Config({"BLOCK_M": 128, "BLOCK_N": 256, "BLOCK_K": 256, "BLOCK_TRESHHOLD": 5}),
-        triton.Config({"BLOCK_M": 128, "BLOCK_N": 256, "BLOCK_K": 256, "BLOCK_TRESHHOLD": 6}),
-        triton.Config({"BLOCK_M": 128, "BLOCK_N": 256, "BLOCK_K": 256, "BLOCK_TRESHHOLD": 7}),
-        triton.Config({"BLOCK_M": 128, "BLOCK_N": 256, "BLOCK_K": 256, "BLOCK_TRESHHOLD": 8}),
-        triton.Config({"BLOCK_M": 256, "BLOCK_N": 128, "BLOCK_K": 256, "BLOCK_TRESHHOLD": 4}),
-        triton.Config({"BLOCK_M": 256, "BLOCK_N": 128, "BLOCK_K": 256, "BLOCK_TRESHHOLD": 5}),
-        triton.Config({"BLOCK_M": 256, "BLOCK_N": 128, "BLOCK_K": 256, "BLOCK_TRESHHOLD": 6}),
-        triton.Config({"BLOCK_M": 256, "BLOCK_N": 128, "BLOCK_K": 256, "BLOCK_TRESHHOLD": 7}),
-        triton.Config({"BLOCK_M": 256, "BLOCK_N": 128, "BLOCK_K": 256, "BLOCK_TRESHHOLD": 8}),
+        triton.Config({"BLOCK_M": 128, "BLOCK_N": 256, "BLOCK_TRESHHOLD": 4}),
+        triton.Config({"BLOCK_M": 128, "BLOCK_N": 256, "BLOCK_TRESHHOLD": 5}),
+        triton.Config({"BLOCK_M": 128, "BLOCK_N": 256, "BLOCK_TRESHHOLD": 6}),
+        triton.Config({"BLOCK_M": 128, "BLOCK_N": 256, "BLOCK_TRESHHOLD": 7}),
+        triton.Config({"BLOCK_M": 128, "BLOCK_N": 256, "BLOCK_TRESHHOLD": 8}),
+        triton.Config({"BLOCK_M": 256, "BLOCK_N": 128, "BLOCK_TRESHHOLD": 4}),
+        triton.Config({"BLOCK_M": 256, "BLOCK_N": 128, "BLOCK_TRESHHOLD": 5}),
+        triton.Config({"BLOCK_M": 256, "BLOCK_N": 128, "BLOCK_TRESHHOLD": 6}),
+        triton.Config({"BLOCK_M": 256, "BLOCK_N": 128, "BLOCK_TRESHHOLD": 7}),
+        triton.Config({"BLOCK_M": 256, "BLOCK_N": 128, "BLOCK_TRESHHOLD": 8}),
     ]
 
 
+# Double-buffered 128x256 tiles need 768 KiB of CBUF with FP32 at K=256,
+# exceeding the 512 KiB budget. Halve K for FP32; retain K=256 for FP16/BF16.
+@libentry()
 @triton.autotune(configs=k_grouped_mm_autotune_config(), key=["M", "N"])
+@triton.heuristics({"BLOCK_K": lambda args: 128 if args["A"].dtype == torch.float32 else 256})
 @triton.jit
 def _k_grouped_matmul_kernel(
     A,
@@ -279,10 +303,10 @@ def _k_grouped_matmul_kernel(
             for kk in tl.range(0, tl.cdiv(tokens, BLOCK_K)):
                 a_ptrs = a_ptrs_base + kk * BLOCK_K * M
                 b_ptrs = b_ptrs_base + kk * BLOCK_K * N
-                a = tl.load(a_ptrs, mask=(offs_k[:, None] < group_end - kk * BLOCK_K) and msk_m[None, :], other=0.0)
+                a = tl.load(a_ptrs, mask=(offs_k[:, None] < group_end - kk * BLOCK_K) & msk_m[None, :], other=0.0)
                 aa = tl.trans(a)
                 # tl.extra.cann.extension.compile_hint(aa, "dot_pad_only_k")
-                b = tl.load(b_ptrs, mask=(offs_k[:, None] < group_end - kk * BLOCK_K) and msk_n[None, :], other=0.0)
+                b = tl.load(b_ptrs, mask=(offs_k[:, None] < group_end - kk * BLOCK_K) & msk_n[None, :], other=0.0)
                 # tl.extra.cann.extension.compile_hint(b, "dot_pad_only_k")
                 accumulator = tl.dot(aa, b, acc=accumulator)
 
@@ -290,7 +314,7 @@ def _k_grouped_matmul_kernel(
             offs_cm = group_idx * M + task_m_idx * BLOCK_M + tl.arange(0, BLOCK_M)
             offs_cn = task_n_idx * BLOCK_N + tl.arange(0, BLOCK_N)
             c_ptrs = C + offs_cm[:, None] * N + offs_cn[None, :]
-            c_mask = (offs_cm[:, None] < (group_idx + 1) * M) and (offs_cn[None, :] < N)
+            c_mask = (offs_cm[:, None] < (group_idx + 1) * M) & (offs_cn[None, :] < N)
             tl.store(c_ptrs, c, mask=c_mask & (tokens > 0))
             # matmul_end
             # cur_block = cur_block + total_cores

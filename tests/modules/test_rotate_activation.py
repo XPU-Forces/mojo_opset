@@ -2,7 +2,7 @@ import pytest
 import torch
 
 from mojo_opset import modules
-from tests._checks import assert_close
+from tests._checks import assert_dual_close
 
 # The full shape matrix is exercised through functions.rotate_activation.
 ROTATE_SHAPES = [(2, 1, 1, 128), (2, 7, 2, 1024)]
@@ -31,6 +31,7 @@ def test_rotate_activation_accuracy(accuracy_backend, shape, dtype):
     function = _rotation(implementation)
     x = torch.randn(shape, device=device, dtype=dtype)
     actual = function(x)
-    expected = _reference(x)
-    atol = {torch.bfloat16: 1.6e-2, torch.float16: 1e-3, torch.float32: 1.3e-6}[dtype]
-    assert_close(actual, expected, rtol=1e-5, atol=atol)
+    g_dt = torch.float64 if dtype == torch.float32 else torch.float32
+    baseline = modules.RotateActivation(implementation="torch")(x.cpu())
+    golden = _reference(x.cpu().to(g_dt))
+    assert_dual_close(actual, baseline, golden, dtype, allow_fp32_golden=(g_dt == torch.float32))

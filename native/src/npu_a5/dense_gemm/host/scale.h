@@ -65,7 +65,11 @@ static torch::Tensor prepare_scale(const torch::Tensor& sf, uint32_t mn, uint32_
         static_cast<uint64_t>(mn_major ? sf.stride(1) : sf.stride(0)),
         static_cast<uint64_t>(sf.size(0) * sf.stride(0)), src_m, src_k, mn, dst_k,
         static_cast<int>(is_float) * 16 + static_cast<int>(mn_major) * 8 + static_cast<int>(loggran)};
-    mojo_gemm_transform_sf(args, 2 * get_num_cube_cores(), get_current_npu_stream());
+    const auto blocks = 2 * get_num_cube_cores();
+    const auto stream = c10_npu::getCurrentNPUStream(sf.device().index()).stream(false);
+    mojo::native::submit("mojo_a5_dense_gemm_scale", [sf, output, args, blocks, stream]() {
+        mojo_gemm_transform_sf(args, blocks, stream);
+    });
     return output;
 }
 } // namespace deep_gemm

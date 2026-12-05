@@ -78,8 +78,8 @@ def _layernorm_fwd_kernel(
         # Multi-tile path: cannot keep the whole row in registers, so use a
         # two-pass scheme. Pass 1 accumulates sum(x) and sum(x^2) together to
         # derive both mean and variance in a single read; pass 2 normalizes.
-        sum_acc = tl.zeros((BLOCK_SIZE_M,), dtype=tl.float32)
-        sumsq_acc = tl.zeros((BLOCK_SIZE_M,), dtype=tl.float32)
+        mean_acc = tl.zeros((BLOCK_SIZE_M,), dtype=tl.float32)
+        m2_acc = tl.zeros((BLOCK_SIZE_M,), dtype=tl.float32)
 
         for col_offset in range(0, N_COLS, BLOCK_SIZE_N):
             cols_off = col_offset + tl.arange(0, BLOCK_SIZE_N)
@@ -90,13 +90,17 @@ def _layernorm_fwd_kernel(
                 X_ptr + rows_off[:, None] * stride_x_row + cols_off[None, :], mask=block_mask, other=0.0
             ).to(tl.float32)
 
-            sum_acc += tl.sum(x_chunk, axis=1)
-            sumsq_acc += tl.sum(x_chunk * x_chunk, axis=1)
+            prev_count = tl.full((), 0.0, tl.float32) + col_offset
+            new_count = tl.minimum(prev_count + BLOCK_SIZE_N, tl.full((), 0.0, tl.float32) + N_COLS)
+            chunk_cols = new_count - prev_count
+            chunk_mean = tl.sum(x_chunk, axis=1) / chunk_cols
+            diff = tl.where(cols_mask[None, :], x_chunk - chunk_mean[:, None], 0.0)
+            delta = chunk_mean - mean_acc
+            mean_acc += delta * (chunk_cols / new_count)
+            m2_acc += tl.sum(diff * diff, axis=1) + delta * delta * (prev_count * chunk_cols / new_count)
 
-        mean = sum_acc / N_COLS
-        # E[x^2] - mean^2 can dip slightly below 0 from fp roundoff when the true
-        # variance is near zero; clamp to keep rsqrt finite (avoid NaN/inf).
-        var = tl.maximum(sumsq_acc / N_COLS - mean * mean, 0.0)
+        mean = mean_acc
+        var = m2_acc / N_COLS
         rstd = tl.rsqrt(var + eps)
 
         tl.store(Mean_ptr + rows_off, mean, mask=rows_mask)

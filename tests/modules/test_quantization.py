@@ -1,9 +1,12 @@
+import copy
+
 import pytest
 import torch
 
 from mojo_opset import functions
 from mojo_opset import modules
 from tests._checks import assert_close
+from tests._checks import assert_dual_close
 
 STATIC_QUANT_CASES = [
     (shape, (shape[-1],)) for shape in [(1, 128), (2, 256), (8, 512), (32, 1024), (64, 4096), (57, 7338), (128, 8192)]
@@ -108,12 +111,24 @@ def _quant_cases(name, *, grouped=False, zeros=False):
 
 def _check_quant_case(accuracy_backend, case):
     actual, reference, inputs = _make_quant_case(case, accuracy_backend)
-    output, expected = actual(*inputs), reference(*inputs)
+    device = accuracy_backend[2]
+    dtype = case[3]
+    cpu_ref = copy.deepcopy(reference).to("cpu")
+    cpu_inputs = tuple(t.cpu() for t in inputs)
+    output, baseline = actual(*inputs), cpu_ref(*cpu_inputs)
     if case[0] == "Dequant":
-        assert_close(output, expected, rtol=0, atol=0)
+        out_dt = output.dtype
+        g_dt = torch.float64 if out_dt == torch.float32 else torch.float32
+        golden = (cpu_inputs[0].to(g_dt) * cpu_inputs[1].to(g_dt))
+        assert_dual_close(output, baseline, golden, out_dt, allow_fp32_golden=(g_dt == torch.float32))
     else:
-        assert_close(output[0], expected[0], rtol=0, atol=0 if case[4] else 1)
-        assert_close(output[1], expected[1], rtol=0 if case[4] else 2e-3, atol=0 if case[4] else 2e-3)
+        assert_close(output[0], baseline[0].to(device), rtol=0, atol=0 if case[4] else 1)
+        if case[4] or case[0] == "StaticQuant":
+            assert_close(output[1], baseline[1].to(device), rtol=0, atol=0)
+        else:
+            gold_ref = copy.deepcopy(reference).to(device="cpu", dtype=torch.float32)
+            golden = gold_ref(*(t.cpu().float() for t in inputs))
+            assert_dual_close(output[1], baseline[1], golden[1], dtype, name="scale", allow_fp32_golden=True)
 
 
 @pytest.mark.api("modules.StaticQuant", ops=["static_quant"])

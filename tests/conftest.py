@@ -20,6 +20,9 @@ def deterministic_algorithms():
 
 
 def pytest_configure(config):
+    ref_device = config.getoption("--mojo-ref-device", default=None)
+    if ref_device:
+        os.environ["MOJO_REF_DEVICE"] = ref_device
     if int(os.getenv("WORLD_SIZE", "1")) > 1:
         rank = os.environ["LOCAL_RANK"]
         for option in ("xmlpath", "perf_output"):
@@ -45,6 +48,12 @@ def pytest_addoption(parser):
         "--mojo-target",
         default=None,
         help="Exact hardware target to test (for example, npu.a2).",
+    )
+    group.addoption(
+        "--mojo-ref-device",
+        choices=("cpu", "device"),
+        default=os.environ.get("MOJO_REF_DEVICE", "cpu"),
+        help="Reference device for accuracy checks: 'cpu' (default, CI dual-ref) or 'device' (local fast single-ref).",
     )
     perf = parser.getgroup("mojo performance")
     perf.addoption(

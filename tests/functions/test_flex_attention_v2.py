@@ -8,6 +8,7 @@ from mojo_opset.kernels.torch.flex_attention import _block_mask_to_dense
 from mojo_opset.utils.flex_attention_mask import create_flex_block_mask
 from tests._checks import assert_close
 from tests._checks import assert_repeatable
+from tests._checks import check_dual_reference
 
 
 def _require_flex(backend):
@@ -48,13 +49,12 @@ def test_flex_attention_v2_accuracy(accuracy_backend, case):
     inputs, mask, mask_mod = make_inputs(case, device)
     qidx, kidx = torch.arange(case[2], device=device)[:, None], torch.arange(case[3], device=device)[None, :]
     assert_close(_block_mask_to_dense(mask, case[2], case[3], device), mask_mod(0, 0, qidx, kidx), rtol=0, atol=0)
-    refs = tuple(x.detach().clone().requires_grad_(True) for x in inputs)
-    actual = F.flex_attention_v2(*inputs, block_mask=mask, enable_gqa=True, implementation=impl)
-    expected = F.flex_attention_v2(*refs, block_mask=mask, enable_gqa=True, implementation="torch")
-    assert_close(actual, expected, torch.bfloat16, rtol=2e-2, atol=2e-2)
-    upstream = torch.randn_like(actual)
-    for a, e in zip(torch.autograd.grad(actual, inputs, upstream), torch.autograd.grad(expected, refs, upstream)):
-        assert_close(a, e, torch.bfloat16, rtol=2e-2, atol=5e-2)
+    check_dual_reference(
+        partial(F.flex_attention_v2, block_mask=mask, enable_gqa=True),
+        inputs,
+        implementation=impl,
+        tier=2,
+    )
 
 
 @pytest.mark.api("functions.flex_attention_v2")

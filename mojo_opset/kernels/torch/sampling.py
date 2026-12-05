@@ -54,7 +54,7 @@ def top_p_filter_fwd(
 ):
     """Compute nucleus (top-p) sampling candidates from logits."""
     dtype = logits.dtype
-    logits = logits.to(torch.float32)
+    logits = logits.to(torch.promote_types(dtype, torch.float32))
     top_k = min(rand_top_k, logits.size(-1))
     sorted_topk_logits, sorted_topk_indices = torch.topk(logits, top_k)
     cumulative_probs = sorted_topk_logits.softmax(dim=-1).cumsum(dim=-1)
@@ -119,7 +119,7 @@ def apply_penalties_temperature_fwd(
 ):
     """Apply presence, frequency, repetition penalties and optional temperature per batch."""
     dtype = logits.dtype
-    logits = logits.to(torch.float32)
+    logits = logits.to(torch.promote_types(dtype, torch.float32))
     for i, freq_token in enumerate(token_freqs):
         if freq_token is not None:
             device_freq_token = freq_token.to(logits.device, non_blocking=True)

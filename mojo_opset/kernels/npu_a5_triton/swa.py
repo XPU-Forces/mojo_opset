@@ -21,6 +21,16 @@ def _disable_dq_dynamic_cv_pipeline():
     kind, version = get_ascend_compiler_version()
     return kind == "internal" and version >= Version("3.2.2.post1")
 
+
+def _dkdv_cache_options():
+    _, version = get_ascend_compiler_version()
+    # Pre-3.6 compilers overflow UB on BLOCK_N=128 without intra_cache_num=1;
+    # >=3.6 fits BLOCK_N=128 at default buffering and regresses if forced to 1.
+    return {} if version is not None and version >= Version("3.6.0") else {"intra_cache_num": 1}
+
+
+_SWA_DKDV_CACHE_OPTIONS = _dkdv_cache_options()
+
 # Preserve the single-config launch defaults without entering the autotuner.
 SWA_FWD_OPTIONS = triton.Config({"BLOCK_M": 128, "BLOCK_N": 128, "multibuffer": False}).all_kwargs()
 SWA_PREPROCESS_OPTIONS = triton.Config(kwargs={"BLOCK_SIZE": 64}).all_kwargs()
@@ -2752,7 +2762,7 @@ def swa_dkdv(
         hfusion_enable_multiple_consumer_fusion=True,
         unit_flag=unit_flag,
         limit_auto_multi_buffer_of_local_buffer="no-l0c",
-        intra_cache_num=1,
+        **_SWA_DKDV_CACHE_OPTIONS,
     )
     return dk, dv
 

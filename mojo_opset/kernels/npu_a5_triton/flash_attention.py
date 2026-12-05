@@ -9,6 +9,7 @@ import triton.language as tl
 
 from mojo_opset.kernels._npu_triton_utils import get_num_cores
 from mojo_opset.kernels._triton_utils import prepare_chunk_indices
+from mojo_opset.kernels._npu_triton_utils import libentry
 
 
 def _tensor_to_cpu_list(tensor: torch.Tensor) -> List[int]:
@@ -158,6 +159,7 @@ def _sdpa_infer_single_block(
     return acc_ptr, l_i, m_i
 
 
+@libentry()
 @triton.jit
 def paged_prefill_kernel(
     q_ptr,
@@ -367,6 +369,7 @@ def paged_prefill_kernel(
         tl.store(O_block_ptr, accumulator.to(o_ptr.type.element_ty), boundary_check=(0, 1))
 
 
+@libentry()
 @triton.jit
 def paged_prefill_page_aggregation_kernel(
     q_ptr,
@@ -792,6 +795,7 @@ def _compute_kv_split_parts(
 #   lse_ws  [ws_task_idx, g]     – m_i + log(l_i) per G-head (float32)
 # ---------------------------------------------------------------------------
 
+@libentry()
 @triton.jit
 def paged_decode_fd_kernel(
     q_ptr,
@@ -983,6 +987,7 @@ def paged_decode_fd_kernel(
 #   out_g      = sum_i (w_i_g / W_g) * acc_ws[i, g, :]
 # ---------------------------------------------------------------------------
 
+@libentry()
 @triton.jit
 def paged_decode_fd_reduce_kernel(
     acc_ws_ptr,
@@ -1072,6 +1077,7 @@ def paged_decode_fd_reduce_kernel(
         tl.store(o_ptrs, out.to(o_ptr.dtype.element_ty), mask=offs_d[None, :] < HEAD_DIM)
 
 
+@libentry()
 @triton.jit
 def paged_decode_kernel(
     q_ptr,

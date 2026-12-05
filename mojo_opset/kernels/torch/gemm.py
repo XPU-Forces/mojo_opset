@@ -11,7 +11,11 @@ def group_gemm_fwd(input, weight, group_list, trans_weight):
         raise ValueError("group_list must contain nonnegative row counts summing to M")
     if not groups:
         return input.new_empty((0, weight.shape[-1]))
-    return torch.cat([x @ w for x, w in zip(input.split(groups), weight)], dim=0)
+    compute_dtype = torch.float32 if input.device.type == "cpu" and input.dtype in (torch.float16, torch.bfloat16) else input.dtype
+    return torch.cat(
+        [(x.to(compute_dtype) @ w.to(compute_dtype)).to(input.dtype) for x, w in zip(input.split(groups), weight)],
+        dim=0,
+    )
 
 
 def group_gemm_bwd(grad, input, weight, group_list, trans_weight, need_input, need_weight):
@@ -19,7 +23,7 @@ def group_gemm_bwd(grad, input, weight, group_list, trans_weight, need_input, ne
     dw = None
     if need_weight:
         groups = group_list.cpu().tolist()
-        compute_dtype = torch.float32 if input.dtype in (torch.float16, torch.bfloat16) else input.dtype
+        compute_dtype = torch.float32 if input.device.type == "cpu" and input.dtype in (torch.float16, torch.bfloat16) else input.dtype
         products = [
             x.to(compute_dtype).T @ dy.to(compute_dtype)
             for x, dy in zip(input.split(groups), grad.split(groups))

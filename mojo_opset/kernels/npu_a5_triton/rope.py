@@ -9,6 +9,7 @@ from mojo_opset.kernels._npu_triton_utils import get_num_cores
 from mojo_opset.kernels._triton_utils import prepare_lens
 from mojo_opset.kernels._triton_utils import rope_head_first
 from mojo_opset.kernels._triton_utils import tensor_cache
+from mojo_opset.kernels._npu_triton_utils import libentry
 
 
 @tensor_cache
@@ -51,12 +52,16 @@ def _compute_rope(
     x1 = tl.extra.cann.extension.extract_slice(x, [0, 0, 0], [TOKEN_BLOCK_SIZE, head_num, half_rope_dim], [1, 1, 1])
     x2 = tl.extra.cann.extension.extract_slice(x, [0, 0, half_rope_dim], [TOKEN_BLOCK_SIZE, head_num, half_rope_dim], [1, 1, 1])
 
+    out_dtype = x1.dtype
+    x1_f, x2_f = x1.to(tl.float32), x2.to(tl.float32)
+    c1_f, c2_f = cos_tile_1.to(tl.float32), cos_tile_2.to(tl.float32)
+    s1_f, s2_f = sin_tile_1.to(tl.float32), sin_tile_2.to(tl.float32)
     if inverse:
-        roped_x1 = x1 * cos_tile_1 + x2 * sin_tile_2
-        roped_x2 = x2 * cos_tile_2 - x1 * sin_tile_1
+        roped_x1 = (x1_f * c1_f + x2_f * s2_f).to(out_dtype)
+        roped_x2 = (x2_f * c2_f - x1_f * s1_f).to(out_dtype)
     else:
-        roped_x1 = x1 * cos_tile_1 - x2 * sin_tile_1
-        roped_x2 = x2 * cos_tile_2 + x1 * sin_tile_2
+        roped_x1 = (x1_f * c1_f - x2_f * s1_f).to(out_dtype)
+        roped_x2 = (x2_f * c2_f + x1_f * s2_f).to(out_dtype)
 
     x = tl.extra.cann.extension.insert_slice(x, roped_x1, [0, 0, 0], [TOKEN_BLOCK_SIZE, head_num, half_rope_dim], [1, 1, 1])
     x = tl.extra.cann.extension.insert_slice(
@@ -80,15 +85,20 @@ def _compute_rope_separated(
     cos_tile_2,
     inverse: tl.constexpr,
 ):
+    out_dtype = x1.dtype
+    x1_f, x2_f = x1.to(tl.float32), x2.to(tl.float32)
+    c1_f, c2_f = cos_tile_1.to(tl.float32), cos_tile_2.to(tl.float32)
+    s1_f, s2_f = sin_tile_1.to(tl.float32), sin_tile_2.to(tl.float32)
     if inverse:
-        roped_x1 = x1 * cos_tile_1 + x2 * sin_tile_2
-        roped_x2 = x2 * cos_tile_2 - x1 * sin_tile_1
+        roped_x1 = (x1_f * c1_f + x2_f * s2_f).to(out_dtype)
+        roped_x2 = (x2_f * c2_f - x1_f * s1_f).to(out_dtype)
     else:
-        roped_x1 = x1 * cos_tile_1 - x2 * sin_tile_1
-        roped_x2 = x2 * cos_tile_2 + x1 * sin_tile_2
+        roped_x1 = (x1_f * c1_f - x2_f * s1_f).to(out_dtype)
+        roped_x2 = (x2_f * c2_f + x1_f * s2_f).to(out_dtype)
     return roped_x1, roped_x2
 
 
+@libentry()
 @triton.jit
 def _rot_pos_embed_kernel(
     cos_table_ptr,
@@ -153,6 +163,7 @@ def _rot_pos_embed_kernel(
         )
 
 
+@libentry()
 @triton.autotune(
     configs=[
         triton.Config({"TOKEN_BLOCK_SIZE": 1}),
@@ -174,7 +185,11 @@ def _rope_kernel(
     k_batch_stride,
     k_seq_stride,
     q_out_ptr,
+    q_out_batch_stride,
+    q_out_seq_stride,
     k_out_ptr,
+    k_out_batch_stride,
+    k_out_seq_stride,
     cos_ptr,
     cos_batch_stride,
     cos_seq_stride,
@@ -259,40 +274,36 @@ def _rope_kernel(
         sin_tile_2 = tl.reshape(sin_block_2, (TOKEN_BLOCK_SIZE, 1, half_rope_dim), can_reorder=True)
 
         # Copy the nope_dim (non-rotary) part from input to output.
-        # In the non-inplace design, q_out is freshly allocated (empty_like),
-        # so we must explicitly copy the nope_dim region. When nope_dim == 0
-        # (rope_dim == head_dim), this block is eliminated at compile time.
+        # In the non-inplace design, q_out is freshly allocated as a compact buffer,
+        # so we must explicitly copy the nope_dim region using output strides.
+        # When nope_dim == 0 (rope_dim == head_dim), this block is eliminated at compile time.
         if nope_dim > 0:
             nope_dim_offsets = tl.arange(0, nope_dim)
             nope_dim_mask = nope_dim_offsets < nope_dim
 
-            q_nope_offsets = (
-                batch_idx * q_batch_stride
-                + global_seq_offsets[:, None, None] * q_seq_stride
-                + head_q_offsets[None, :, None] * head_dim
-                + nope_dim_offsets[None, None, :]
+            q_nope_inner = head_q_offsets[None, :, None] * head_dim + nope_dim_offsets[None, None, :]
+            q_nope_offsets = batch_idx * q_batch_stride + global_seq_offsets[:, None, None] * q_seq_stride + q_nope_inner
+            q_out_nope_offsets = (
+                batch_idx * q_out_batch_stride + global_seq_offsets[:, None, None] * q_out_seq_stride + q_nope_inner
             )
             q_nope_mask = seq_mask[:, None, None] & (head_q_offsets[None, :, None] < n_qh) & nope_dim_mask[None, None, :]
             q_nope_tile = tl.load(q_ptr + q_nope_offsets, mask=q_nope_mask, other=0.0)
-            tl.store(q_out_ptr + q_nope_offsets, q_nope_tile, mask=q_nope_mask)
+            tl.store(q_out_ptr + q_out_nope_offsets, q_nope_tile, mask=q_nope_mask)
 
-            k_nope_offsets = (
-                batch_idx * k_batch_stride
-                + global_seq_offsets[:, None, None] * k_seq_stride
-                + head_k_offsets[None, :, None] * head_dim
-                + nope_dim_offsets[None, None, :]
+            k_nope_inner = head_k_offsets[None, :, None] * head_dim + nope_dim_offsets[None, None, :]
+            k_nope_offsets = batch_idx * k_batch_stride + global_seq_offsets[:, None, None] * k_seq_stride + k_nope_inner
+            k_out_nope_offsets = (
+                batch_idx * k_out_batch_stride + global_seq_offsets[:, None, None] * k_out_seq_stride + k_nope_inner
             )
             k_nope_mask = seq_mask[:, None, None] & (head_k_offsets[None, :, None] < n_kh) & nope_dim_mask[None, None, :]
             k_nope_tile = tl.load(k_ptr + k_nope_offsets, mask=k_nope_mask, other=0.0)
-            tl.store(k_out_ptr + k_nope_offsets, k_nope_tile, mask=k_nope_mask)
+            tl.store(k_out_ptr + k_out_nope_offsets, k_nope_tile, mask=k_nope_mask)
 
         if ALIGNED:
-            q_offsets = (
-                batch_idx * q_batch_stride
-                + global_seq_offsets[:, None, None] * q_seq_stride
-                + head_q_offsets[None, :, None] * head_dim
-                + nope_dim
-                + rope_dim_offsets[None, None, :]
+            q_inner = head_q_offsets[None, :, None] * head_dim + nope_dim + rope_dim_offsets[None, None, :]
+            q_offsets = batch_idx * q_batch_stride + global_seq_offsets[:, None, None] * q_seq_stride + q_inner
+            q_out_offsets = (
+                batch_idx * q_out_batch_stride + global_seq_offsets[:, None, None] * q_out_seq_stride + q_inner
             )
             q_mask = seq_mask[:, None, None] & (head_q_offsets[None, :, None] < n_qh) & rope_dim_mask[None, None, :]
 
@@ -301,14 +312,12 @@ def _rope_kernel(
                 q_tile, sin_tile_1, sin_tile_2, cos_tile_1, cos_tile_2,
                 n_qh, half_rope_dim, TOKEN_BLOCK_SIZE, INVERSE,
             )
-            tl.store(q_out_ptr + q_offsets, q_tile, mask=q_mask)
+            tl.store(q_out_ptr + q_out_offsets, q_tile, mask=q_mask)
 
-            k_offsets = (
-                batch_idx * k_batch_stride
-                + global_seq_offsets[:, None, None] * k_seq_stride
-                + head_k_offsets[None, :, None] * head_dim
-                + nope_dim
-                + rope_dim_offsets[None, None, :]
+            k_inner = head_k_offsets[None, :, None] * head_dim + nope_dim + rope_dim_offsets[None, None, :]
+            k_offsets = batch_idx * k_batch_stride + global_seq_offsets[:, None, None] * k_seq_stride + k_inner
+            k_out_offsets = (
+                batch_idx * k_out_batch_stride + global_seq_offsets[:, None, None] * k_out_seq_stride + k_inner
             )
             k_mask = seq_mask[:, None, None] & (head_k_offsets[None, :, None] < n_kh) & rope_dim_mask[None, None, :]
 
@@ -317,16 +326,17 @@ def _rope_kernel(
                 k_tile, sin_tile_1, sin_tile_2, cos_tile_1, cos_tile_2,
                 n_kh, half_rope_dim, TOKEN_BLOCK_SIZE, INVERSE,
             )
-            tl.store(k_out_ptr + k_offsets, k_tile, mask=k_mask)
+            tl.store(k_out_ptr + k_out_offsets, k_tile, mask=k_mask)
         else:
+            q_inner_half1 = head_q_offsets[None, :, None] * head_dim + nope_dim + half_rope_dim_offsets[None, None, :]
             q_offsets_half1 = (
-                batch_idx * q_batch_stride
-                + global_seq_offsets[:, None, None] * q_seq_stride
-                + head_q_offsets[None, :, None] * head_dim
-                + nope_dim
-                + half_rope_dim_offsets[None, None, :]
+                batch_idx * q_batch_stride + global_seq_offsets[:, None, None] * q_seq_stride + q_inner_half1
             )
             q_offsets_half2 = q_offsets_half1 + half_rope_dim
+            q_out_offsets_half1 = (
+                batch_idx * q_out_batch_stride + global_seq_offsets[:, None, None] * q_out_seq_stride + q_inner_half1
+            )
+            q_out_offsets_half2 = q_out_offsets_half1 + half_rope_dim
             q_half_mask = (
                 seq_mask[:, None, None] & (head_q_offsets[None, :, None] < n_qh) & half_rope_dim_mask[None, None, :]
             )
@@ -336,17 +346,18 @@ def _rope_kernel(
             new_q_1, new_q_2 = _compute_rope_separated(
                 q_tile_1, q_tile_2, sin_tile_1, sin_tile_2, cos_tile_1, cos_tile_2, INVERSE,
             )
-            tl.store(q_out_ptr + q_offsets_half1, new_q_1, mask=q_half_mask)
-            tl.store(q_out_ptr + q_offsets_half2, new_q_2, mask=q_half_mask)
+            tl.store(q_out_ptr + q_out_offsets_half1, new_q_1, mask=q_half_mask)
+            tl.store(q_out_ptr + q_out_offsets_half2, new_q_2, mask=q_half_mask)
 
+            k_inner_half1 = head_k_offsets[None, :, None] * head_dim + nope_dim + half_rope_dim_offsets[None, None, :]
             k_offsets_half1 = (
-                batch_idx * k_batch_stride
-                + global_seq_offsets[:, None, None] * k_seq_stride
-                + head_k_offsets[None, :, None] * head_dim
-                + nope_dim
-                + half_rope_dim_offsets[None, None, :]
+                batch_idx * k_batch_stride + global_seq_offsets[:, None, None] * k_seq_stride + k_inner_half1
             )
             k_offsets_half2 = k_offsets_half1 + half_rope_dim
+            k_out_offsets_half1 = (
+                batch_idx * k_out_batch_stride + global_seq_offsets[:, None, None] * k_out_seq_stride + k_inner_half1
+            )
+            k_out_offsets_half2 = k_out_offsets_half1 + half_rope_dim
             k_half_mask = (
                 seq_mask[:, None, None] & (head_k_offsets[None, :, None] < n_kh) & half_rope_dim_mask[None, None, :]
             )
@@ -356,8 +367,8 @@ def _rope_kernel(
             new_k_1, new_k_2 = _compute_rope_separated(
                 k_tile_1, k_tile_2, sin_tile_1, sin_tile_2, cos_tile_1, cos_tile_2, INVERSE,
             )
-            tl.store(k_out_ptr + k_offsets_half1, new_k_1, mask=k_half_mask)
-            tl.store(k_out_ptr + k_offsets_half2, new_k_2, mask=k_half_mask)
+            tl.store(k_out_ptr + k_out_offsets_half1, new_k_1, mask=k_half_mask)
+            tl.store(k_out_ptr + k_out_offsets_half2, new_k_2, mask=k_half_mask)
 
 
 def _normalize_for_rope(
@@ -380,17 +391,19 @@ def _normalize_for_rope(
         if head_first:
             # Logical [B, N, S, D]
             n_head, seq_len, head_dim = x.shape[1], x.shape[2], x.shape[3]
-            if x.stride(1) == head_dim:
-                # Physical [B,S,N,D] (e.g. after transpose): head stride == head_dim
+            if x.stride(1) == head_dim and x.stride(-1) == 1:
+                # Physical [B,S,N,D] (e.g. after transpose): head stride == head_dim, contiguous D
                 batch_stride, seq_stride = x.stride(0), x.stride(2)
             else:
-                # Physical [B,N,S,D] contiguous: need transpose to [B,S,N,D]
+                # Physical [B,N,S,D] or non-unit last stride: transpose to compact [B,S,N,D]
                 need_transpose_back = True
                 x = x.transpose(1, 2).contiguous()
                 batch_stride, seq_stride = x.stride(0), x.stride(1)
         else:
-            # [B, S, N, D]: already in the correct layout
+            # Logical [B, S, N, D]: verify kernel head/last stride contract before zero-copy read
             seq_len, n_head, head_dim = x.shape[1], x.shape[2], x.shape[3]
+            if x.stride(-2) != head_dim or x.stride(-1) != 1:
+                x = x.contiguous()
             batch_stride, seq_stride = x.stride(0), x.stride(1)
     else:
         assert x.dim() == 3
@@ -398,19 +411,20 @@ def _normalize_for_rope(
         if head_first:
             # Logical [N, T, D]
             n_head, seq_len, head_dim = x.shape[0], x.shape[1], x.shape[2]
-            if x.stride(0) == head_dim:
-                # Physical [T,N,D] (e.g. after transpose): head stride == head_dim
+            if x.stride(0) == head_dim and x.stride(-1) == 1:
+                # Physical [T,N,D] (e.g. after transpose): head stride == head_dim, contiguous D
                 batch_stride, seq_stride = 0, x.stride(1)
             else:
-                # Physical [N,T,D] contiguous: need transpose to [T,N,D]
+                # Physical [N,T,D] or non-unit last stride: transpose to compact [T,N,D]
                 need_transpose_back = True
                 x = x.transpose(0, 1).contiguous()
                 batch_stride, seq_stride = 0, x.stride(0)
         else:
-            # [T, N, D]: already in the correct layout
+            # Logical [T, N, D]: verify kernel head/last stride contract before zero-copy read
             seq_len, n_head, head_dim = x.shape[0], x.shape[1], x.shape[2]
+            if x.stride(-2) != head_dim or x.stride(-1) != 1:
+                x = x.contiguous()
             batch_stride, seq_stride = 0, x.stride(0)
-
     return x, batch_stride, seq_stride, need_transpose_back, batch_size, seq_len, n_head, head_dim
 
 
@@ -418,6 +432,35 @@ def _restore_rope_layout(output, transpose_back, contiguous_output=False):
     if transpose_back:
         output = output.transpose(-3, -2).contiguous()
     return output.contiguous() if contiguous_output else output
+
+
+def _alloc_compact_output(
+    x: torch.Tensor,
+    head_first: bool,
+    need_transpose_back: bool,
+    batch_size: int,
+    seq_len: int,
+    n_head: int,
+    head_dim: int,
+) -> Tuple[torch.Tensor, int, int]:
+    """Allocate a compact physical [B,S,N,D] / [T,N,D] output buffer.
+
+    Returns ``(out, out_batch_stride, out_seq_stride)``. For pre-transposed
+    head-first inputs (``head_first and not need_transpose_back``), returns a
+    zero-copy transposed view over the compact buffer so inference preserves
+    the transposed layout without allocating wide-stride padding.
+    """
+    if x.dim() == 4:
+        out = torch.empty((batch_size, seq_len, n_head, head_dim), dtype=x.dtype, device=x.device)
+        out_bs, out_ss = out.stride(0), out.stride(1)
+        if head_first and not need_transpose_back:
+            out = out.transpose(1, 2)
+    else:
+        out = torch.empty((seq_len, n_head, head_dim), dtype=x.dtype, device=x.device)
+        out_bs, out_ss = 0, out.stride(0)
+        if head_first and not need_transpose_back:
+            out = out.transpose(0, 1)
+    return out, out_bs, out_ss
 
 
 def _run_rope_kernel(
@@ -439,8 +482,12 @@ def _run_rope_kernel(
     q, q_bs, q_ss, q_need_tb, batch_size, seq_len, n_qh, head_dim = _normalize_for_rope(q, head_first)
     k, k_bs, k_ss, k_need_tb, _, _, n_kh, _ = _normalize_for_rope(k, head_first)
 
-    q_out = torch.empty_like(q)
-    k_out = torch.empty_like(k)
+    q_out, q_out_bs, q_out_ss = _alloc_compact_output(
+        q, head_first, q_need_tb, batch_size, seq_len, n_qh, head_dim
+    )
+    k_out, k_out_bs, k_out_ss = _alloc_compact_output(
+        k, head_first, k_need_tb, batch_size, seq_len, n_kh, head_dim
+    )
 
     rope_dim = cos.shape[-1]
     nope_dim = head_dim - rope_dim
@@ -457,7 +504,8 @@ def _run_rope_kernel(
     _rope_kernel[grid](
         q, q_bs, q_ss,
         k, k_bs, k_ss,
-        q_out, k_out,
+        q_out, q_out_bs, q_out_ss,
+        k_out, k_out_bs, k_out_ss,
         cos, cos_batch_stride, cos.stride(-2),
         sin, sin_batch_stride, sin.stride(-2),
         seq_len, batch_size,
@@ -642,13 +690,16 @@ def rope_infer_fwd(q: torch.Tensor, k: torch.Tensor, cos: torch.Tensor, sin: tor
 
 @rope_infer_fwd.register_fake
 def _rope_infer_fake(q, k, cos, sin, head_first, keep_cos_sin_dtype):
-    # Inference retains a physical BSND/TND layout for transposed head-first
-    # inputs; model the same normalization, allocation and restoration as eager.
-    q, _, _, q_need_tb, *_ = _normalize_for_rope(q, head_first)
-    k, _, _, k_need_tb, *_ = _normalize_for_rope(k, head_first)
+    # Inference retains a compact physical BSND/TND layout for transposed
+    # head-first inputs; model the same normalization, allocation and
+    # restoration as eager.
+    q, _, _, q_need_tb, batch_size, seq_len, n_qh, head_dim = _normalize_for_rope(q, head_first)
+    k, _, _, k_need_tb, _, _, n_kh, _ = _normalize_for_rope(k, head_first)
+    q_out, _, _ = _alloc_compact_output(q, head_first, q_need_tb, batch_size, seq_len, n_qh, head_dim)
+    k_out, _, _ = _alloc_compact_output(k, head_first, k_need_tb, batch_size, seq_len, n_kh, head_dim)
     return (
-        _restore_rope_layout(torch.empty_like(q), q_need_tb),
-        _restore_rope_layout(torch.empty_like(k), k_need_tb),
+        _restore_rope_layout(q_out, q_need_tb),
+        _restore_rope_layout(k_out, k_need_tb),
     )
 
 

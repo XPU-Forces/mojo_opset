@@ -14,6 +14,7 @@ import triton.language as tl
 
 from mojo_opset.kernels._npu_triton_utils import get_num_cores
 from mojo_opset.kernels._weight_cache import PreparedWeightCache
+from mojo_opset.kernels._npu_triton_utils import libentry
 
 # Padding alignment — _PAD_M must be divisible by the minimum BLOCK_M.
 # BLOCK_M ∈ {32, 64, 128}  → pad M to 32 (GCD of all BLOCK_M values)
@@ -74,6 +75,7 @@ def _prune_oversized_tiles(configs, nargs, **kwargs):
     ]
 
 
+@libentry()
 @triton.autotune(
     configs=_get_autotune_configs(),
     key=["M", "N", "K"],

@@ -2,7 +2,7 @@ import pytest
 import torch
 
 from mojo_opset import functions as F
-from tests._checks import assert_close
+from tests._checks import check_dual_reference
 
 NF4_DIMS = [128, 1024, 4096]
 
@@ -48,9 +48,17 @@ def make_nf4_case(dim, device):
 def test_embedding_nf4_dequant_accuracy(accuracy_backend, dim):
     implementation, _, device = accuracy_backend
     inputs = make_nf4_case(dim, device)
-    actual = F.embedding_nf4_dequant(*inputs, group_size=64, output_dtype=torch.float32, implementation=implementation)
-    expected = F.embedding_nf4_dequant(*inputs, group_size=64, output_dtype=torch.float32, implementation="torch")
-    assert_close(actual, expected, rtol=0, atol=1e-5)
+    check_dual_reference(
+        F.embedding_nf4_dequant,
+        inputs,
+        implementation=implementation,
+        backward=False,
+        group_size=64,
+        output_dtype=torch.float32,
+        golden_fn=lambda *xs, **kw: F.embedding_nf4_dequant(
+            *xs, **{**kw, "output_dtype": torch.float64}, implementation="torch"
+        ),
+    )
 
 
 def _decode_case(device):
@@ -76,6 +84,13 @@ def _decode_case(device):
 def test_over_encoding_decode_accuracy(accuracy_backend):
     implementation, _, device = accuracy_backend
     inputs, options = _decode_case(device)
-    actual = F.over_encoding_decode(*inputs, **options, implementation=implementation)
-    expected = F.over_encoding_decode(*inputs, **options, implementation="torch")
-    assert_close(actual, expected, rtol=1e-5, atol=1e-5)
+    check_dual_reference(
+        F.over_encoding_decode,
+        inputs,
+        implementation=implementation,
+        backward=False,
+        **options,
+        golden_fn=lambda *xs, **kw: F.over_encoding_decode(
+            *xs, **{**kw, "output_dtype": torch.float64}, implementation="torch"
+        ),
+    )

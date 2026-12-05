@@ -53,7 +53,7 @@ def _fused_add_layernorm_fwd_kernel(
     Y_ptr_row_block = Y_ptr + rows_off[:, None] * Y_row_stride
 
     mean_acc = tl.zeros((BLOCK_SIZE_M,), dtype=tl.float32)
-    var_acc = tl.zeros((BLOCK_SIZE_M,), dtype=tl.float32)
+    m2_acc = tl.zeros((BLOCK_SIZE_M,), dtype=tl.float32)
     for col_offset in range(0, N_COLS, BLOCK_SIZE_N):
         cols_off = col_offset + tl.arange(0, BLOCK_SIZE_N)
         cols_mask = cols_off < N_COLS
@@ -65,11 +65,17 @@ def _fused_add_layernorm_fwd_kernel(
         tl.store(S_ptr_row_block + cols_off[None, :], S_chunk, mask=block_mask)
 
         S_chunk_f32 = S_chunk.to(tl.float32)
-        mean_acc += tl.sum(S_chunk_f32, axis=1)
-        var_acc += tl.sum(S_chunk_f32 * S_chunk_f32, axis=1)
+        prev_count = tl.full((), 0.0, tl.float32) + col_offset
+        new_count = tl.minimum(prev_count + BLOCK_SIZE_N, tl.full((), 0.0, tl.float32) + N_COLS)
+        chunk_cols = new_count - prev_count
+        chunk_mean = tl.sum(S_chunk_f32, axis=1) / chunk_cols
+        diff = tl.where(cols_mask[None, :], S_chunk_f32 - chunk_mean[:, None], 0.0)
+        delta = chunk_mean - mean_acc
+        mean_acc += delta * (chunk_cols / new_count)
+        m2_acc += tl.sum(diff * diff, axis=1) + delta * delta * (prev_count * chunk_cols / new_count)
 
-    mean_vec = mean_acc / N_COLS
-    var_vec = (var_acc / N_COLS) - (mean_vec * mean_vec)
+    mean_vec = mean_acc
+    var_vec = m2_acc / N_COLS
     rstd_vec = tl.rsqrt(var_vec + eps)
     tl.store(Mean_ptr + rows_off * Mean_row_stride, mean_vec, mask=rows_mask)
     tl.store(RSTD_ptr + rows_off * RSTD_row_stride, rstd_vec, mask=rows_mask)

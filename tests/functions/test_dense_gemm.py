@@ -4,6 +4,10 @@ import pytest
 import torch
 
 from mojo_opset import functions as F
+from tests._checks import check_interleaved_streams
+from tests._checks import check_nondefault_stream_lifetime
+from tests._checks import check_queued_storage_resize
+from tests._checks import check_stream_storage_retirement
 
 OPS = ('gemm', 'mxfp8_dequant_gemm', 'mxfp4_gemm')
 AOT_OPS = ('gemm', 'mxfp8_gemm', 'mxfp8_dequant_gemm', 'mxfp4_gemm')
@@ -117,6 +121,14 @@ def test_dense_current_stream_and_compile(accuracy_backend, op):
         result = compiled(*args)
     torch.npu.current_stream().wait_stream(stream)
     compare(result, cpu_reference(op, args, kwargs))
+    if op == 'gemm':
+        fn = lambda a, b: F.gemm(a, b, trans_weight=True, output_dtype=torch.float32, implementation='native')
+        alt_args = inputs(op, 64, 96, 256, False, True, device)
+        check_nondefault_stream_lifetime(fn, args)
+        check_interleaved_streams(fn, args, alt_args)
+        check_queued_storage_resize(fn, args)
+        check_stream_storage_retirement(fn, args)
+
 
 
 @pytest.mark.parametrize('shape', [(0, 8, 32), (4, 0, 32), (4, 8, 0), (1, 1, 1), (4, 8, 1)])

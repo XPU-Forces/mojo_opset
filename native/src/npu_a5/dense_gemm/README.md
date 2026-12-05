@@ -199,7 +199,6 @@ out = F.mxfp8_dequant_gemm(a8, packed_b4, sa, sb, trans_weight=True)
 ## Validation
 
 ```sh
-pytest -q tests/framework/test_dense_gemm_contract.py
 pytest -q tests/functions/test_dense_gemm.py --check accuracy \
   --mojo-target npu.a5.950pr --mojo-implementation native
 ```

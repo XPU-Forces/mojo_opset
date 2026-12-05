@@ -12,7 +12,9 @@ from mojo_opset.kernels._triton_utils import input_guard
 from mojo_opset.kernels._triton_utils import prepare_chunk_indices
 
 from .silu import silu_bwd
+from mojo_opset.kernels._npu_triton_utils import libentry
 
+@libentry()
 @triton.autotune(
     configs=[
         triton.Config({"BD": BD})
@@ -152,6 +154,7 @@ def causal_conv1d_fwd_kernel(
         tl.store(y + out_offsets, b_y.to(y.dtype.element_ty), mask=(out_t[:, None] < T_len) & m_d[None, :])
 
 
+@libentry()
 @triton.heuristics(
     {
         "HAS_WEIGHT": lambda args: args["dw"] is not None,
@@ -558,6 +561,7 @@ def causal_conv1d_bwd_impl(
     return dx.view(shape), dw, db, dr, dh0
 
 
+@libentry()
 @triton.heuristics(
     {
         "USE_INITIAL_STATE": lambda args: args["initial_state"] is not None,
@@ -632,6 +636,7 @@ def causal_conv1d_update_states(
     return final_state
 
 
+@libentry()
 @triton.jit()
 def causal_conv1d_update_kernel_bdt_fwd(
     x_ptr,  # [B, D, T]
@@ -992,6 +997,7 @@ def _causal_conv1d_state_backward_fake(dstate, x, initial_state, cu_seqlens):
     )
 
 
+@libentry()
 @triton.jit
 def _state_backward_kernel(
     ds,

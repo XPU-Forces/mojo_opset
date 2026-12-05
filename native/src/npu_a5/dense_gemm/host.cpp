@@ -28,6 +28,7 @@ SOFTWARE.
 */
 
 #include "host.h"
+#include "common/npu.h"
 #include <torch/extension.h>
 #include <c10/core/DeviceGuard.h>
 #include "aot_dispatch.h"
@@ -55,8 +56,7 @@ static Tensor dense_gemm(const Tensor& input, const Tensor& weight,
                          bool trans_input, bool trans_weight, int output_type,
                          const std::optional<Tensor>& c, const std::optional<float>& alpha,
                          int64_t gran_m, int64_t gran_n, const std::string& compiled_dims) {
-    TORCH_CHECK(input.device().type()==c10::DeviceType::PrivateUse1,
-                "native dense GEMM requires an NPU tensor");
+    TORCH_CHECK(is_npu(input), "native dense GEMM requires an NPU tensor");
     c10::OptionalDeviceGuard guard(input.device());
     for (const auto& x : {std::optional<Tensor>(weight),input_scale,weight_scale,c})
         if(x) TORCH_CHECK(x->device()==input.device(), "all GEMM tensors must share a device");
@@ -124,11 +124,31 @@ static Tensor dense_gemm(const Tensor& input, const Tensor& weight,
         .outer_stride_d=static_cast<uint64_t>(out.stride(0)),
     };
     const int kind = bf16 ? 0 : a.scalar_type() == at::kChar ? 3 : b.scalar_type() == at::kChar ? 2 : 1;
-    deep_gemm::launch_aot_gemm(desc, kind);
+    std::array<c10::Storage, 6> keep{
+        a.storage(), b.storage(), out.storage(),
+        sfa.defined() ? sfa.storage() : c10::Storage{},
+        sfb.defined() ? sfb.storage() : c10::Storage{},
+        bias ? c->storage() : c10::Storage{},
+    };
+    const auto stream = c10_npu::getCurrentNPUStream(input.device().index()).stream(false);
+    deep_gemm::launch_aot_gemm(desc, kind, stream, std::move(keep));
     return out;
 }
 
-void RegisterDenseGemm(py::module_& m) {
-    m.def("dense_gemm", &dense_gemm);
+at::Tensor DenseGemm(const Tensor& input, const Tensor& weight,
+                     const std::optional<Tensor>& input_scale,
+                     const std::optional<Tensor>& weight_scale,
+                     bool trans_input, bool trans_weight,
+                     c10::ScalarType output_dtype,
+                     const std::optional<Tensor>& c,
+                     const std::optional<double>& alpha,
+                     int64_t gran_m, int64_t gran_n,
+                     const std::string& compiled_dims) {
+    TORCH_CHECK(output_dtype == at::kBFloat16 || output_dtype == at::kFloat,
+                "output must be BF16 or FP32");
+    std::optional<float> alpha_f =
+        alpha.has_value() ? std::make_optional(static_cast<float>(*alpha)) : std::nullopt;
+    return dense_gemm(input, weight, input_scale, weight_scale, trans_input, trans_weight,
+                      output_dtype == at::kFloat ? 1 : 0, c, alpha_f, gran_m, gran_n, compiled_dims);
 }
 } // namespace mojo::native

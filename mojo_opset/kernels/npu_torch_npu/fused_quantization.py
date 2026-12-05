@@ -62,10 +62,25 @@ def layer_norm_quant_fwd(x, weight, bias, smooth_scale, eps, quant_dtype, symmet
     return _quant(normed, smooth_scale, quant_dtype, symmetric)
 
 
+@torch.library.custom_op("mojo_npu_torch_npu::rms_norm_fp32", mutates_args=())
+def _rms_norm_fp32(x: torch.Tensor, weight: torch.Tensor, eps: float) -> torch.Tensor:
+    return torch_npu.npu_rms_norm(x.float(), weight.float(), eps)[0]
+
+
+@_rms_norm_fp32.register_fake
+def _rms_norm_fp32_fake(x, weight, eps):
+    return torch.empty_like(x, dtype=torch.float32, memory_format=torch.contiguous_format)
+
+
 def residual_add_rms_norm_quant_fwd(x, residual, weight, smooth_scale, eps, norm_pos, quant_dtype, symmetric):
-    normed, summed = residual_add_rms_norm_infer_fwd(x, residual, weight.to(x.dtype), eps)
-    output, scale = _quant(normed, smooth_scale, quant_dtype, symmetric)
-    return output, summed if norm_pos == "pre" else normed.float(), scale
+    if norm_pos == "pre":
+        normed, summed = residual_add_rms_norm_infer_fwd(x, residual, weight.to(x.dtype), eps)
+        output, scale = _quant(normed, smooth_scale, quant_dtype, symmetric)
+        return output, summed, scale
+    summed = x + residual
+    normed = _rms_norm_fp32(summed, weight, eps)
+    output, scale = _quant(normed.to(x.dtype), smooth_scale, quant_dtype, symmetric)
+    return output, normed, scale
 
 
 def residual_add_layer_norm_quant_fwd(x, residual, weight, bias, smooth_scale, eps, norm_pos, quant_dtype, symmetric):

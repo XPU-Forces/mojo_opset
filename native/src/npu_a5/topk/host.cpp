@@ -4,13 +4,10 @@
 
 #include <c10/core/DeviceGuard.h>
 #include <limits>
-#include <memory>
 #include <unordered_map>
 #include <utility>
-#include <torch_npu/csrc/core/npu/NPUCachingAllocator.h>
 #include <torch_npu/csrc/core/npu/NPUFormat.h>
 #include <torch_npu/csrc/core/npu/NPUStream.h>
-#include <torch_npu/csrc/framework/OpCommand.h>
 
 namespace mojo::native::a5 {
 namespace {
@@ -33,7 +30,7 @@ std::tuple<std::optional<at::Tensor>, at::Tensor> TopKForward(
     const std::optional<at::Tensor>& output_idx_offset, int64_t idx_fill,
     double value_fill, bool return_value, bool abort_when_nan_found) {
     const bool fp32 = input.scalar_type() == at::kFloat;
-    TORCH_CHECK(input.is_privateuseone() && (input.scalar_type() == at::kBFloat16 || fp32) && input.dim() == 2,
+    TORCH_CHECK(is_npu(input) && (input.scalar_type() == at::kBFloat16 || fp32) && input.dim() == 2,
                 "native topk_infer requires a 2D BF16 or FP32 NPU tensor");
     const c10::DeviceGuard guard(input.device());
     const auto batch = input.size(0), width = input.size(1);
@@ -74,30 +71,17 @@ std::tuple<std::optional<at::Tensor>, at::Tensor> TopKForward(
     auto stream = c10_npu::getCurrentNPUStream(input.device().index());
     auto kernel_stream = stream.stream(false);
     const auto cores = fp32 ? AivCores(input.device().index()) : 0;
-    for (const auto& t : {std::optional<at::Tensor>(input), end, output_idx_offset, values,
-                          std::optional<at::Tensor>(indices)})
-        if (t) c10_npu::NPUCachingAllocator::recordStream(t->storage().data_ptr(), stream);
-    auto launch = [=]() {
-        TopkSelectArgs args{
-            static_cast<uint32_t>(batch), static_cast<uint32_t>(width), static_cast<uint32_t>(k),
-            input.data_ptr(), values ? values->data_ptr() : nullptr, indices.data_ptr(), nullptr,
-            end ? end->data_ptr<int32_t>() : nullptr,
-            output_idx_offset ? output_idx_offset->data_ptr<int32_t>() : nullptr,
-            static_cast<uint64_t>(input.stride(0)), values ? static_cast<uint64_t>(values->stride(0)) : 0,
-            static_cast<uint64_t>(indices.stride(0)), fp32, sorted_index, return_value,
-            static_cast<int32_t>(idx_fill), static_cast<float>(value_fill), abort_when_nan_found,
-            c10::BFloat16(static_cast<float>(value_fill)).x, kernel_stream};
-        if (fp32) LaunchRescanTopK(args, cores);
-        else LaunchTopK(args);
-        CheckAcl(aclrtGetLastError(aclrtLastErrLevel::ACL_RT_THREAD_LEVEL), "DeepSelect TopK launch");
-        return ACL_SUCCESS;
-    };
-    // Release captures after submission; recordStream keeps storage alive on the device.
-    auto payload = std::make_shared<std::optional<decltype(launch)>>(std::in_place, std::move(launch));
-    at_npu::native::OpCommand::RunOpApiV2("mojo_a5_topk", [payload]() mutable -> int {
-        auto execute = std::move(payload->value());
-        payload->reset();
-        return execute();
+    TopkSelectArgs args{
+        static_cast<uint32_t>(batch), static_cast<uint32_t>(width), static_cast<uint32_t>(k),
+        input.data_ptr(), values ? values->data_ptr() : nullptr, indices.data_ptr(), nullptr,
+        end ? end->data_ptr<int32_t>() : nullptr,
+        output_idx_offset ? output_idx_offset->data_ptr<int32_t>() : nullptr,
+        static_cast<uint64_t>(input.stride(0)), values ? static_cast<uint64_t>(values->stride(0)) : 0,
+        static_cast<uint64_t>(indices.stride(0)), fp32, sorted_index, return_value,
+        static_cast<int32_t>(idx_fill), static_cast<float>(value_fill), abort_when_nan_found,
+        c10::BFloat16(static_cast<float>(value_fill)).x, kernel_stream};
+    mojo::native::submit("mojo_a5_topk", [input, end, output_idx_offset, values, indices, args, fp32, cores]() {
+        CheckAcl(fp32 ? LaunchRescanTopK(args, cores) : LaunchTopK(args), "DeepSelect TopK launch");
     });
     return {values, indices};
 }

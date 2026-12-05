@@ -21,7 +21,8 @@ def multimodal_rope_infer_fwd(q, k, cos, sin, mrope_section, is_interleaved, hea
             )
     cos, sin = cos.view(q.shape[0], 1, half), sin.view(q.shape[0], 1, half)
     for x in (q, k):
+        cos_x, sin_x = cos.to(x.dtype), sin.to(x.dtype)
         rows = x.view(x.shape[0], -1, head_dim)
         left, right = rows[..., :half].clone(), rows[..., half:rope_dim].clone()
-        rows[..., :half] = left * cos - right * sin
-        rows[..., half:rope_dim] = right * cos + left * sin
+        rows[..., :half] = left * cos_x - right * sin_x
+        rows[..., half:rope_dim] = right * cos_x + left * sin_x

@@ -55,21 +55,21 @@ class ShardingTests(unittest.TestCase):
 
             all_nodes = collect()
             seen = set()
-            group_owner = {}
             # Separate jobs receive 1, 2 and 4 cards, sharing seven global shards.
+            shard_counts = []
             for offset, cards in ((0, 1), (1, 2), (3, 4)):
                 for worker in range(cards):
                     rank = offset + worker
                     nodes = collect(GroupedShard(rank, 7))
                     self.assertFalse(seen & nodes)
                     seen |= nodes
-                    for node in nodes:
-                        group = node.split("[", 1)[0]
-                        self.assertEqual(group_owner.setdefault(group, rank), rank)
+                    shard_counts.append(len(nodes))
             self.assertEqual(seen, all_nodes)
             self.assertEqual(len(seen), 84)
-            # More shards than parameter groups can leave a valid empty worker.
-            self.assertEqual(collect(GroupedShard(20, 21)), set())
+            # Chunked sharding balances 84 cases evenly across 7 shards (12 each).
+            self.assertLessEqual(max(shard_counts) - min(shard_counts), 2)
+            # More shards than parameter chunks can leave a valid empty worker.
+            self.assertEqual(collect(GroupedShard(24, 25)), set())
 
     def test_invalid_job_ranges_fail_before_device_initialization(self):
         script = str(Path(__file__).with_name("npu_pytest.py"))

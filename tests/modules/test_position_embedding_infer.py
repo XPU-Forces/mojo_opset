@@ -3,7 +3,7 @@ import torch
 
 from mojo_opset import functions as F
 from mojo_opset import modules as M
-from tests._checks import assert_close
+from tests._checks import check_dual_reference
 
 ROPE_HEADS = [
     (torch.float16, 32, 8, True, 96, 1.0),
@@ -92,11 +92,12 @@ def test_rope_infer_accuracy(accuracy_backend, shape, heads, mode):
         and dim // 2 * inputs[0].element_size() % 32
     ):
         pytest.skip("Original torch_npu BNSD rotary half-dimension alignment restriction")
-    op = M.RoPEInfer(head_first=head_first, implementation=impl)
-    expected = F.rope_infer(*inputs, head_first=head_first, implementation="torch")
-    actual = op(*inputs)
-    for a, e in zip(actual, expected):
-        assert_close(a, e, heads[0], rtol=5e-2, atol=5e-2)
+    check_dual_reference(
+        lambda *xs, implementation: M.RoPEInfer(head_first=head_first, implementation=implementation)(*xs),
+        inputs,
+        implementation=impl,
+        backward=False,
+    )
 
 
 @pytest.mark.api("modules.VisionRoPE2DInfer", ops=["vision_rope_2d_infer"])
@@ -106,8 +107,9 @@ def test_rope_infer_accuracy(accuracy_backend, shape, heads, mode):
 def test_vision_rope_2d_infer_accuracy(accuracy_backend, grid, dtype):
     impl, _, device = accuracy_backend
     inputs = make_vision(grid, dtype, device)
-    op = M.VisionRoPE2DInfer(implementation=impl)
-    expected = F.vision_rope_2d_infer(*inputs, implementation="torch")
-    actual = op(*inputs)
-    for a, e in zip(actual, expected):
-        assert_close(a, e, dtype, rtol=5e-2, atol=5e-2)
+    check_dual_reference(
+        lambda *xs, implementation: M.VisionRoPE2DInfer(implementation=implementation)(*xs),
+        inputs,
+        implementation=impl,
+        backward=False,
+    )

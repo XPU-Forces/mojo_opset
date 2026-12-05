@@ -53,13 +53,14 @@ def _layer_norm_fwd(
         alpha = 1.0 / N
         sum = tl.sum(inp, 1)
         mean = sum * alpha
-        var = tl.sum(inp * inp, 1) * alpha - mean * mean
+        centered = inp - mean[:, None]
+        var = tl.sum(centered * centered, 1) * alpha
 
         rstd = tl.rsqrt(var + eps)
         tl.store(Mean + m_offset, mean, mask=mask)
         tl.store(Rstd + m_offset, rstd, mask=mask)
 
-        out = (inp - mean[:, None]) * rstd[:, None]
+        out = centered * rstd[:, None]
         opt_out = out * gamma + beta
         tl.store(Y + offset, opt_out, mask=mask[:, None])
 

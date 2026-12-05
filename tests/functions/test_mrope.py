@@ -5,6 +5,7 @@ import torch
 
 from mojo_opset import functions
 from tests._checks import assert_close
+from tests._checks import assert_dual_close
 
 MROPE_CASES = [
     (tokens, q_heads, k_heads, 128, section, interleaved)
@@ -49,8 +50,11 @@ def test_multimodal_rope_infer_accuracy(accuracy_backend, case, dtype, inplace):
     function = partial(functions.multimodal_rope_infer, inplace=inplace, implementation=implementation)
     reference = partial(functions.multimodal_rope_infer, inplace=inplace, implementation="torch")
     actual = function(*inputs, **options)
-    expected = reference(original_q.clone(), original_k.clone(), cos, sin, **options)
-    assert_close(actual, expected, rtol=6e-3 if inplace else 1e-2, atol=3e-2 if inplace else 1e-2)
+    baseline = reference(original_q.cpu().clone(), original_k.cpu().clone(), cos.cpu(), sin.cpu(), **options)
+    golden = reference(
+        original_q.cpu().float().clone(), original_k.cpu().float().clone(), cos.cpu().float(), sin.cpu().float(), **options
+    )
+    assert_dual_close(actual, baseline, golden, dtype, allow_fp32_golden=True)
     if inplace:
         assert actual[0] is q and actual[1] is k
     else:

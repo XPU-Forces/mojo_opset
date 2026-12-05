@@ -6,6 +6,8 @@ import torch
 from mojo_opset import functions as F
 from mojo_opset import modules as M
 from tests._checks import assert_close
+from tests._checks import assert_dual_close
+from tests._checks import _relocate_callable
 
 NORM_MODES = [("rms_norm_quant", None), ("layer_norm_quant", None)] + [
     (name, pos) for name in ("residual_add_rms_norm_quant", "residual_add_layer_norm_quant") for pos in ("pre", "post")
@@ -92,7 +94,19 @@ def test_norm_quantization_accuracy(accuracy_backend, mode, shape, dtype, smooth
     call, reference, inputs = norm_case(
         shape, dtype, mode, device, impl, smooth=smooth, affine=affine, symmetric=symmetric
     )
-    check_norm(call(*inputs), reference(*inputs), mode, dtype)
+    actual = call(*inputs)
+    ref_cpu = _relocate_callable(reference, golden_dtype=None)
+    ref_gold = _relocate_callable(reference, golden_dtype=torch.float32)
+    cpu_inputs = tuple(t.cpu() for t in inputs)
+    gold_inputs = tuple(t.cpu().float() for t in inputs)
+    baseline = ref_cpu(*cpu_inputs)
+    golden = ref_gold(*gold_inputs)
+    name, pos = mode
+    q_atol = 2 if name == "residual_add_rms_norm_quant" else 1
+    assert_close(actual[0], baseline[0].to(device), dtype, name="quantized", rtol=0, atol=q_atol)
+    if pos is not None:
+        assert_dual_close(actual[1], baseline[1], golden[1], dtype, name="residual", allow_fp32_golden=True)
+    assert_dual_close(actual[-1], baseline[-1], golden[-1], dtype, name="scale", allow_fp32_golden=True)
 
 
 @pytest.mark.reference

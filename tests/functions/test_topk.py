@@ -5,6 +5,9 @@ from torch._subclasses.fake_tensor import FakeTensorMode
 
 from mojo_opset import functions
 from mojo_opset import preload
+from tests._checks import check_interleaved_streams
+from tests._checks import check_queued_storage_resize
+from tests._checks import check_stream_storage_retirement
 from tests._compile import compile_fullgraph
 
 pytestmark = [pytest.mark.api("functions.topk_infer"), pytest.mark.accuracy]
@@ -353,11 +356,11 @@ def test_fp32_native_bounds(accuracy_backend, width, k):
     implementation, _, device = accuracy_backend
     if implementation == "torch":
         pytest.skip("native host bounds")
-    from mojo_opset.kernels.npu_a5_native.topk import _launcher
+    from mojo_opset.kernels.npu_a5_native.topk import _topk_forward
 
     x = torch.empty(3, width, dtype=torch.float32, device=device)
     with pytest.raises(RuntimeError):
-        _launcher()(x, k, None, False, None, None, 2147483647, -float("inf"), True, True)
+        _topk_forward(x, k, None, False, None, None, 2147483647, -float("inf"), True, True)
 
 
 @pytest.fixture
@@ -480,3 +483,11 @@ def test_topk_nondefault_stream_lifetime(native_topk_backend, dtype):
         check_fp32(source, *(tensor.cpu() for tensor in output))
     else:
         check_topk(source, *output, 8)
+    if dtype == torch.bfloat16:
+        fn = lambda t: functions.topk_infer(t, 8, implementation="native")
+        inputs_a = (torch.randn(17, 640, dtype=dtype, device=native_topk_backend),)
+        inputs_b = (torch.randn(17, 640, dtype=dtype, device=native_topk_backend),)
+        check_interleaved_streams(fn, inputs_a, inputs_b)
+        check_queued_storage_resize(fn, inputs_a)
+        check_stream_storage_retirement(fn, inputs_a)
+

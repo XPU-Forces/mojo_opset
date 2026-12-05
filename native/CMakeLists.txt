@@ -61,6 +61,10 @@ add_custom_target(mojo_native)
 
 # One Python module per selected architecture/SKU. Recipes add host/kernel sources.
 Python3_add_library(_native MODULE WITH_SOABI "${_provider_dir}/bindings.cpp")
+if(EXISTS "${_provider_dir}/bindings_private.cpp")
+    target_sources(_native PRIVATE "${_provider_dir}/bindings_private.cpp")
+    target_compile_definitions(_native PRIVATE MOJO_NATIVE_HAS_PRIVATE_BINDINGS=1)
+endif()
 set_target_properties(_native PROPERTIES
     PREFIX ""
     LIBRARY_OUTPUT_DIRECTORY "${MOJO_NATIVE_OUTPUT_DIR}"

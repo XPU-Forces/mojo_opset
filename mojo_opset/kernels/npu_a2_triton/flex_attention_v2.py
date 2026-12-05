@@ -12,6 +12,7 @@ from torch.nn.attention.flex_attention import create_mask as _torch_create_mask
 from mojo_opset.kernels._npu_triton_utils import get_num_cores
 from mojo_opset.utils.flex_attention_mask import _create_sparse_block_from_block_mask
 from mojo_opset.utils.target import get_torch_device as _get_torch_device
+from mojo_opset.kernels._npu_triton_utils import libentry
 
 
 TILE_BLOCK_SIZE = 128
@@ -29,6 +30,7 @@ def _persistent_launch_config(num_tasks):
     return (min(_get_num_aicore(), num_tasks),), num_tasks
 
 
+@libentry()
 @triton.jit(
     do_not_specialize=[
         "stride_mask_m",
@@ -137,7 +139,8 @@ def flex_attention_kernel(
             tl.maximum(tl.cdiv(KV_LEN, BLOCK_N), 1, propagate_nan=True),
             propagate_nan=tl.PropagateNan.ALL,
         )
-        for start_n in range(0, block_n_end):
+        for step_n in range(0, block_n_end):
+            start_n = block_n_end - 1 - step_n
             blk_idx_in_list = start_n // SPARSE_KV_MULTIPLE
             kv_block = tl.load(kv_indices + blk_idx_in_list)
             kv_start = kv_block * SPARSE_KV_BLOCK_SIZE + (start_n % SPARSE_KV_MULTIPLE) * BLOCK_N
@@ -207,7 +210,8 @@ def flex_attention_kernel(
                 propagate_nan=tl.PropagateNan.ALL,
             )
 
-            for start_n in range(0, block_n_end):
+            for step_n in range(0, block_n_end):
+                start_n = block_n_end - 1 - step_n
                 blk_idx_in_list = start_n // SPARSE_KV_MULTIPLE
                 kv_block = tl.load(kv_indices + blk_idx_in_list)
                 kv_start = kv_block * SPARSE_KV_BLOCK_SIZE + (start_n % SPARSE_KV_MULTIPLE) * BLOCK_N
@@ -366,12 +370,12 @@ def bwd_dq_block_mn(
     p = tl.math.exp(qk - lse[:, None])
     dp = tl.dot(do, tl.trans(v), input_precision="ieee")
     ds = p * (dp - delta[:, None])
-    ds *= SM_SCALE
 
     dq = tl.dot(ds.to(MATMUL_PRECISION), k, input_precision="ieee")
-    return dq
+    return dq * SM_SCALE
 
 
+@libentry()
 @triton.jit(
     do_not_specialize=[
         "stride_mask_m",
@@ -554,7 +558,6 @@ def flex_attention_backward_dq_kernel(
                 p = tl.math.exp(qk - lse[:, None])
                 dp = tl.dot(do, tl.trans(v), input_precision="ieee")
                 ds = p * (dp - delta[:, None])
-                ds *= SM_SCALE
                 # Ascend matmul may leave padded dP columns undefined.
                 # A zero probability does not suppress NaN in those columns.
                 ds = tl.where(
@@ -590,7 +593,6 @@ def flex_attention_backward_dq_kernel(
                     p = tl.math.exp(qk - lse[:, None])
                     dp = tl.dot(do, tl.trans(v), input_precision="ieee")
                     ds = p * (dp - delta[:, None])
-                    ds *= SM_SCALE
                     ds = tl.where(
                         (offs_m[:, None] < Q_LEN) & (offs_n[None, :] < KV_LEN), ds, 0.0
                     )
@@ -598,11 +600,12 @@ def flex_attention_backward_dq_kernel(
 
         tl.store(
             DQ_ptr + offs_m[:, None] * stride_dqm + offs_k[None, :] * stride_dqk,
-            dq,
+            dq * SM_SCALE,
             mask=(offs_m[:, None] < Q_LEN) & (offs_k[None, :] < QK_HEAD_DIM),
         )
 
 
+@libentry()
 @triton.jit(
     do_not_specialize=[
         "stride_mask_m",
@@ -896,10 +899,9 @@ def bwd_dkdv_block_mn(
     Di = tl.load(DELTA + offs_m, mask=offs_m < Q_LEN, other=0.0)
     dp = tl.dot(do, tl.trans(v), input_precision="ieee")
     ds = (p * (dp - Di[:, None]))
-    ds *= SM_SCALE
 
     if COMPUTE_DQ:
-        dq = tl.dot(ds.to(MATMUL_PRECISION), k, input_precision="ieee")
+        dq = tl.dot(ds.to(MATMUL_PRECISION), k, input_precision="ieee") * SM_SCALE
         tl.atomic_add(
             DQ + offs_m[:, None] * stride_dqm + offs_k[None, :] * stride_dqd,
             dq,
@@ -1174,6 +1176,7 @@ def flex_attention_bwd_impl(
     grid_dkv, num_tasks_dkv = _persistent_launch_config(num_kv_blocks * Z * Hkv)
     _flex_attention_v2_dkdv_leaf([q, k, v, grad_output, lse, delta, bm['q_num_blks'], bm['q_idx'], bm['full_q_num_blks'], bm['full_q_idx'], bm['dense_mask'], bm['packed_partial_mask'], bm['partial_mask_offsets'], bm['partial_block_table'], dq], [dk, dv], [bm['dense_mask'].stride(2), bm['dense_mask'].stride(3), bm['packed_partial_mask'].stride(0), bm['packed_partial_mask'].stride(1), bm['packed_partial_mask'].stride(2), bm['partial_mask_offsets'].stride(2), bm['partial_block_table'].stride(0), bm['partial_block_table'].stride(1), q.stride(0), q.stride(1), q.stride(2), q.stride(3), k.stride(0), k.stride(1), k.stride(2), k.stride(3), v.stride(0), v.stride(1), v.stride(2), v.stride(3), grad_output.stride(0), grad_output.stride(1), grad_output.stride(2), grad_output.stride(3), lse.stride(0), lse.stride(1), lse.stride(2), delta.stride(0), delta.stride(1), delta.stride(2), dk.stride(0), dk.stride(1), dk.stride(2), dk.stride(3), dv.stride(0), dv.stride(1), dv.stride(2), dv.stride(3), bm['q_idx'].stride(2), D, Dv, BLOCK_M_DKDV, BLOCK_N_DKDV, NUM_KV_SUB_BLOCKS_VAL, num_tasks_dkv, num_kv_blocks, Hkv, SPARSE_Q_BLOCK_SIZE, SPARSE_KV_BLOCK_SIZE, M, N, GQA_SHARED_HEADS], [sm_scale], [bm['use_packed_partial_mask'], bm['has_full_blocks']], list(grid_dkv))
 
+    dk.mul_(sm_scale)
     return dq.to(q.dtype), dk.to(k.dtype), dv.to(v.dtype)
 
 
@@ -1227,6 +1230,7 @@ def _get_num_vector_core():
 # ============================================================================
 # Kernel: create_mask_kernel
 # ============================================================================
+@libentry()
 @triton.jit
 def create_mask_kernel(
     OUT, stride_ob, stride_oh, stride_oq, stride_ok: tl.constexpr,
@@ -1413,6 +1417,7 @@ def _run_create_mask_stripe(
 # ============================================================================
 # Kernel: block_classify_kernel
 # ============================================================================
+@libentry()
 @triton.jit(
     do_not_specialize=["stride_mq", "Q_NUM_BLOCKS", "KV_NUM_BLOCKS", "NUM_TASKS"]
 )
@@ -1484,6 +1489,7 @@ def _classify_stripe_from_hbm(stripe_buffer, q_height, kv_len, flags_buf, Q_BLOC
 # ============================================================================
 # Kernel: pack_partial_blocks_kernel
 # ============================================================================
+@libentry()
 @triton.jit(
     do_not_specialize=[
         "stride_mq", "stride_mk", "stride_offset_q",

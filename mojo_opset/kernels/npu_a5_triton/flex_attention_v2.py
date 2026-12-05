@@ -14,18 +14,19 @@ from mojo_opset.kernels._npu_triton_utils import get_ascend_compiler_version
 from mojo_opset.kernels._npu_triton_utils import get_num_cores
 from mojo_opset.utils.flex_attention_mask import _create_sparse_block_from_block_mask
 from mojo_opset.utils.target import get_torch_device as _get_torch_device
+from mojo_opset.kernels._npu_triton_utils import libentry
 
 TILE_BLOCK_SIZE = 128
 
 
-def _dq_cache_config():
-    kind, version = get_ascend_compiler_version()
-    minimum = Version("3.6.0.post1" if kind == "internal" else "3.6.0")
+def _use_default_cv_cache():
+    _, version = get_ascend_compiler_version()
     # Older/unknown compilers can corrupt dQ and dropout forward double buffering.
-    return (3, 2) if version is not None and version >= minimum else (1, 1)
+    return version is not None and version >= Version("3.6.0")
 
 
-_DQ_INTRA_CACHE_NUM, _DQ_INTER_CACHE_NUM = _dq_cache_config()
+_USE_DEFAULT_CV_CACHE = _use_default_cv_cache()
+_DQ_INTRA_CACHE_NUM, _DQ_INTER_CACHE_NUM = (3, 2) if _USE_DEFAULT_CV_CACHE else (1, 1)
 
 
 def _dkdv_config(head_dim, value_dim, has_dropout):
@@ -113,6 +114,7 @@ def _prepare_dropout_args(q, k, block_mask, dropout):
     return dropout.tiles, table, layout.num_active, dropout.threshold, dropout.scale, True, dropout.bitpacked
 
 
+@libentry()
 @triton.jit(
     do_not_specialize=[
         "stride_mask_m",
@@ -230,7 +232,8 @@ def flex_attention_kernel(
             tl.maximum(tl.cdiv(KV_LEN, BLOCK_N), 1, propagate_nan=True),
             propagate_nan=tl.PropagateNan.ALL,
         )
-        for start_n in range(0, block_n_end):
+        for step_n in range(0, block_n_end):
+            start_n = block_n_end - 1 - step_n
             blk_idx_in_list = start_n // SPARSE_KV_MULTIPLE
             kv_block = tl.load(kv_indices + blk_idx_in_list)
             kv_start = kv_block * SPARSE_KV_BLOCK_SIZE + (start_n % SPARSE_KV_MULTIPLE) * BLOCK_N
@@ -309,7 +312,8 @@ def flex_attention_kernel(
                 propagate_nan=tl.PropagateNan.ALL,
             )
 
-            for start_n in range(0, block_n_end):
+            for step_n in range(0, block_n_end):
+                start_n = block_n_end - 1 - step_n
                 blk_idx_in_list = start_n // SPARSE_KV_MULTIPLE
                 kv_block = tl.load(kv_indices + blk_idx_in_list)
                 kv_start = kv_block * SPARSE_KV_BLOCK_SIZE + (start_n % SPARSE_KV_MULTIPLE) * BLOCK_N
@@ -485,12 +489,12 @@ def bwd_dq_block_mn(
     p = tl.math.exp(qk - lse[:, None])
     dp = tl.dot(do, tl.trans(v), input_precision="ieee")
     ds = p * (dp - delta[:, None])
-    ds *= SM_SCALE
 
     dq = tl.dot(ds.to(MATMUL_PRECISION), k, input_precision="ieee")
-    return dq
+    return dq * SM_SCALE
 
 
+@libentry()
 @triton.jit(
     do_not_specialize=[
         "stride_mask_m",
@@ -688,7 +692,6 @@ def flex_attention_backward_dq_kernel(
                     )
                     dp = tl.where(keep, dp * DROPOUT_SCALE, 0.0)
                 ds = p * (dp - delta[:, None])
-                ds *= SM_SCALE
                 dq += tl.dot(ds.to(MATMUL_PRECISION), k, input_precision="ieee")
 
         if HAS_FULL_BLOCKS:
@@ -727,16 +730,16 @@ def flex_attention_backward_dq_kernel(
                         )
                         dp = tl.where(keep, dp * DROPOUT_SCALE, 0.0)
                     ds = p * (dp - delta[:, None])
-                    ds *= SM_SCALE
                     dq += tl.dot(ds.to(MATMUL_PRECISION), k, input_precision="ieee")
 
         tl.store(
             DQ_ptr + offs_m[:, None] * stride_dqm + offs_k[None, :] * stride_dqk,
-            dq,
+            dq * SM_SCALE,
             mask=(offs_m[:, None] < Q_LEN) & (offs_k[None, :] < QK_HEAD_DIM),
         )
 
 
+@libentry()
 @triton.jit(
     do_not_specialize=[
         "stride_mask_m",
@@ -1000,6 +1003,8 @@ def flex_attention_backward_dkdv_kernel(
                 dv_valid = (offs_n[:, None] < KV_LEN) & (offs_v[None, :] < V_HEAD_DIM)
                 if off_g > 0:
                     dk_acc += tl.load(dk_dst, mask=dk_valid, other=0.0)
+                if not SPLIT_DKV and off_g == GQA_SHARED_HEADS - 1:
+                    dk_acc *= SM_SCALE
                 tl.store(dk_dst, dk_acc, mask=dk_valid)
                 if off_g > 0:
                     dv_acc += tl.load(dv_dst, mask=dv_valid, other=0.0)
@@ -1105,7 +1110,6 @@ def bwd_dkdv_block_mn(
     if HAS_DROPOUT:
         dp = tl.where(keep, dp * DROPOUT_SCALE, 0.0)
     ds = (p * (dp - Di[:, None]))
-    ds *= SM_SCALE
 
     dk = tl.dot(tl.trans(ds.to(MATMUL_PRECISION)), q, input_precision="ieee")
     return dk, dv
@@ -1114,6 +1118,25 @@ def bwd_dkdv_block_mn(
 def _resolve_has_full_blocks(block_mask) -> bool:
     has_full = getattr(block_mask, "has_full_blocks", None)
     return True if has_full is None else bool(has_full)
+
+
+def _is_short_kv_loop(block_mask, num_q_blocks: int, dropout=None) -> bool:
+    """Detect ultra-sparse BlockMasks where each Q block visits <=4 KV blocks on average."""
+    if num_q_blocks <= 0:
+        return False
+    active_blocks = None
+    layout = getattr(dropout, "layout", None)
+    if layout is not None:
+        active_blocks = int(layout.num_active)
+    else:
+        cached = getattr(block_mask, "active_kv_blocks", None)
+        if cached is not None:
+            active_blocks = int(cached)
+        elif not _resolve_has_full_blocks(block_mask):
+            packed = getattr(block_mask, "packed_partial_mask", None)
+            if packed is not None:
+                active_blocks = int(packed.shape[0])
+    return active_blocks is not None and active_blocks <= 4 * num_q_blocks
 
 
 def _prepare_block_mask_attrs(
@@ -1331,6 +1354,7 @@ def flex_attention_fwd_impl(
     num_q_tiles = triton.cdiv(M, BLOCK_M)
     num_tasks = num_q_tiles * Z * Hq
     grid, num_tasks = _persistent_launch_config(num_tasks)
+    short_kv_loop = _is_short_kv_loop(block_mask, num_q_blocks, dropout)
 
     _flex_attention_v2_forward_leaf(
         [
@@ -1389,13 +1413,21 @@ def flex_attention_fwd_impl(
             drop_blocks, drop_threshold,
         ],
         [sm_scale, drop_scale],
-        [bm["use_packed_partial_mask"], bm["has_full_blocks"], has_dropout, drop_bitpacked, aux_output is not None],
+        [
+            bm["use_packed_partial_mask"],
+            bm["has_full_blocks"],
+            has_dropout,
+            drop_bitpacked,
+            aux_output is not None,
+            short_kv_loop,
+        ],
         list(grid),
     )
 
     return output, lse
 
 
+@libentry()
 @triton.jit
 def _flex_attention_delta_kernel(
     output_ptr, DO, DELTA, ROWS: tl.constexpr, M: tl.constexpr,
@@ -1447,9 +1479,11 @@ def _compute_delta(output, grad_output):
     return delta
 
 
+@libentry()
 @triton.jit
 def _merge_dkv_partials(
     DK_PART, DV_PART, DK, DV, RANGES,
+    SM_SCALE: tl.constexpr,
     GROUPS: tl.constexpr, KV_LEN: tl.constexpr, PART_ROWS: tl.constexpr,
     D: tl.constexpr, DV_DIM: tl.constexpr, BLOCK_R: tl.constexpr,
 ):
@@ -1473,6 +1507,7 @@ def _merge_dkv_partials(
                               mask=valid[:, None] & (dk_cols[None, :] < D), other=0)
             dv_acc += tl.load(DV_PART + src[:, None] * DV_DIM + dv_cols[None, :],
                               mask=valid[:, None] & (dv_cols[None, :] < DV_DIM), other=0)
+        dk_acc *= SM_SCALE
         dst = group.to(tl.int64) * KV_LEN + kb * 128 + row
         tl.store(DK + dst[:, None] * D + dk_cols[None, :], dk_acc,
                  mask=valid[:, None] & (dk_cols[None, :] < D))
@@ -1482,18 +1517,18 @@ def _merge_dkv_partials(
 
 @torch.library.custom_op("mojo_npu_triton_a5::flex_attention_merge_dkv", mutates_args=("outputs",))
 def _flex_attention_merge_dkv_leaf(
-    partials: list[torch.Tensor], outputs: list[torch.Tensor], ranges: torch.Tensor,
+    partials: list[torch.Tensor], outputs: list[torch.Tensor], ranges: torch.Tensor, sm_scale: float,
 ) -> None:
     z, h, n, d = outputs[0].shape
     dv_dim = outputs[1].shape[-1]
     grid = (min(get_num_cores("vector"), z * h * triton.cdiv(n, 128) * 8),)
     _merge_dkv_partials[grid](
-        *partials, *outputs, ranges, z * h, n, partials[0].shape[2], d, dv_dim, BLOCK_R=16,
+        *partials, *outputs, ranges, sm_scale, z * h, n, partials[0].shape[2], d, dv_dim, BLOCK_R=16,
     )
 
 
 @_flex_attention_merge_dkv_leaf.register_fake
-def _flex_attention_merge_dkv_leaf_fake(partials, outputs, ranges):
+def _flex_attention_merge_dkv_leaf_fake(partials, outputs, ranges, sm_scale):
     return None
 
 
@@ -1544,6 +1579,7 @@ def flex_attention_bwd_impl(
     NUM_KV_SUB_BLOCKS_VAL = SPARSE_KV_BLOCK_SIZE // BLOCK_N_DQ
     num_q_tiles_dq = triton.cdiv(M, BLOCK_M_DQ)
     grid_dq, num_tasks_dq = _persistent_launch_config(num_q_tiles_dq * Z * Hq)
+    short_kv_loop_dq = _is_short_kv_loop(block_mask, num_q_blocks, dropout)
     _flex_attention_v2_dq_leaf(
         [
             q,
@@ -1615,7 +1651,7 @@ def flex_attention_bwd_impl(
             drop_blocks, drop_threshold,
         ],
         [sm_scale, drop_scale],
-        [bm["use_packed_partial_mask"], bm["has_full_blocks"], has_dropout, drop_bitpacked],
+        [bm["use_packed_partial_mask"], bm["has_full_blocks"], has_dropout, drop_bitpacked, short_kv_loop_dq],
         list(grid_dq),
     )
 
@@ -1717,7 +1753,7 @@ def flex_attention_bwd_impl(
     if split_dkv:
         dk_result = torch.empty(k.shape, dtype=k.dtype, device=k.device)
         dv_result = torch.empty(v.shape, dtype=v.dtype, device=v.device)
-        _flex_attention_merge_dkv_leaf([dk, dv], [dk_result, dv_result], split_ranges)
+        _flex_attention_merge_dkv_leaf([dk, dv], [dk_result, dv_result], split_ranges, sm_scale)
         return dq.to(q.dtype), dk_result, dv_result
     return dq.to(q.dtype), dk.to(k.dtype), dv.to(v.dtype)
 
@@ -1772,6 +1808,7 @@ def _get_num_vector_core():
 # ============================================================================
 # Kernel: create_mask_kernel
 # ============================================================================
+@libentry()
 @triton.jit
 def create_mask_kernel(
     OUT, stride_ob, stride_oh, stride_oq, stride_ok: tl.constexpr,
@@ -1958,6 +1995,7 @@ def _run_create_mask_stripe(
 # ============================================================================
 # Kernel: block_classify_kernel
 # ============================================================================
+@libentry()
 @triton.jit(
     do_not_specialize=["stride_mq", "Q_NUM_BLOCKS", "KV_NUM_BLOCKS", "NUM_TASKS"]
 )
@@ -2029,6 +2067,7 @@ def _classify_stripe_from_hbm(stripe_buffer, q_height, kv_len, flags_buf, Q_BLOC
 # ============================================================================
 # Kernel: pack_partial_blocks_kernel
 # ============================================================================
+@libentry()
 @triton.jit(
     do_not_specialize=[
         "stride_mq", "stride_mk", "stride_offset_q",
@@ -2573,9 +2612,17 @@ def _flex_attention_v2_forward_leaf(inputs: list[torch.Tensor], outputs: list[to
         AUX_OUT=outputs[2] if flags[4] else outputs[0], WRITE_AUX_OUT=flags[4],
         limit_auto_multi_buffer_buffer='no-limit',
         hfusion_enable_multiple_consumer_fusion=True,
-        intra_cache_num=3,
-        # Legacy compilers corrupt persistent dropout outputs with double buffering.
-        inter_cache_num=_DQ_INTER_CACHE_NUM if flags[2] else 2,
+        # Avoid multi-slot CV pipeline fill/drain overhead on ultra-sparse short KV loops,
+        # and keep legacy compiler single-slot fallback for persistent dropout outputs.
+        **(
+            {"intra_cache_num": 1, "inter_cache_num": 1}
+            if (len(flags) > 5 and flags[5])
+            else (
+                {}
+                if _USE_DEFAULT_CV_CACHE
+                else {"intra_cache_num": 3, "inter_cache_num": _DQ_INTER_CACHE_NUM if flags[2] else 2}
+            )
+        ),
         enable_cross_if_fusion=True,
         enable_buffer_insert_optimization=True,
         enable_ub_refine_opt=True
@@ -2665,8 +2712,18 @@ def _flex_attention_v2_dq_leaf(inputs: list[torch.Tensor], outputs: list[torch.T
         hfusion_enable_multiple_consumer_fusion=True,
         enable_select_analysis=False,
         limit_auto_multi_buffer_of_local_buffer='no-l0c',
-        intra_cache_num=1 if flags[2] else _DQ_INTRA_CACHE_NUM,
-        inter_cache_num=_DQ_INTER_CACHE_NUM
+        **(
+            {"intra_cache_num": 1, "inter_cache_num": 1}
+            if (len(flags) > 4 and flags[4])
+            else (
+                {}
+                if _USE_DEFAULT_CV_CACHE
+                else {
+                    "intra_cache_num": 1 if flags[2] else _DQ_INTRA_CACHE_NUM,
+                    "inter_cache_num": _DQ_INTER_CACHE_NUM,
+                }
+            )
+        ),
     )
 
 @_flex_attention_v2_dq_leaf.register_fake
