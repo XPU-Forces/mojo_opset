@@ -55,6 +55,7 @@ OPS = {
     "residual_add_layer_norm_infer": "normalization",
     "residual_add_rms_norm_infer": "normalization",
     "causal_conv1d": "convolution",
+    "causal_conv1d_fwd": "causal_conv1d_fwd",
     "flash_attention": "attention",
     "flash_attention_infer": "attention",
     "silu": "silu",
