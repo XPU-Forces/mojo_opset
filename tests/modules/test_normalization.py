@@ -28,11 +28,22 @@ def test_kimi_rms_norm_module(accuracy_backend, dtype, fp32_weight):
     assert list(module.state_dict()) == ["weight"]
     assert "normalized_shape=513" in repr(module)
     x = torch.randn(2, 3, 1026, dtype=dtype, device=device)[..., ::2].transpose(0, 1)
-    values = x.float()
-    expected = module.weight * (values * torch.rsqrt(values.square().mean(-1, keepdim=True) + 1e-6)).to(dtype)
+
+    def run(x_in, w_in, *, implementation):
+        mod = modules.KimiRMSNorm(513, eps=module.eps, device=x_in.device, dtype=w_in.dtype,
+                                  implementation=implementation)
+        with torch.no_grad():
+            mod.weight.copy_(w_in)
+        return mod(x_in)
+
+    # FP32 golden of the upcast inputs: no input-dtype rounding of the normalized value.
+    def golden(x_in, w_in):
+        return w_in * (x_in * torch.rsqrt(x_in.pow(2).mean(-1, keepdim=True) + module.eps))
+
+    check_dual_reference(run, (x, module.weight.detach()), implementation=implementation, golden_fn=golden,
+                         backward=False)
     actual = module(x)
-    assert actual.dtype == expected.dtype and actual.is_contiguous()
-    torch.testing.assert_close(actual, expected, rtol=1e-2, atol=2e-2)
+    assert actual.dtype == torch.promote_types(x.dtype, module.weight.dtype) and actual.is_contiguous()
     torch.testing.assert_close(compile_fullgraph(module)(x), actual, rtol=0, atol=0)
     with pytest.raises(ValueError):
         modules.KimiRMSNorm(0)

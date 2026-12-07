@@ -48,24 +48,59 @@ def _kimi_input(shape, layout, dtype, device):
     return torch.randn(shape, dtype=dtype, device=device)
 
 
+def _kimi_rms_norm_golden(x, weight, eps=1e-6):
+    # FP32 golden of the upcast inputs: no input-dtype rounding of the normalized value.
+    return weight * (x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + eps))
+
+
 @pytest.mark.api("functions.kimi_rms_norm")
 @pytest.mark.accuracy
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
 @pytest.mark.parametrize("fp32_weight", [False, True])
 @pytest.mark.parametrize("shape,layout", KIMI_CASES)
 def test_kimi_rms_norm_accuracy(accuracy_backend, dtype, fp32_weight, shape, layout):
+    """Shapes and layouts stay within the Tier 1 dual-reference budget."""
     implementation, _, device = accuracy_backend
     torch.manual_seed(43)
     x = _kimi_input(shape, layout, dtype, device)
     weight = torch.randn(shape[-1] * 2, dtype=torch.float32 if fp32_weight else dtype, device=device)[::2]
-    values = x.float()
-    normalized = values * torch.rsqrt(values.pow(2).mean(-1, keepdim=True) + 1e-6)
-    expected = weight * normalized.to(dtype)
+    check_dual_reference(F.kimi_rms_norm, (x, weight), implementation=implementation, golden_fn=_kimi_rms_norm_golden,
+                         backward=False)
     actual = F.kimi_rms_norm(x, weight, implementation=implementation)
-    assert actual.shape == x.shape and actual.dtype == expected.dtype
+    assert actual.shape == x.shape and actual.dtype == torch.promote_types(x.dtype, weight.dtype)
     assert actual.is_contiguous()
-    torch.testing.assert_close(actual, expected, rtol=1e-2 if dtype == torch.bfloat16 else 2e-3,
-                               atol=2e-2 if dtype == torch.bfloat16 else 2e-3)
+
+
+# Standard section 4: non-zero mean with a shifted scale, and large-mean small-variance rows.
+KIMI_DISTRIBUTION_CASES = [
+    ("shifted-scale", (33, 5137)),
+    ("shifted-scale", (2, 3, 7168)),
+    ("large-mean-low-variance", (128, 5120)),
+    ("large-mean-low-variance", (7, 8192)),
+]
+
+
+@pytest.mark.api("functions.kimi_rms_norm")
+@pytest.mark.accuracy
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+@pytest.mark.parametrize("fp32_weight", [False, True])
+@pytest.mark.parametrize("distribution,shape", KIMI_DISTRIBUTION_CASES)
+def test_kimi_rms_norm_input_distributions(accuracy_backend, dtype, fp32_weight, distribution, shape):
+    """Non-zero-mean, rescaled and large-mean rows under the Tier 1 dual-reference check."""
+    implementation, _, device = accuracy_backend
+    torch.manual_seed(2026)
+    x = torch.randn(shape, device=device, dtype=torch.float32)
+    if distribution == "shifted-scale":
+        x = x * 1.6 + 2.0
+    else:
+        x = x * (0.5 if dtype == torch.float16 else 2.0) + (256.0 if dtype == torch.float16 else 128.0)
+    # Quantize once so the inputs really carry the intended mean and scale; the golden
+    # re-upcasts the same quantized values.
+    x = x.to(dtype)
+    weight = (torch.randn(shape[-1], device=device, dtype=torch.float32) * 1.5 + 0.5).to(
+        torch.float32 if fp32_weight else dtype)
+    check_dual_reference(F.kimi_rms_norm, (x, weight), implementation=implementation, golden_fn=_kimi_rms_norm_golden,
+                         backward=False)
 
 GROUP_LEADING_SHAPES = [((7, 128), (3, 128)), ((7, 2, 128), (3, 4, 128))]
 
