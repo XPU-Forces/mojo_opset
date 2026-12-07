@@ -66,15 +66,16 @@ def test_pack_seq_3d(accuracy_backend, dtype):
 @pytest.mark.accuracy
 def test_pack_seq_custom_pad(accuracy_backend, pad_value):
     implementation, _, device = accuracy_backend
-    lengths_list = [10, 10]
-    x = torch.randn(20, 8, 16, device=device, dtype=torch.float16)
+    lengths_list = [10, 6]
+    x = torch.randn(sum(lengths_list), 8, 16, device=device, dtype=torch.float16)
     lengths = torch.tensor(lengths_list, device=device)
 
     actual = F.pack_seq(x, lengths, pad_value=pad_value, implementation=implementation)
     expected = F.pack_seq(x, lengths, pad_value=pad_value, implementation="torch")
 
+    assert actual.shape == (2, 10, 8, 16)
     assert_close(actual, expected, rtol=0, atol=0)
-    assert torch.all(actual[:, 10:] == pad_value)
+    assert torch.all(actual[1, 6:] == pad_value)
 
 
 @pytest.mark.api("functions.pack_seq")
