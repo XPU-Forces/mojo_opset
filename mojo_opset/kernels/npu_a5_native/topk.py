@@ -5,14 +5,15 @@ from ._extension import define
 from ._extension import register_lazy
 
 define(
-    "topk_infer(Tensor input, int topk, Tensor? end, bool sorted_index, Tensor? output_idx_offset, "
-    "int idx_oob_fill_value, float value_oob_fill_value, bool return_value, bool abort_when_nan_found) "
+    "topk_infer(Tensor input, int topk, bool sorted, Tensor? end, ScalarType indices_type, "
+    "bool sorted_index, Tensor? output_idx_offset, int idx_oob_fill_value, "
+    "float value_oob_fill_value, bool return_value, bool abort_when_nan_found) "
     "-> (Tensor?, Tensor)"
 )
 _LIBRARY.define(
-    "topk_forward(Tensor input, int k, Tensor? end, bool sorted_index, Tensor(a!)? output_idx, "
-    "Tensor? output_idx_offset, int idx_fill, float value_fill, bool return_value, "
-    "bool abort_when_nan_found) -> (Tensor?, Tensor(a!))"
+    "topk_forward(Tensor input, int k, bool sorted, Tensor? end, ScalarType indices_type, "
+    "bool sorted_index, Tensor(a!)? output_idx, Tensor? output_idx_offset, int idx_fill, "
+    "float value_fill, bool return_value, bool abort_when_nan_found) -> (Tensor?, Tensor(a!))"
 )
 
 
@@ -20,7 +21,9 @@ _LIBRARY.define(
 def _topk_fake(
     input,
     topk,
+    sorted,
     end,
+    indices_type,
     sorted_index,
     output_idx_offset,
     idx_oob_fill_value,
@@ -32,8 +35,7 @@ def _topk_fake(
         stride = (topk + elements_per_block - 1) // elements_per_block * elements_per_block
         return input.new_empty_strided((input.shape[0], topk), (stride, 1), dtype=dtype)
 
-    fp32 = input.dtype == torch.float32
-    indices = output(torch.int64 if fp32 else torch.int32, 4 if fp32 else 8)
+    indices = output(indices_type, 4 if indices_type == torch.int64 else 8)
     values = output(input.dtype, 32 // input.element_size()) if return_value else None
     return values, indices
 
@@ -45,7 +47,9 @@ _topk_forward = register_lazy("topk_forward")
 def topk_infer_fwd(
     input,
     topk,
+    sorted,
     end,
+    indices_type,
     sorted_index,
     output_idx,
     output_idx_offset,
@@ -58,7 +62,9 @@ def topk_infer_fwd(
         return _topk(
             input,
             topk,
+            sorted,
             end,
+            indices_type,
             sorted_index,
             output_idx_offset,
             idx_oob_fill_value,
@@ -69,7 +75,9 @@ def topk_infer_fwd(
     return _topk_forward(
         input,
         topk,
+        sorted,
         end,
+        indices_type,
         sorted_index,
         output_idx,
         output_idx_offset,

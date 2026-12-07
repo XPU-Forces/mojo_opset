@@ -242,18 +242,28 @@ def test_public_native_lazy_bindings():
         load_impl("varlen_fa_infer", "native", target="npu.a5")
 
 
-@pytest.mark.parametrize("dtype,return_value", [(torch.bfloat16, True), (torch.bfloat16, False), (torch.float32, True)])
-def test_topk_and_swa_fake_do_not_load_native_library(monkeypatch, dtype, return_value):
+@pytest.mark.parametrize(
+    "dtype,sorted_val,indices_type,return_value",
+    [
+        (torch.bfloat16, False, torch.int32, True),
+        (torch.bfloat16, False, torch.int32, False),
+        (torch.float32, True, torch.int64, True),
+        (torch.float32, False, torch.int32, False),
+    ],
+)
+def test_topk_and_swa_fake_do_not_load_native_library(monkeypatch, dtype, sorted_val, indices_type, return_value):
     from mojo_opset.kernels.npu_a5_native import _extension as a5_ext
 
     monkeypatch.setattr(a5_ext, "load_ops", lambda *a, **kw: pytest.fail("fake execution attempted to load native library"))
     with FakeTensorMode():
         x = torch.empty(3, 640, dtype=dtype)
-        end = torch.empty(3, dtype=torch.int32) if dtype == torch.bfloat16 else None
+        end = torch.empty(3, dtype=torch.int32) if not sorted_val else None
         offset = torch.empty_like(end) if end is not None else None
-        values, indices = topk.topk_infer_fwd(x, 3, end, False, None, offset, -17, -1.0, return_value, True)
+        values, indices = topk.topk_infer_fwd(
+            x, 3, sorted_val, end, indices_type, False, None, offset, -17, -1.0, return_value, True
+        )
         assert indices.shape == (3, 3) and indices.device == x.device
-        assert indices.dtype == (torch.int64 if dtype == torch.float32 else torch.int32)
+        assert indices.dtype == indices_type
         assert indices.stride(0) * indices.element_size() == 32
         assert (values is not None) == return_value
         if values is not None:
