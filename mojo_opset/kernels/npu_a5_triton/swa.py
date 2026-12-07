@@ -2046,7 +2046,19 @@ def _sdpa_single_block_bwd_dq(
     BLOCK_N: tl.constexpr,
     BLOCK_D: tl.constexpr,
     fp8_v: tl.constexpr,
-    dropout_keep=None,
+    dropout_mask_ptr=None,
+    dropout_q_start=0,
+    dropout_k_start=0,
+    dropout_q_pos=0,
+    dropout_q_block_start=0,
+    dropout_head=0,
+    dropout_row_words=0,
+    dropout_total_q=0,
+    DROPOUT_NUM_HEADS: tl.constexpr = 1,
+    DROPOUT_CAUSAL: tl.constexpr = False,
+    DROPOUT_GLOBAL: tl.constexpr = None,
+    DROPOUT_LOCAL: tl.constexpr = None,
+    DROPOUT_P: tl.constexpr = 0.0,
     inverse_keep_prob: tl.constexpr = 1.0,
 ):
     if mask is False:
@@ -2072,7 +2084,24 @@ def _sdpa_single_block_bwd_dq(
     v = tl.load(V_block_ptr, boundary_check=(0, 1), padding_option="zero")
     v_T = tl.trans(v)
     dp = tl.dot(do, v_T)
-    if dropout_keep is not None:
+    # Load dropout mask right before use so it does not cross both Cube dots in the KV loop.
+    if DROPOUT_P > 0:
+        dropout_keep = _load_dropout_mask(
+            dropout_mask_ptr,
+            dropout_q_start,
+            dropout_k_start,
+            dropout_q_pos,
+            dropout_q_block_start,
+            dropout_head,
+            dropout_row_words,
+            dropout_total_q,
+            DROPOUT_NUM_HEADS,
+            BLOCK_M,
+            BLOCK_N,
+            DROPOUT_CAUSAL,
+            DROPOUT_GLOBAL,
+            DROPOUT_LOCAL,
+        )
         dp = tl.where(dropout_keep, dp * inverse_keep_prob, 0.0)
 
     # ds = p * (dp - d)
@@ -2580,24 +2609,6 @@ def _swa_bwd_dq_kernel(
                     block_shape=(BLOCK_N, BLOCK_D),
                     order=(1, 0),
                 )
-                dropout_keep = None
-                if DROPOUT_P > 0:
-                    dropout_keep = _load_dropout_mask(
-                        dropout_mask_ptr,
-                        q_start + q_block_start,
-                        kv_block_start,
-                        q_block_start + kv_computed_len,
-                        q_block_start,
-                        q_head_id,
-                        dropout_row_words,
-                        stride_lse_h,
-                        NUM_Q_HEADS,
-                        BLOCK_M,
-                        BLOCK_N,
-                        IS_CAUSAL,
-                        GLOBAL_WINDOW,
-                        LOCAL_WINDOW,
-                    )
                 dq = _sdpa_single_block_bwd_dq(
                     dq,
                     cur_delta,
@@ -2613,7 +2624,19 @@ def _swa_bwd_dq_kernel(
                     BLOCK_N,
                     BLOCK_D,
                     v_ptr.dtype.element_ty == tl.float8e5,
-                    dropout_keep,
+                    dropout_mask_ptr,
+                    q_start + q_block_start,
+                    kv_block_start,
+                    q_block_start + kv_computed_len,
+                    q_block_start,
+                    q_head_id,
+                    dropout_row_words,
+                    stride_lse_h,
+                    NUM_Q_HEADS,
+                    IS_CAUSAL,
+                    GLOBAL_WINDOW,
+                    LOCAL_WINDOW,
+                    DROPOUT_P,
                     1.0 / (1.0 - DROPOUT_P),
                 )
 
