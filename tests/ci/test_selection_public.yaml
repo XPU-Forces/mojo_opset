@@ -14,6 +14,24 @@ common:
     jobs:
       910b/native: full
       910b/performance: full
+  - paths:
+      - .github/scripts/npu_pytest.py
+      - .github/workflows/npu-910b.yml
+      - build.sh
+      - native/CMakeLists.txt
+      - pyproject.toml
+      - pytest.ini
+      - setup.py
+      - tests/_checks.py
+      - tests/_dual_cache.py
+      - tests/_fixtures.py
+      - tests/_runner.py
+      - tests/conftest.py
+      - tests/functions/conftest.py
+      - tests/modules/conftest.py
+    jobs:
+      910b/*: full
+      950/*: full
 operators:
   apply_penalties_temperature:
     rules:

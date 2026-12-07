@@ -521,24 +521,62 @@ def test_runner_sharding_selection_and_ref_device(monkeypatch):
         counts.append(len(cur))
     assert sum(counts) == 25 and max(counts) <= 9
 
-    # 2. select_test_paths uses CI selection rules and fails closed on unmapped native/shared paths.
+    # 2. select_test_paths is table-driven: unmapped paths are ignored, common full-run
+    #    triggers run the suite, and empty selections skip the job.
     from tests._runner import select_test_paths_for_changes
 
     assert select_test_paths(None) == ["tests/functions", "tests/modules"]
     assert select_test_paths_for_changes(["tests/functions/test_gemm.py"], target="npu.a2", implementation="triton") == [
         "tests/functions/test_gemm.py"
     ]
-    # Unmapped native/src change alongside an operator test must fail closed to full suite (never silently drop).
+    # Unmapped paths are ignored (logged) instead of failing closed.
     assert select_test_paths_for_changes(
         ["native/src/npu_a2/unmapped_flash_bwd.cpp", "tests/functions/test_gemm.py"],
         target="npu.a2",
         implementation="native",
-    ) == ["tests/functions", "tests/modules"]
-    # Shared native header mapped to 'full' must also trigger full suite.
+    ) == ["tests/functions/test_gemm.py"]
+    assert select_test_paths_for_changes(["docs/guide.md"], target="npu.a2", implementation="triton") is None
+    assert select_test_paths_for_changes(
+        ["mojo_opset/functions/__init__.py", "mojo_opset/kernels/npu_a2_triton/gelu.py"],
+        target="npu.a2",
+        implementation="triton",
+    ) == ["tests/functions/test_gelu.py", "tests/modules/test_activation.py"]
+    # Shared native headers and the common full-run triggers must run the full suite.
     assert select_test_paths_for_changes(
         ["native/src/npu_a2/common/torch_utils.h", "tests/functions/test_gemm.py"],
         target="npu.a2",
         implementation="native",
+    ) == ["tests/functions", "tests/modules"]
+    for infra in ("tests/_runner.py", "pyproject.toml", "native/CMakeLists.txt", "tests/conftest.py"):
+        assert select_test_paths_for_changes([infra], target="npu.a2", implementation="triton") == [
+            "tests/functions", "tests/modules"
+        ]
+    # Wildcard job keys in common rules match concrete targets and implementations.
+    assert select_test_paths_for_changes(
+        ["x.py"],
+        target="npu.a2",
+        implementation="triton",
+        rules=[{"paths": ["x.py"], "jobs": {"910b/*": "full"}}],
+    ) == ["tests/functions", "tests/modules"]
+    assert select_test_paths_for_changes(
+        ["x.py"],
+        target="npu.a2",
+        implementation="triton",
+        rules=[{"paths": ["x.py"], "jobs": {"950/*": "full"}}],
+    ) is None
+    # Jobs the change does not map onto skip instead of running the full suite.
+    assert select_test_paths_for_changes(
+        ["mojo_opset/kernels/npu_a5_triton/gelu.py"], target="npu.a2", implementation="triton"
+    ) is None
+    assert select_test_paths_for_changes(
+        ["tests/ci/test_selection_public.yaml"], target="npu.a2", implementation="triton"
+    ) is None
+    # Stale rules selecting deleted files fail closed.
+    assert select_test_paths_for_changes(
+        ["mojo_opset/functions/gelu.py"],
+        target="npu.a2",
+        implementation="triton",
+        rules=[{"paths": ["mojo_opset/functions/gelu.py"], "jobs": {"910b/triton": ["tests/functions/gone.py"]}}],
     ) == ["tests/functions", "tests/modules"]
     args = build_parser().parse_args(["--target", "npu.a5.950pr", "--devices", "0,1", "--ref-device", "device"])
     assert args.target == "npu.a5.950pr" and args.devices == "0,1" and args.ref_device == "device"
