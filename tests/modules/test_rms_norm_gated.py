@@ -5,6 +5,7 @@ import torch
 
 from mojo_opset import functions, modules
 from tests._checks import assert_close, assert_repeatable
+from tests._compile import compile_fullgraph
 
 # (B, H, T, D, activation, dtype); all cases are kept above the 20us perf floor.
 RMS_CASES = [
@@ -29,6 +30,9 @@ TWO_D_CASES = [
 def _tolerances(dtype):
     if dtype == torch.float32:
         return 1e-3, 1e-3
+    if dtype == torch.float16:
+        # fp16 has 10 mantissa bits; 2e-2 (the bf16 budget) is needlessly loose.
+        return 5e-3, 5e-3
     return 2e-2, 2e-2
 
 
@@ -93,7 +97,7 @@ def test_fused_rms_norm_gated_2d_accuracy(accuracy_backend, T, D, activation, af
 
 
 # Bitwise repeatability: two identical calls must produce byte-identical forward
-# outputs and gradients. Accuracy tolerances (2e-2) cannot catch a reduction whose
+# outputs and gradients. Accuracy tolerances cannot catch a reduction whose
 # summation order varies run to run, so this guards the determinism contract of the
 # bwd dw/db path (per-program [NS, D] partials + host-side sum, no atomics).
 BITWISE_CASES = [
@@ -147,3 +151,157 @@ def test_rms_norm_gated_bias_residual_bitwise(accuracy_backend):
         implementation=implementation,
     )
     assert_repeatable(run, (x, g, weight, bias))
+
+
+# ---------------------------------------------------------------------------
+# Independent CPU fp64 oracle: validates the `torch` reference itself, so a bug
+# shared by the reference and the accelerator cannot pass unnoticed.
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.reference
+@pytest.mark.accuracy
+@pytest.mark.parametrize("activation", ["silu", "sigmoid"])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16, torch.float16])
+def test_rms_norm_gated_reference_matches_cpu_fp64(accuracy_backend, activation, dtype):
+    _, _, device = accuracy_backend
+    T, D, eps = 37, 129, 1e-6
+    x = torch.randn(T, D, device=device, dtype=dtype, requires_grad=True)
+    g = torch.randn(T, D, device=device, dtype=dtype, requires_grad=True)
+    weight = torch.randn(D, device=device, dtype=dtype, requires_grad=True)
+    bias = torch.randn(D, device=device, dtype=dtype, requires_grad=True)
+    residual = torch.randn(T, D, device=device, dtype=dtype, requires_grad=True)
+
+    actual = functions.rms_norm_gated(
+        x,
+        g,
+        weight=weight,
+        bias=bias,
+        activation=activation,
+        eps=eps,
+        residual=residual,
+        implementation="torch",
+    )
+    actual_grads = torch.autograd.grad(actual.sum(), (x, g, weight, bias, residual))
+
+    xd, gd, wd, bd, rd = (
+        t.detach().cpu().double().requires_grad_() for t in (x, g, weight, bias, residual)
+    )
+    values = xd + rd
+    rstd = torch.rsqrt(values.pow(2).mean(dim=-1, keepdim=True) + eps)
+    normalized = values * rstd
+    pre_gate = normalized * wd + bd
+    sigmoid = torch.sigmoid(gd)
+    if activation in ("swish", "silu"):
+        gate = gd * sigmoid
+    else:
+        gate = sigmoid
+    expected = pre_gate * gate
+    expected_grads = torch.autograd.grad(expected.sum(), (xd, gd, wd, bd, rd))
+
+    rtol, atol = _tolerances(dtype)
+    assert_close(actual, expected.to(actual), dtype, rtol=rtol, atol=atol)
+    for index, (a, e) in enumerate(zip(actual_grads, expected_grads)):
+        assert_close(a, e.to(a), dtype, rtol=rtol, atol=atol, name=f"grad[{index}]")
+
+
+# ---------------------------------------------------------------------------
+# Edge cases: empty rows, non-contiguous inputs, and input distributions.
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.api("functions.rms_norm_gated", ops=["rms_norm_gated"])
+@pytest.mark.accuracy
+@pytest.mark.parametrize("shape", [(0, 128), (0, 1024)])
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+def test_rms_norm_gated_empty(accuracy_backend, shape, dtype):
+    implementation, _, device = accuracy_backend
+    x = torch.randn(shape, device=device, dtype=dtype, requires_grad=True)
+    g = torch.randn(shape, device=device, dtype=dtype, requires_grad=True)
+    weight = torch.randn(shape[-1], device=device, dtype=dtype, requires_grad=True)
+    y = functions.rms_norm_gated(x, g, weight=weight, implementation=implementation)
+    assert y.shape == shape and y.numel() == 0
+    grads = torch.autograd.grad(y.sum(), (x, g, weight), allow_unused=True)
+    assert grads[0].shape == shape and grads[0].numel() == 0
+    assert grads[1].shape == shape and grads[1].numel() == 0
+    assert grads[2].shape == (shape[-1],)
+
+
+@pytest.mark.api("functions.rms_norm_gated", ops=["rms_norm_gated"])
+@pytest.mark.accuracy
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+def test_rms_norm_gated_non_contiguous(accuracy_backend, dtype):
+    implementation, _, device = accuracy_backend
+    T, D = 64, 128
+    # Transposed view: [D, T] -> [T, D] with column-major strides.
+    x = torch.randn(D, T, device=device, dtype=dtype).t()
+    g = torch.randn(T, D, device=device, dtype=dtype)[:, ::1]
+    # Sliced view: every other column of a wider tensor.
+    wide = torch.randn(T, 2 * D, device=device, dtype=dtype)
+    x_sliced = wide[:, ::2]
+    weight = torch.randn(D, device=device, dtype=dtype)
+    assert not x.is_contiguous()
+    assert not x_sliced.is_contiguous()
+
+    for actual_x in (x, x_sliced):
+        actual = functions.rms_norm_gated(actual_x, g, weight=weight, implementation=implementation)
+        expected = functions.rms_norm_gated(
+            actual_x.contiguous(), g.contiguous(), weight=weight, implementation="torch"
+        )
+        assert_close(actual, expected, dtype)
+
+
+@pytest.mark.api("functions.rms_norm_gated", ops=["rms_norm_gated"])
+@pytest.mark.accuracy
+@pytest.mark.parametrize("distribution", ["zeros", "large", "negative", "uniform"])
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+def test_rms_norm_gated_distribution(accuracy_backend, distribution, dtype):
+    implementation, _, device = accuracy_backend
+    T, D = 128, 256
+    if distribution == "zeros":
+        x = torch.zeros((T, D), device=device, dtype=dtype)
+    elif distribution == "large":
+        x = torch.randn((T, D), device=device, dtype=dtype) * 1e3
+    elif distribution == "negative":
+        x = -torch.rand((T, D), device=device, dtype=dtype) - 1.0
+    else:
+        x = torch.rand((T, D), device=device, dtype=dtype)
+    g = torch.randn((T, D), device=device, dtype=dtype)
+    weight = torch.randn(D, device=device, dtype=dtype)
+    actual = functions.rms_norm_gated(x, g, weight=weight, implementation=implementation)
+    expected = functions.rms_norm_gated(x, g, weight=weight, implementation="torch")
+    assert_close(actual, expected, dtype)
+
+
+# ---------------------------------------------------------------------------
+# torch.compile: the public entry must be traceable and keep the eager numerics.
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.api("functions.rms_norm_gated", ops=["rms_norm_gated"])
+@pytest.mark.parametrize("backend", ["eager", "aot_eager"])
+def test_rms_norm_gated_compiled(accuracy_backend, backend):
+    implementation, target, device = accuracy_backend
+    if not target.startswith("npu.") or implementation == "torch":
+        pytest.skip("NPU contiguous-output contract")
+    implementation = implementation or "triton"
+    T, D, dtype = 64, 128, torch.float16
+    x = torch.randn(T, D, device=device, dtype=dtype, requires_grad=True)
+    g = torch.randn(T, D, device=device, dtype=dtype, requires_grad=True)
+    weight = torch.randn(D, device=device, dtype=dtype, requires_grad=True)
+
+    def run(x, g, weight):
+        return functions.rms_norm_gated(x, g, weight=weight, implementation=implementation)
+
+    eager = run(x, g, weight)  # warm the host tiling cache before tracing
+    try:
+        compiled = compile_fullgraph(run, backend=backend)
+        actual = compiled(x, g, weight)
+    finally:
+        torch._dynamo.reset()
+
+    reference = functions.rms_norm_gated(x, g, weight=weight, implementation="torch")
+    assert_close(actual, reference, dtype)
+    # The backward currently trips torch/_higher_order_ops/triton_kernel_wrap
+    # ("Kernel index not found") when traced, so this test covers the forward only.
+    assert eager.shape == actual.shape

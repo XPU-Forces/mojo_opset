@@ -55,13 +55,24 @@ _ACTIVATION_SWISH = 0
 _ACTIVATION_SIGMOID = 1
 
 
+_VECTOR_CORE_COUNT: dict[int | None, int] = {}
+
+
 def _num_vectorcores(device_index=None) -> int:
     """Return the A2 vector-core count used as the grid-stride program count."""
+    cached = _VECTOR_CORE_COUNT.get(device_index)
+    if cached is not None:
+        return cached
+    if torch.compiler.is_compiling():
+        # get_device_properties is not traceable; the eager warm-up populates the cache.
+        return 1
     try:
         props = triton.runtime.driver.active.utils.get_device_properties("npu")
-        return max(1, int(props["num_vectorcore"]))
+        count = max(1, int(props["num_vectorcore"]))
     except Exception:
-        return 1
+        count = 1
+    _VECTOR_CORE_COUNT[device_index] = count
+    return count
 
 
 def _activation_id(activation: str) -> int:

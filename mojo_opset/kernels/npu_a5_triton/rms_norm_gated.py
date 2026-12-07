@@ -11,6 +11,8 @@ Grid-stride BT-tiled kernels keep weight/bias resident and vectorize a small row
 Ascend910 @ D=1024 (multi-buffer compile-validated): fwd BT=8 / bwd BT=4.
 """
 
+import functools
+
 import torch
 import triton
 import triton.language as tl
@@ -68,13 +70,24 @@ _ACTIVATION_SWISH = 0
 _ACTIVATION_SIGMOID = 1
 
 
+_VECTOR_CORE_COUNT: dict[int | None, int] = {}
+
+
 def _num_vectorcores(device_index=None) -> int:
     """Return the A5 vector-core count used as the grid-stride program count."""
+    cached = _VECTOR_CORE_COUNT.get(device_index)
+    if cached is not None:
+        return cached
+    if torch.compiler.is_compiling():
+        # get_device_properties is not traceable; the eager warm-up populates the cache.
+        return 1
     try:
         props = triton.runtime.driver.active.utils.get_device_properties("npu")
-        return max(1, int(props["num_vectorcore"]))
+        count = max(1, int(props["num_vectorcore"]))
     except Exception:
-        return 1
+        count = 1
+    _VECTOR_CORE_COUNT[device_index] = count
+    return count
 
 
 def _activation_id(activation: str) -> int:
@@ -235,6 +248,7 @@ def _get_rms_norm_gated_tiles(
     return BD, BT
 
 
+@functools.lru_cache(maxsize=None)
 def _launch_config(
     T: int,
     D: int,
