@@ -1494,6 +1494,48 @@ operators:
             - tests/performance/modules/test_indexer.py
           950/performance:
             - tests/performance/modules/test_indexer.py
+  moe_gating_top_k_hash:
+    rules:
+      - paths:
+          - mojo_opset/functions/moe_gating_top_k_hash.py
+          - mojo_opset/kernels/torch/moe_gating_top_k_hash.py
+        jobs:
+          910b/performance:
+            - tests/performance/functions/test_moe_gating_top_k_hash.py
+          910b/triton:
+            - tests/functions/test_moe_gating_top_k_hash.py
+          950/performance:
+            - tests/performance/functions/test_moe_gating_top_k_hash.py
+          950/triton:
+            - tests/functions/test_moe_gating_top_k_hash.py
+      - paths:
+          - mojo_opset/kernels/npu_a2_triton/moe_gating_top_k_hash.py
+        jobs:
+          910b/performance:
+            - tests/performance/functions/test_moe_gating_top_k_hash.py
+          910b/triton:
+            - tests/functions/test_moe_gating_top_k_hash.py
+      - paths:
+          - mojo_opset/kernels/npu_a5_triton/moe_gating_top_k_hash.py
+        jobs:
+          950/performance:
+            - tests/performance/functions/test_moe_gating_top_k_hash.py
+          950/triton:
+            - tests/functions/test_moe_gating_top_k_hash.py
+      - paths:
+          - tests/functions/test_moe_gating_top_k_hash.py
+        jobs:
+          910b/triton:
+            - tests/functions/test_moe_gating_top_k_hash.py
+          950/triton:
+            - tests/functions/test_moe_gating_top_k_hash.py
+      - paths:
+          - tests/performance/functions/test_moe_gating_top_k_hash.py
+        jobs:
+          910b/performance:
+            - tests/performance/functions/test_moe_gating_top_k_hash.py
+          950/performance:
+            - tests/performance/functions/test_moe_gating_top_k_hash.py
   moe_dynamic_quant:
     rules:
       - paths:
