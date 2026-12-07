@@ -77,7 +77,8 @@ target_include_directories(_native PRIVATE
 target_compile_definitions(_native PRIVATE TORCH_EXTENSION_NAME=_native)
 target_compile_options(_native PRIVATE -O2 ${_torch_flags} -Wall)
 target_link_directories(_native PRIVATE "${TORCH_LIB_DIR}")
-target_link_libraries(_native PRIVATE ${TORCH_LIBRARIES} torch_python)
+target_link_libraries(_native PRIVATE ${TORCH_LIBRARIES}
+    "-Wl,--no-as-needed,-ltorch_python,--as-needed")
 add_dependencies(mojo_native _native)
 
 # Platform files configure their toolchain/dependencies and kernel build helper.
