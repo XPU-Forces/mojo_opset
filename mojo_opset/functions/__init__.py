@@ -38,6 +38,7 @@ from .indexer_k_norm_rope_store import indexer_k_norm_rope_store
 from .kv_cache import store_paged_kv_cache
 from .mhc_post import mhc_post
 from .moe_finalize_routing import moe_finalize_routing
+from .moe_router_topk import moe_router_topk
 from .multimodal_rope_infer import multimodal_rope_infer
 from .normalization import group_rms_norm_infer
 from .normalization import layer_norm_infer
@@ -115,6 +116,7 @@ __all__ = [
     "mhc_post",
     "moe_dynamic_quant",
     "moe_finalize_routing",
+    "moe_router_topk",
     "multimodal_rope_infer",
     "n_gram_decode",
     "n_gram_prefill",
