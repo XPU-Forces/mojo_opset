@@ -89,16 +89,15 @@ FlashAttentionBackward(const at::Tensor &dy_in, const at::Tensor &q_in, const at
   auto dq = at::empty_like(q), dk = at::empty_like(k), dv = at::empty_like(v);
   // The nonblocking copy records the pinned host buffer; release it on the submitting thread.
   // Keep storage alive without moving Python-owned Tensor metadata to the queue thread.
-  const std::array<c10::Storage, 15> keep{
-      q.storage(),      k.storage(),         v.storage(),  dy.storage(),  mask.storage(),
-      out.storage(),    mx.storage(),        sm.storage(), cuq.storage(), cuk.storage(),
-      tiling.storage(), workspace.storage(), dq.storage(), dk.storage(),  dv.storage()};
+  auto storages = retain_storages(
+      {&q, &k, &v, &dy, &mask, &out, &mx, &sm, &cuq, &cuk, &tiling, &workspace, &dq, &dk, &dv});
   const std::array<void *, 15> args{q.data_ptr(),    k.data_ptr(),         v.data_ptr(),     dy.data_ptr(),
                                     mask.data_ptr(), mx.data_ptr(),        sm.data_ptr(),    out.data_ptr(),
                                     cuq.data_ptr(),  cuk.data_ptr(),       dq.data_ptr(),    dk.data_ptr(),
                                     dv.data_ptr(),   workspace.data_ptr(), tiling.data_ptr()};
   const bool is_bf16 = q.scalar_type() == at::kBFloat16;
-  submit("mojo_a2_flash_attention_backward", [args, keep, cores, stream, is_bf16]() {
+  submit("mojo_a2_flash_attention_backward", q.get_device(), std::move(storages),
+         [args, cores, stream, is_bf16]() {
     mojo::native::CheckAcl(
         LaunchFlashAttentionBackward(cores.cube, stream, is_bf16, args[0], args[1], args[2], args[3], args[4],
                                      args[5], args[6], args[7], args[8], args[9], args[10], args[11], args[12],

@@ -80,7 +80,11 @@ std::tuple<std::optional<at::Tensor>, at::Tensor> TopKForward(
         static_cast<uint64_t>(indices.stride(0)), fp32, sorted_index, return_value,
         static_cast<int32_t>(idx_fill), static_cast<float>(value_fill), abort_when_nan_found,
         c10::BFloat16(static_cast<float>(value_fill)).x, kernel_stream};
-    mojo::native::submit("mojo_a5_topk", [input, end, output_idx_offset, values, indices, args, fp32, cores]() {
+    auto storages = mojo::native::retain_storages({&input, &indices});
+    mojo::native::append_storage(storages, end);
+    mojo::native::append_storage(storages, output_idx_offset);
+    mojo::native::append_storage(storages, values);
+    mojo::native::submit("mojo_a5_topk", input.device().index(), std::move(storages), [args, fp32, cores]() {
         CheckAcl(fp32 ? LaunchRescanTopK(args, cores) : LaunchTopK(args), "DeepSelect TopK launch");
     });
     return {values, indices};

@@ -12,9 +12,10 @@ extensions directly. A2 and A5 host functions are registered as C++ dispatcher
 operators and called through `torch.ops`. The
 extension module itself only loads registrations. PyTorch releases the GIL
 when entering these C++ operators; host launchers submit kernels to the NPU task
-queue via `mojo::native::submit`, extracting raw pointers before enqueueing and
-retaining participating tensors or storages by value without redundant
-`recordStream` calls.
+queue via `mojo::native::submit(name, device_index, storages, launch)`,
+extracting raw pointers before enqueueing and retaining only participating
+`c10::Storage` handles (never `at::Tensor`) without redundant `recordStream`
+calls.
 
 ```text
 native/
@@ -43,9 +44,12 @@ and A5:
    - Build device kernels with `mojo_native_asc_library` (`.asc` sources) and
      `<<<...>>>` launches. Do not add legacy `ascendc_library` targets or
      standalone `bisheng` build scripts.
-   - Each `<<<...>>>` launch wrapper must clear and query
-     `aclrtGetLastError(aclrtLastErrLevel::ACL_RT_THREAD_LEVEL)` around the
-     launch and pass the returned `aclError` to `mojo::native::CheckAcl`.
+   - Hot-path `<<<...>>>` launch wrappers must **not** call
+     `aclrtGetLastError(aclrtLastErrLevel::ACL_RT_THREAD_LEVEL)`. That call
+     clears and mutates `ACL_THREAD`'s thread-local error state shared with
+     `aclnn` / `OpExecCache`. Use the centralized opt-in diagnostic
+     `MOJO_NATIVE_CHECK_ACL_ERROR=1` inside `mojo::native::submit`, which
+     uses read-only `aclrtPeekAtLastError(ACL_RT_THREAD_LEVEL)`.
 2. **Registration and GIL safety (`TORCH_LIBRARY_IMPL`)**:
    - Register compute operators and any planner/helper that allocates or copies
      NPU tensors via Python `define` / `register_lazy` and C++
@@ -56,24 +60,41 @@ and A5:
      metadata queries are acceptable; custom stateful bindings must guard
      blocking or device-synchronizing methods with `py::gil_scoped_release`.
 3. **Async queue submission and memory lifetime (`mojo::native::submit`)**:
-   - Single-stream compute operators must obtain the caller's stream with
-     `c10_npu::getCurrentNPUStream(...).stream(false)` and enqueue launches via
-     `mojo::native::submit` (`OpCommand::RunOpApiV2`). Do not flush the queue
-     with `stream(true)` and do not bypass the task queue with direct host
-     launches.
+   - Every single-stream compute operator across A2 and A5 must use the single
+     canonical API
+     `mojo::native::submit(name, device_index, storages, launch)` in
+     `native/src/common/npu.h` (backed by `OpCommand::RunOpApiV2`). Obtain the
+     caller's stream with `c10_npu::getCurrentNPUStream(device_index).stream(false)`
+     on the submitting thread before enqueueing. Do not flush the queue with
+     `stream(true)` and do not bypass the task queue with direct host launches.
    - Extract all raw `data_ptr()` pointers on the submitting thread before
      calling `mojo::native::submit` so FSDP `untyped_storage().resize_(0)`
      cannot zero aliased storage pointers before the worker thread launches.
-   - Retain all participating `at::Tensor` objects or their underlying
-     `c10::Storage` handles (inputs, outputs, internal `.contiguous()` /
-     `.to(...)` temporaries, and workspaces) plus `aclrtStream` by value in the
-     callback. Retaining `c10::Storage` is preferred when convenient because it
-     avoids carrying `TensorImpl` metadata to `release_thread`. Do not call
-     manual `payload->reset()` inside the callback.
+   - Pass all participating buffer lifetimes (inputs, outputs, internal
+     `.contiguous()` / `.to(...)` temporaries, and workspaces) **only** as
+     `c10::Storage` handles in `mojo::native::StorageList` (via
+     `retain_storages` / `append_storage`), and capture only POD / plain host
+     metadata (including `aclrtStream`) in `launch`. **Never capture
+     `at::Tensor` inside `launch`**: `mojo::native::submit` binds the device
+     context on `ACL_THREAD` (`aclrtSetDevice` once per thread/device switch)
+     and releases `StorageList` + `launch` deterministically on `ACL_THREAD`
+     via RAII immediately after `<<<...>>>` returns. Because `c10::Storage` is
+     pure C++ (no `TensorImpl`, `AutogradMeta`, or `PyObjectSlot`), immediate
+     `ACL_THREAD` release is GIL-free, avoids `release_thread` backlog, and
+     returns freed blocks to the same-stream freelist immediately without
+     waiting for `ReleaseQueue`.
+   - Keep each `submit()` callback bounded to a single kernel (or small fixed
+     launch pair); split per-head, per-chunk, or multi-stage loops outside
+     `submit()` so `ACL_THREAD` does not burst-launch large kernel sequences in
+     one callback.
    - Omit unconditional `NPUCachingAllocator::recordStream` on single-stream
      compute operators so freed blocks can be reused immediately on the same
      stream. Cross-stream or communication operators manage their own stream
      synchronization and are outside this single-stream compute rule.
+   - Diagnostic environment toggles centralized in `native/src/common/npu.h`:
+     `MOJO_NATIVE_SUBMIT_MODE=custom_handler|sync` (default `RunOpApiV2`) and
+     `MOJO_NATIVE_CHECK_ACL_ERROR=1` (read-only `aclrtPeekAtLastError` check
+     after launch).
 4. **Process-wide C++ caches and teardown safety**:
    - Do not store NPU `at::Tensor` objects directly inside global or
      function-local `static` containers whose destructors run during C++ static
@@ -101,8 +122,10 @@ For a new operator on an existing architecture, add
 - `kernel/`: device implementation and private headers.
 - `host.h`: declaration of the C++ host function.
 - `host.cpp`: validate dtype/device/layout/options, allocate outputs/workspace,
-  obtain the input device's current stream, extract raw tensor pointers before
-  enqueueing, and submit the selected kernel via `mojo::native::submit`.
+  obtain the input device's current stream, extract raw tensor pointers and
+  `c10::Storage` handles (`retain_storages` / `append_storage`) before
+  enqueueing, and submit the selected kernel via
+  `mojo::native::submit(name, device_index, storages, launch)`.
 - `CMakeLists.txt`: kernel targets, specializations and extension linkage.
 
 Do not introduce a separate Python module entry for each operator. C++ names

@@ -2,17 +2,25 @@
 
 #include <ATen/ATen.h>
 #include <acl/acl.h>
+#include <c10/util/SmallVector.h>
+#include <torch_npu/csrc/core/npu/NPUStream.h>
 #include <torch_npu/csrc/framework/OpCommand.h>
 
 #include <cstdint>
+#include <cstdlib>
+#include <cstring>
+#include <initializer_list>
 #include <memory>
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
 namespace mojo::native {
+
+using StorageList = c10::SmallVector<c10::Storage, 24>;
 
 inline bool is_npu(const at::Tensor &tensor) {
   return tensor.is_privateuseone();
@@ -39,20 +47,158 @@ inline void CheckAcl(aclError ret, const char *what) {
   throw std::runtime_error(message);
 }
 
+inline void append_storage(StorageList &storages, const at::Tensor &tensor) {
+  if (tensor.defined() && tensor.has_storage()) {
+    storages.push_back(tensor.storage());
+  }
+}
+
+inline void append_storage(StorageList &storages, const std::optional<at::Tensor> &tensor) {
+  if (tensor.has_value()) {
+    append_storage(storages, *tensor);
+  }
+}
+
+inline void append_storage(StorageList &storages, const c10::Storage &storage) {
+  if (storage.unsafeGetStorageImpl() != nullptr) {
+    storages.push_back(storage);
+  }
+}
+
+inline StorageList retain_storages(std::initializer_list<const at::Tensor *> tensors) {
+  StorageList storages;
+  storages.reserve(tensors.size());
+  for (const at::Tensor *tensor : tensors) {
+    if (tensor != nullptr) {
+      append_storage(storages, *tensor);
+    }
+  }
+  return storages;
+}
+
+namespace detail {
+
+enum class SubmitMode {
+  kRunOpApiV2 = 0,
+  kCustomHandler = 1,
+  kSync = 2,
+};
+
+inline SubmitMode submit_mode() {
+  static const SubmitMode mode = []() {
+    const char *env = std::getenv("MOJO_NATIVE_SUBMIT_MODE");
+    if (env == nullptr || env[0] == '\0') {
+      return SubmitMode::kRunOpApiV2;
+    }
+    if (std::strcmp(env, "custom_handler") == 0) {
+      return SubmitMode::kCustomHandler;
+    }
+    if (std::strcmp(env, "sync") == 0) {
+      return SubmitMode::kSync;
+    }
+    return SubmitMode::kRunOpApiV2;
+  }();
+  return mode;
+}
+
+inline bool check_acl_error_enabled() {
+  static const bool enabled = []() {
+    const char *env = std::getenv("MOJO_NATIVE_CHECK_ACL_ERROR");
+    return env != nullptr && env[0] == '1' && env[1] == '\0';
+  }();
+  return enabled;
+}
+
+inline void ensure_acl_device(c10::DeviceIndex device_index) {
+  if (device_index < 0) {
+    return;
+  }
+  const int32_t target = static_cast<int32_t>(device_index);
+  // OpCommand::RunOpApiV2's ExecFuncOpApi does not call aclrtSetDevice on
+  // ACL_THREAD before invoking the functor. Bind once per thread and re-check
+  // via TLS aclrtGetDevice so multi-device single-process runs stay correct.
+  thread_local bool thread_bound = false;
+  if (!thread_bound) {
+    CheckAcl(aclrtSetDevice(target), "aclrtSetDevice in task queue");
+    thread_bound = true;
+    return;
+  }
+  int32_t current = -1;
+  if (aclrtGetDevice(&current) != ACL_ERROR_NONE || current != target) {
+    CheckAcl(aclrtSetDevice(target), "aclrtSetDevice in task queue");
+  }
+}
+
+inline void maybe_check_acl_error(const char *name) {
+  if (!check_acl_error_enabled()) {
+    return;
+  }
+  // Read-only peek so we never mutate or clear ACL_THREAD's thread-local error
+  // state shared with aclnn / OpExecCache.
+  const aclError err = aclrtPeekAtLastError(aclrtLastErrLevel::ACL_RT_THREAD_LEVEL);
+  if (err != ACL_ERROR_NONE) {
+    CheckAcl(err, name);
+  }
+}
+
+}  // namespace detail
+
+// Unified single-stream native kernel submission to torch_npu's async task queue.
+//
+// All A2 and A5 single-stream compute operators must follow these invariants:
+//   1. Extract all raw data_ptr() pointers on the submitting thread before
+//      calling submit() (protects against FSDP untyped_storage().resize_(0)).
+//   2. Pass participating buffer lifetimes ONLY via `storages` (c10::Storage
+//      handles — pure C++, no TensorImpl / AutogradMeta / PyObjectSlot) and
+//      NEVER capture at::Tensor objects inside `launch`.
+//   3. Keep `launch` bounded to a single kernel (or small fixed launch pair);
+//      split per-head / per-chunk loops outside submit().
+//   4. `storages` and `launch` are released deterministically on ACL_THREAD via
+//      RAII immediately after kernel launch returns (returning storage blocks to
+//      the same-stream freelist before release_thread runs, with zero GIL risk
+//      and zero recordStream overhead).
+//   5. Hot-path <<<>>> wrappers must not call aclrtGetLastError(ACL_RT_THREAD_LEVEL),
+//      which mutates ACL_THREAD TLS error state shared with aclnn / OpExecCache.
+//      Use MOJO_NATIVE_CHECK_ACL_ERROR=1 for read-only aclrtPeekAtLastError checks.
 template <class Launch>
-inline void submit(const char *name, Launch &&launch) {
-  // Captured tensors/storages stay alive until the handler enqueues device work.
-  // Legacy OpCommand::SetCustomHandler().Run() left completed handlers in the
-  // 4096-slot ring buffer until that slot wrapped around, which previously
-  // required manual payload->reset() inside the callback. OpCommand::RunOpApiV2
-  // fixes this by moving the completed handler out of the ring buffer into
-  // ReleaseQueue for immediate destruction on release_thread, so manual reset
-  // is no longer needed.
-  at_npu::native::OpCommand::RunOpApiV2(
-      name, [launch = std::forward<Launch>(launch)]() mutable -> int {
-        launch();
-        return ACL_SUCCESS;
-      });
+inline void submit(
+    const char *name,
+    c10::DeviceIndex device_index,
+    StorageList storages,
+    Launch &&launch) {
+  using LaunchT = std::decay_t<Launch>;
+  struct Payload {
+    StorageList storages;
+    LaunchT launch;
+  };
+  const auto mode = detail::submit_mode();
+  if (mode == detail::SubmitMode::kSync) {
+    (void)c10_npu::getCurrentNPUStream(device_index).stream(true);
+    detail::ensure_acl_device(device_index);
+    launch();
+    detail::maybe_check_acl_error(name);
+    return;
+  }
+
+  auto holder = std::make_shared<std::optional<Payload>>(
+      std::in_place, Payload{std::move(storages), std::forward<Launch>(launch)});
+  auto runner = [holder = std::move(holder), device_index, name]() -> int {
+    struct ResetGuard {
+      std::optional<Payload> *payload;
+      ~ResetGuard() { payload->reset(); }
+    } reset_guard{holder.get()};
+    detail::ensure_acl_device(device_index);
+    (*holder)->launch();
+    detail::maybe_check_acl_error(name);
+    return ACL_SUCCESS;
+  };
+
+  if (mode == detail::SubmitMode::kCustomHandler) {
+    at_npu::native::OpCommand cmd;
+    cmd.Name(name).SetCustomHandler(std::move(runner)).Run();
+    return;
+  }
+  at_npu::native::OpCommand::RunOpApiV2(name, std::move(runner));
 }
 
 // Callers validate that cumulative lengths are contiguous int32 tensors.
