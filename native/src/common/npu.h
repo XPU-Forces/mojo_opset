@@ -20,7 +20,8 @@
 
 namespace mojo::native {
 
-using StorageList = c10::SmallVector<c10::Storage, 24>;
+using StorageList = c10::SmallVector<c10::Storage, 32>;
+using SharedStorageList = std::shared_ptr<const StorageList>;
 
 inline bool is_npu(const at::Tensor &tensor) {
   return tensor.is_privateuseone();
@@ -76,6 +77,14 @@ inline StorageList retain_storages(std::initializer_list<const at::Tensor *> ten
   return storages;
 }
 
+inline SharedStorageList share_storages(StorageList storages) {
+  return std::make_shared<const StorageList>(std::move(storages));
+}
+
+inline SharedStorageList share_storages(std::initializer_list<const at::Tensor *> tensors) {
+  return share_storages(retain_storages(tensors));
+}
+
 namespace detail {
 
 enum class SubmitMode {
@@ -104,7 +113,10 @@ inline SubmitMode submit_mode() {
 inline bool check_acl_error_enabled() {
   static const bool enabled = []() {
     const char *env = std::getenv("MOJO_NATIVE_CHECK_ACL_ERROR");
-    return env != nullptr && env[0] == '1' && env[1] == '\0';
+    if (env == nullptr || env[0] == '\0') {
+      return true;
+    }
+    return !(env[0] == '0' && env[1] == '\0');
   }();
   return enabled;
 }
@@ -129,16 +141,68 @@ inline void ensure_acl_device(c10::DeviceIndex device_index) {
   }
 }
 
-inline void maybe_check_acl_error(const char *name) {
+inline aclError peek_acl_error_if_enabled() {
   if (!check_acl_error_enabled()) {
-    return;
+    return ACL_ERROR_NONE;
   }
   // Read-only peek so we never mutate or clear ACL_THREAD's thread-local error
   // state shared with aclnn / OpExecCache.
-  const aclError err = aclrtPeekAtLastError(aclrtLastErrLevel::ACL_RT_THREAD_LEVEL);
-  if (err != ACL_ERROR_NONE) {
-    CheckAcl(err, name);
+  return aclrtPeekAtLastError(aclrtLastErrLevel::ACL_RT_THREAD_LEVEL);
+}
+
+inline void maybe_check_acl_error(const char *name, aclError pre_err) {
+  if (!check_acl_error_enabled()) {
+    return;
   }
+  // Compare post-launch vs pre-launch peeked status so a pre-existing sticky
+  // error left by an upstream aclnn op is not misattributed to `name`.
+  const aclError post_err = aclrtPeekAtLastError(aclrtLastErrLevel::ACL_RT_THREAD_LEVEL);
+  if (post_err != ACL_ERROR_NONE && post_err != pre_err) {
+    CheckAcl(post_err, name);
+  }
+}
+
+template <class StorageHolder, class Launch>
+inline void submit_impl(
+    const char *name,
+    c10::DeviceIndex device_index,
+    StorageHolder storages,
+    Launch &&launch) {
+  using LaunchT = std::decay_t<Launch>;
+  struct Payload {
+    StorageHolder storages;
+    LaunchT launch;
+  };
+  const auto mode = submit_mode();
+  if (mode == SubmitMode::kSync) {
+    (void)c10_npu::getCurrentNPUStream(device_index).stream(true);
+    ensure_acl_device(device_index);
+    const aclError pre_err = peek_acl_error_if_enabled();
+    launch();
+    maybe_check_acl_error(name, pre_err);
+    return;
+  }
+
+  auto holder = std::make_shared<std::optional<Payload>>(
+      std::in_place, Payload{std::move(storages), std::forward<Launch>(launch)});
+  auto runner = [holder = std::move(holder), device_index, name]() -> int {
+    struct ResetGuard {
+      std::optional<Payload> *payload;
+      ~ResetGuard() { payload->reset(); }
+    } reset_guard{holder.get()};
+    ensure_acl_device(device_index);
+    const aclError pre_err = peek_acl_error_if_enabled();
+    (*holder)->launch();
+    maybe_check_acl_error(name, pre_err);
+    return ACL_SUCCESS;
+  };
+
+  if (mode == SubmitMode::kCustomHandler) {
+    at_npu::native::OpCommand cmd;
+    cmd.Name(name).SetCustomHandler(std::move(runner)).Run();
+    return;
+  }
+  at_npu::native::OpCommand::RunOpApiV2(name, std::move(runner));
 }
 
 }  // namespace detail
@@ -159,46 +223,26 @@ inline void maybe_check_acl_error(const char *name) {
 //      and zero recordStream overhead).
 //   5. Hot-path <<<>>> wrappers must not call aclrtGetLastError(ACL_RT_THREAD_LEVEL),
 //      which mutates ACL_THREAD TLS error state shared with aclnn / OpExecCache.
-//      Use MOJO_NATIVE_CHECK_ACL_ERROR=1 for read-only aclrtPeekAtLastError checks.
+//      submit() performs read-only pre/post-launch aclrtPeekAtLastError checks by
+//      default (set MOJO_NATIVE_CHECK_ACL_ERROR=0 to disable).
 template <class Launch>
 inline void submit(
     const char *name,
     c10::DeviceIndex device_index,
     StorageList storages,
     Launch &&launch) {
-  using LaunchT = std::decay_t<Launch>;
-  struct Payload {
-    StorageList storages;
-    LaunchT launch;
-  };
-  const auto mode = detail::submit_mode();
-  if (mode == detail::SubmitMode::kSync) {
-    (void)c10_npu::getCurrentNPUStream(device_index).stream(true);
-    detail::ensure_acl_device(device_index);
-    launch();
-    detail::maybe_check_acl_error(name);
-    return;
-  }
+  detail::submit_impl(name, device_index, std::move(storages), std::forward<Launch>(launch));
+}
 
-  auto holder = std::make_shared<std::optional<Payload>>(
-      std::in_place, Payload{std::move(storages), std::forward<Launch>(launch)});
-  auto runner = [holder = std::move(holder), device_index, name]() -> int {
-    struct ResetGuard {
-      std::optional<Payload> *payload;
-      ~ResetGuard() { payload->reset(); }
-    } reset_guard{holder.get()};
-    detail::ensure_acl_device(device_index);
-    (*holder)->launch();
-    detail::maybe_check_acl_error(name);
-    return ACL_SUCCESS;
-  };
-
-  if (mode == detail::SubmitMode::kCustomHandler) {
-    at_npu::native::OpCommand cmd;
-    cmd.Name(name).SetCustomHandler(std::move(runner)).Run();
-    return;
-  }
-  at_npu::native::OpCommand::RunOpApiV2(name, std::move(runner));
+// Overload for multi-launch loops (e.g. per-head / per-chunk) sharing one
+// immutable StorageList without copying per-tensor Storage refcounts each turn.
+template <class Launch>
+inline void submit(
+    const char *name,
+    c10::DeviceIndex device_index,
+    SharedStorageList storages,
+    Launch &&launch) {
+  detail::submit_impl(name, device_index, std::move(storages), std::forward<Launch>(launch));
 }
 
 // Callers validate that cumulative lengths are contiguous int32 tensors.

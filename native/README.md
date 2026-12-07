@@ -47,9 +47,11 @@ and A5:
    - Hot-path `<<<...>>>` launch wrappers must **not** call
      `aclrtGetLastError(aclrtLastErrLevel::ACL_RT_THREAD_LEVEL)`. That call
      clears and mutates `ACL_THREAD`'s thread-local error state shared with
-     `aclnn` / `OpExecCache`. Use the centralized opt-in diagnostic
-     `MOJO_NATIVE_CHECK_ACL_ERROR=1` inside `mojo::native::submit`, which
-     uses read-only `aclrtPeekAtLastError(ACL_RT_THREAD_LEVEL)`.
+     `aclnn` / `OpExecCache`. Instead, `mojo::native::submit` compares
+     read-only `aclrtPeekAtLastError(ACL_RT_THREAD_LEVEL)` before and after
+     `launch()` by default (set `MOJO_NATIVE_CHECK_ACL_ERROR=0` to disable)
+     so host-side launch errors are caught without misattributing
+     pre-existing sticky upstream errors.
 2. **Registration and GIL safety (`TORCH_LIBRARY_IMPL`)**:
    - Register compute operators and any planner/helper that allocates or copies
      NPU tensors via Python `define` / `register_lazy` and C++
@@ -86,15 +88,19 @@ and A5:
    - Keep each `submit()` callback bounded to a single kernel (or small fixed
      launch pair); split per-head, per-chunk, or multi-stage loops outside
      `submit()` so `ACL_THREAD` does not burst-launch large kernel sequences in
-     one callback.
+     one callback. When multiple loop iterations share the same buffer set,
+     wrap the storage list once with `share_storages(...)`
+     (`mojo::native::SharedStorageList`) to avoid copying per-tensor
+     `c10::Storage` refcounts on every iteration.
    - Omit unconditional `NPUCachingAllocator::recordStream` on single-stream
      compute operators so freed blocks can be reused immediately on the same
      stream. Cross-stream or communication operators manage their own stream
      synchronization and are outside this single-stream compute rule.
    - Diagnostic environment toggles centralized in `native/src/common/npu.h`:
      `MOJO_NATIVE_SUBMIT_MODE=custom_handler|sync` (default `RunOpApiV2`) and
-     `MOJO_NATIVE_CHECK_ACL_ERROR=1` (read-only `aclrtPeekAtLastError` check
-     after launch).
+     `MOJO_NATIVE_CHECK_ACL_ERROR=0|1` (default `1`; read-only pre/post-launch
+     `aclrtPeekAtLastError` diff check so sticky upstream errors are not
+     misattributed).
 4. **Process-wide C++ caches and teardown safety**:
    - Do not store NPU `at::Tensor` objects directly inside global or
      function-local `static` containers whose destructors run during C++ static

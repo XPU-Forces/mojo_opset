@@ -27,7 +27,7 @@ native/
 
 1. **编译与启动（ASC CMake + `<<<...>>>`）**：
    - 统一通过 **mojo_native_asc_library**（**.asc** 源码）和 **`<<<...>>>`** 方式编译与启动核函数，不再新增旧式 **ascendc_library** 目标或分散手写的 **bisheng** 脚本。
-   - 热路径上的 **`<<<...>>>`** 启动包装函数**禁止**调用 **aclrtGetLastError(aclrtLastErrLevel::ACL_RT_THREAD_LEVEL)**：该接口会读取并清空 `ACL_THREAD` 上与 `aclnn` / `OpExecCache` 共享的线程局部错误状态。需要启动期错误诊断时，统一使用 **mojo::native::submit** 内置的 **MOJO_NATIVE_CHECK_ACL_ERROR=1**（只读 **aclrtPeekAtLastError(ACL_RT_THREAD_LEVEL)**）。
+   - 热路径上的 **`<<<...>>>`** 启动包装函数**禁止**调用 **aclrtGetLastError(aclrtLastErrLevel::ACL_RT_THREAD_LEVEL)**：该接口会读取并清空 `ACL_THREAD` 上与 `aclnn` / `OpExecCache` 共享的线程局部错误状态。**mojo::native::submit** 默认开启基于只读 **aclrtPeekAtLastError(ACL_RT_THREAD_LEVEL)** 的启动前后对比检查（可通过 **MOJO_NATIVE_CHECK_ACL_ERROR=0** 显式关闭），仅报告本次启动新增的错误，不误归因上游遗留的 sticky 错误。
 2. **注册与 GIL 安全（TORCH_LIBRARY_IMPL）**：
    - 所有计算算子以及涉及 NPU 显存分配/拷贝的规划器，必须通过 Python 侧 **define** / **register_lazy** 与 C++ 侧 **TORCH_LIBRARY_IMPL**（**PrivateUse1** 或 **CPU**）注册；通过 **torch.ops** 进入 C++ 实现时 PyTorch 会自动释放 GIL。
    - 禁止通过 **PYBIND11_MODULE** 的 **m.def** 为计算算子或触碰 NPU 分配器/任务队列的函数新增未释放 GIL 的入口；仅纯只读元数据查询例外，自定义有状态绑定中的阻塞或同步方法须显式加 **py::gil_scoped_release**。
@@ -35,9 +35,9 @@ native/
    - 全仓 A2 与 A5 单流计算算子统一调用 **native/src/common/npu.h** 中唯一的规范接口 **mojo::native::submit(name, device_index, storages, launch)**（默认经 **OpCommand::RunOpApiV2** 异步入队）。必须在提交线程通过 **c10_npu::getCurrentNPUStream(device_index).stream(false)** 获取原始 **aclrtStream**；禁止用 **stream(true)** 强制排空队列引入同步气泡，也禁止跳过任务队列在主线程直发核函数。
    - 必须在提交线程入队前提取全部 **data_ptr()** 裸指针，防止 FSDP 调用 **untyped_storage().resize_(0)** 在后台线程执行前将复用存储的指针置空（触发 AICore 507015）。
    - 所有参与计算的缓冲区生命周期（输入、输出、内部 **.contiguous()** / **.to(...)** 临时张量及 workspace）必须**仅**通过 **mojo::native::StorageList**（使用 **retain_storages** / **append_storage**）按值持有 **c10::Storage** 句柄，**launch** 回调内仅捕获纯 POD / 主机侧标量元数据与 **aclrtStream**，**严禁在回调中捕获 at::Tensor**。**mojo::native::submit** 在 `ACL_THREAD` 上按线程/设备懒绑定 **aclrtSetDevice**，并在 `<<<...>>>` 返回后通过 RAII 在 `ACL_THREAD` 立即确定性释放 **StorageList** 与 **launch**：由于 **c10::Storage** 为纯 C++ 对象（不含 **TensorImpl** / **AutogradMeta** / **PyObjectSlot**），在 `ACL_THREAD` 立即释放既零 GIL 死锁风险、又不积压 `release_thread`，释放后的显存块可立即回到同流 freelist。
-   - 单次 **submit()** 回调仅允许发射单个核函数（或固定极小数量配对核函数）；按 head、按 chunk 或多阶段循环必须拆到 **submit()** 外部，避免单个任务队列回调内突发连续 launch 大量核函数。
+   - 单次 **submit()** 回调仅允许发射单个核函数（或固定极小数量配对核函数）；按 head、按 chunk 或多阶段循环必须拆到 **submit()** 外部，避免单个任务队列回调内突发连续 launch 大量核函数。多次循环共享同一组缓冲区时，使用 **share_storages(...)**（**mojo::native::SharedStorageList**）共享一份不可变存储列表，避免每次迭代重复拷贝并增减逐张量的 **c10::Storage** 引用计数。
    - 单流计算算子禁止无条件调用 **NPUCachingAllocator::recordStream**，使释放后的显存块可在同一条流上立即原地复用。跨流或通信类算子自行维护流同步，不适用该单流计算算子约定。
-   - 统一诊断环境变量由 **native/src/common/npu.h** 集中提供：**MOJO_NATIVE_SUBMIT_MODE=custom_handler|sync**（默认 **RunOpApiV2**）与 **MOJO_NATIVE_CHECK_ACL_ERROR=1**（启动后只读 **aclrtPeekAtLastError** 检查）。
+   - 统一诊断环境变量由 **native/src/common/npu.h** 集中提供：**MOJO_NATIVE_SUBMIT_MODE=custom_handler|sync**（默认 **RunOpApiV2**）与 **MOJO_NATIVE_CHECK_ACL_ERROR=0|1**（默认 **1**，启动前后只读 **aclrtPeekAtLastError** 对比检查）。
 4. **C++ 进程级缓存与退出期析构安全**：
    - 禁止在全局或函数局部 **static** 容器中直接持有 NPU **at::Tensor**，避免进程退出时在 **torch_npu** / ACL 运行时 teardown 之后触发静态析构崩溃。如确需进程级缓存，应限制缓存容量（如 LRU）并采用堆分配避免静态析构，或仅缓存纯主机侧元数据。
 5. **回归测试与 CI 选例**：

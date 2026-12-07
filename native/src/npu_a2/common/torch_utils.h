@@ -31,8 +31,10 @@ inline void tensor(const at::Tensor &value, const char *name) {
   TORCH_CHECK(value.defined() && is_npu(value), name, " must be an NPU tensor");
   TORCH_CHECK(value.is_contiguous(), name, " must be contiguous");
 }
+using mojo::native::SharedStorageList;
 using mojo::native::StorageList;
 using mojo::native::append_storage;
 using mojo::native::retain_storages;
+using mojo::native::share_storages;
 using mojo::native::submit;
 } // namespace mojo::native::a2
