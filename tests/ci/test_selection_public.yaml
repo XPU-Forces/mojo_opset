@@ -2476,6 +2476,48 @@ operators:
             - tests/performance/modules/test_paged_attention.py
           950/performance:
             - tests/performance/modules/test_paged_attention.py
+  prepare_indexer_indices:
+    rules:
+      - paths:
+          - mojo_opset/functions/prepare_indexer_indices.py
+          - mojo_opset/kernels/torch/prepare_indexer_indices.py
+        jobs:
+          910b/performance:
+            - tests/performance/functions/test_prepare_indexer_indices.py
+          910b/triton:
+            - tests/functions/test_prepare_indexer_indices.py
+          950/performance:
+            - tests/performance/functions/test_prepare_indexer_indices.py
+          950/triton:
+            - tests/functions/test_prepare_indexer_indices.py
+      - paths:
+          - mojo_opset/kernels/npu_a2_triton/prepare_indexer_indices.py
+        jobs:
+          910b/performance:
+            - tests/performance/functions/test_prepare_indexer_indices.py
+          910b/triton:
+            - tests/functions/test_prepare_indexer_indices.py
+      - paths:
+          - mojo_opset/kernels/npu_a5_triton/prepare_indexer_indices.py
+        jobs:
+          950/performance:
+            - tests/performance/functions/test_prepare_indexer_indices.py
+          950/triton:
+            - tests/functions/test_prepare_indexer_indices.py
+      - paths:
+          - tests/functions/test_prepare_indexer_indices.py
+        jobs:
+          910b/triton:
+            - tests/functions/test_prepare_indexer_indices.py
+          950/triton:
+            - tests/functions/test_prepare_indexer_indices.py
+      - paths:
+          - tests/performance/functions/test_prepare_indexer_indices.py
+        jobs:
+          910b/performance:
+            - tests/performance/functions/test_prepare_indexer_indices.py
+          950/performance:
+            - tests/performance/functions/test_prepare_indexer_indices.py
   quant_batch_gemm_reduce_sum:
     rules:
       - paths:
