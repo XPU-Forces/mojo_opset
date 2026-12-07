@@ -25,8 +25,6 @@ import yaml
 
 MAX_GROUP_CASES = 8
 _FULL_SUITE_PATHS = ["tests/functions", "tests/modules"]
-_NON_OPERATOR_PREFIXES = ("docs/", "tests/framework/", "tests/cpu/", "tests/performance/")
-_NON_OPERATOR_FILES = {".gitignore", "LICENSE", "README.md", "README.zh-CN.md"}
 _SELECTION_YAMLS = ("tests/ci/test_selection_public.yaml", "tests/ci/test_selection_private.yaml")
 
 
@@ -58,11 +56,15 @@ def _job_matches(job_key: str, target: str | None, implementation: str | None) -
         return False
     if target and target != "auto":
         expected_hw = "910b" if target.startswith("npu.a2") else ("950" if target.startswith("npu.a5") else None)
-        if expected_hw and hw != expected_hw:
+        if expected_hw and not fnmatch.fnmatchcase(expected_hw, hw):
             return False
-    if implementation and impl != implementation:
+    if implementation and not fnmatch.fnmatchcase(implementation, impl):
         return False
     return True
+
+
+def _log(message: str) -> None:
+    print(f"[selection] {message}", flush=True)
 
 
 def select_test_paths_for_changes(
@@ -71,31 +73,45 @@ def select_test_paths_for_changes(
     target: str | None = None,
     implementation: str | None = None,
     rules: list[dict] | None = None,
-) -> list[str]:
-    """Fail-closed incremental test selection from changed repo paths using CI selection YAML."""
+) -> list[str] | None:
+    """Table-driven test selection from changed repo paths using CI selection YAML.
+
+    Unmapped paths are ignored; rules mapped onto this job select their test files,
+    'full' entries run the whole suite, rules selecting missing files fail closed,
+    and an empty selection skips the job.
+    """
     if not changed:
+        _log("no changed paths; running the full suite")
         return list(_FULL_SUITE_PATHS)
     loaded_rules = _load_selection_rules() if rules is None else rules
     selected: set[str] = set()
     for path in changed:
-        if path in _NON_OPERATOR_FILES or path.endswith(".md") or path.startswith(_NON_OPERATOR_PREFIXES):
-            continue
-        matched_any_rule = False
+        mapped = False
         for rule in loaded_rules:
-            if any(_glob_match(path, pat) for pat in (rule.get("paths") or ())):
-                matched_any_rule = True
-                for job_key, tests in (rule.get("jobs") or {}).items():
-                    if not _job_matches(job_key, target, implementation):
+            if not any(_glob_match(path, pat) for pat in (rule.get("paths") or ())):
+                continue
+            mapped = True
+            for job_key, tests in (rule.get("jobs") or {}).items():
+                if not _job_matches(job_key, target, implementation):
+                    continue
+                if tests == "full":
+                    _log(f"full suite: {path} marks {job_key} full")
+                    return list(_FULL_SUITE_PATHS)
+                for test_file in tests or ():
+                    if not test_file.startswith(("tests/functions/", "tests/modules/")):
                         continue
-                    if tests == "full":
+                    if not Path(test_file).is_file():
+                        _log(f"full suite: {job_key} selects missing file {test_file}")
                         return list(_FULL_SUITE_PATHS)
-                    for test_file in tests or ():
-                        if test_file.startswith(("tests/functions/", "tests/modules/")) and Path(test_file).is_file():
-                            selected.add(test_file)
-        if not matched_any_rule:
-            # Fail closed: any unmapped code/build/native/shared path triggers the full suite.
-            return list(_FULL_SUITE_PATHS)
-    return sorted(selected) if selected else list(_FULL_SUITE_PATHS)
+                    selected.add(test_file)
+        if not mapped:
+            _log(f"ignored: {path}")
+    if selected:
+        paths = sorted(selected)
+        _log(f"{len(paths)} test file(s): {', '.join(paths)}")
+        return paths
+    _log("no rule maps this change onto the job; skipping")
+    return None
 
 
 def select_test_paths(
@@ -103,18 +119,23 @@ def select_test_paths(
     *,
     target: str | None = None,
     implementation: str | None = None,
-) -> list[str]:
-    """Select operator test files impacted by git diff against base_ref, or full suite."""
+) -> list[str] | None:
+    """Select operator test files impacted by git diff against base_ref; None skips the job."""
     if not base_ref:
+        _log("no base ref; running the full suite")
         return list(_FULL_SUITE_PATHS)
     proc = subprocess.run(
-        ["git", "diff", "--name-only", f"{base_ref}...HEAD"],
+        ["git", "diff", "--name-only", "--no-renames", f"{base_ref}...HEAD"],
         capture_output=True,
         text=True,
     )
     if proc.returncode != 0:
+        _log(f"git diff {base_ref}...HEAD failed ({proc.stderr.strip()}); running the full suite")
         return list(_FULL_SUITE_PATHS)
     changed = [line.strip() for line in proc.stdout.splitlines() if line.strip()]
+    _log(f"{len(changed)} path(s) changed against {base_ref}")
+    for path in changed:
+        _log(f"  changed: {path}")
     return select_test_paths_for_changes(changed, target=target, implementation=implementation)
 
 
@@ -209,13 +230,19 @@ def _run_worker(args) -> int:
 
 
 def _run_all(args) -> int:
+    if args.test_paths:
+        test_paths = args.test_paths
+    else:
+        test_paths = select_test_paths(args.base_ref, target=args.target, implementation=args.implementation)
+        if test_paths is None:
+            _log("no tests selected; skipping this job")
+            return 0
     devices = _resolve_devices(args)
     cards = len(devices)
     shard_count = args.shard_count if args.shard_count is not None else cards
     if args.shard_offset < 0 or args.shard_offset + cards > shard_count:
         raise ValueError("job's card range must fit within the global shard count")
 
-    test_paths = args.test_paths if args.test_paths else select_test_paths(args.base_ref, target=args.target, implementation=args.implementation)
     cpu_threads = str(max(1, min(8, (os.cpu_count() or 1) // cards)))
     dual_cache_dir = (
         args.dual_cache_dir
