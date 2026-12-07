@@ -79,12 +79,17 @@ and A5:
      metadata (including `aclrtStream`) in `launch`. **Never capture
      `at::Tensor` inside `launch`**: `mojo::native::submit` binds the device
      context on `ACL_THREAD` (`aclrtSetDevice` once per thread/device switch)
-     and releases `StorageList` + `launch` deterministically on `ACL_THREAD`
-     via RAII immediately after `<<<...>>>` returns. Because `c10::Storage` is
-     pure C++ (no `TensorImpl`, `AutogradMeta`, or `PyObjectSlot`), immediate
-     `ACL_THREAD` release is GIL-free, avoids `release_thread` backlog, and
-     returns freed blocks to the same-stream freelist immediately without
-     waiting for `ReleaseQueue`.
+     and, under default `OpCommand::RunOpApiV2`, does not destroy `StorageList`
+     inside `execF` on `ACL_THREAD` before the main task-queue `read_idx`
+     advances. Instead, `torch_npu`'s `releaseF` immediately swaps the completed
+     functor out of the 4096-entry main queue into `ReleaseQueue` and destroys
+     `StorageList` on `release_thread` after `read_idx` advances. Because
+     `c10::Storage` is pure C++ (no `TensorImpl`, `AutogradMeta`, or
+     `PyObjectSlot`), `release_thread` destruction is GIL-free, returns freed
+     blocks to the same-stream freelist within microseconds, and prevents
+     `ACL_THREAD` self-deadlock when releasing the last storage reference
+     enqueues `record_stream` events onto a full task queue or synchronizes the
+     device under `PYTORCH_NO_NPU_MEMORY_CACHING=1`.
    - Keep each `submit()` callback bounded to a single kernel (or small fixed
      launch pair); split per-head, per-chunk, or multi-stage loops outside
      `submit()` so `ACL_THREAD` does not burst-launch large kernel sequences in

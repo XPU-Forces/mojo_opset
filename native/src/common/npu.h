@@ -171,7 +171,7 @@ inline void submit_impl(
   using LaunchT = std::decay_t<Launch>;
   struct Payload {
     StorageHolder storages;
-    LaunchT launch;
+    mutable LaunchT launch;
   };
   const auto mode = submit_mode();
   if (mode == SubmitMode::kSync) {
@@ -183,26 +183,34 @@ inline void submit_impl(
     return;
   }
 
-  auto holder = std::make_shared<std::optional<Payload>>(
-      std::in_place, Payload{std::move(storages), std::forward<Launch>(launch)});
-  auto runner = [holder = std::move(holder), device_index, name]() -> int {
-    struct ResetGuard {
-      std::optional<Payload> *payload;
-      ~ResetGuard() { payload->reset(); }
-    } reset_guard{holder.get()};
-    ensure_acl_device(device_index);
-    const aclError pre_err = peek_acl_error_if_enabled();
-    (*holder)->launch();
-    maybe_check_acl_error(name, pre_err);
-    return ACL_SUCCESS;
-  };
-
   if (mode == SubmitMode::kCustomHandler) {
+    auto holder = std::make_shared<std::optional<Payload>>(
+        std::in_place, Payload{std::move(storages), std::forward<Launch>(launch)});
+    auto runner = [holder = std::move(holder), device_index, name]() -> int {
+      struct ResetGuard {
+        std::optional<Payload> *payload;
+        ~ResetGuard() { payload->reset(); }
+      } reset_guard{holder.get()};
+      ensure_acl_device(device_index);
+      const aclError pre_err = peek_acl_error_if_enabled();
+      (*holder)->launch();
+      maybe_check_acl_error(name, pre_err);
+      return ACL_SUCCESS;
+    };
     at_npu::native::OpCommand cmd;
     cmd.Name(name).SetCustomHandler(std::move(runner)).Run();
     return;
   }
-  at_npu::native::OpCommand::RunOpApiV2(name, std::move(runner));
+
+  Payload payload{std::move(storages), std::forward<Launch>(launch)};
+  at_npu::native::OpCommand::RunOpApiV2(
+      name, [payload = std::move(payload), device_index, name]() -> int {
+        ensure_acl_device(device_index);
+        const aclError pre_err = peek_acl_error_if_enabled();
+        payload.launch();
+        maybe_check_acl_error(name, pre_err);
+        return ACL_SUCCESS;
+      });
 }
 
 }  // namespace detail
@@ -217,10 +225,16 @@ inline void submit_impl(
 //      NEVER capture at::Tensor objects inside `launch`.
 //   3. Keep `launch` bounded to a single kernel (or small fixed launch pair);
 //      split per-head / per-chunk loops outside submit().
-//   4. `storages` and `launch` are released deterministically on ACL_THREAD via
-//      RAII immediately after kernel launch returns (returning storage blocks to
-//      the same-stream freelist before release_thread runs, with zero GIL risk
-//      and zero recordStream overhead).
+//   4. Under default `OpCommand::RunOpApiV2`, do not destroy `storages` inside
+//      `execF` on ACL_THREAD before the main task-queue read_idx advances.
+//      torch_npu's `releaseF` immediately swaps the completed functor out of the
+//      4096-entry main queue into `ReleaseQueue` and destroys `storages` on
+//      `release_thread` after `read_idx` advances. Because `c10::Storage` is
+//      pure C++, `release_thread` destruction is GIL-free, returns freed
+//      blocks to the same-stream freelist within microseconds, and prevents
+//      ACL_THREAD self-deadlock when freeing the last storage reference
+//      enqueues `record_stream` events onto a full queue or synchronizes the
+//      device under `PYTORCH_NO_NPU_MEMORY_CACHING=1`.
 //   5. Hot-path <<<>>> wrappers must not call aclrtGetLastError(ACL_RT_THREAD_LEVEL),
 //      which mutates ACL_THREAD TLS error state shared with aclnn / OpExecCache.
 //      submit() performs read-only pre/post-launch aclrtPeekAtLastError checks by
