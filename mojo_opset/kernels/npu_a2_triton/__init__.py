@@ -20,6 +20,7 @@ OPS = {
     "store_lowrank": "store_lowrank",
     "store_paged_kv_cache": "kv_cache",
     "rope_infer": "rope",
+    "rope_quant_insert": "rope_quant_insert",
     "vision_rope_2d_infer": "vision_rope",
     "paged_decode_gqa_infer": "flash_attention",
     "paged_prefill_gqa_infer": "flash_attention",
