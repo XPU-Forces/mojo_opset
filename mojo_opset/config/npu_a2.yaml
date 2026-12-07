@@ -23,6 +23,7 @@ npu.a2:
   lightning_indexer: triton
   mhc_post: triton
   moe_dynamic_quant: triton
+  moe_router_topk: triton
   multimodal_rope_infer: triton
   n_gram_decode: triton
   n_gram_prefill: triton
