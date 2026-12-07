@@ -67,3 +67,4 @@ supported shapes, dtypes and options.
 | `varlen_fa_infer` | native | — |
 | `vision_rope_2d_infer` | triton, torch_npu | triton, torch_npu |
 | `vision_rope_cos_sin_2d` | triton | triton |
+| `write_hash_cache` | — | triton |
