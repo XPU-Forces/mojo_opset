@@ -2,7 +2,7 @@ import torch
 import triton
 import triton.language as tl
 
-from mojo_opset.kernels._npu_triton_utils import libentry
+from mojo_opset.kernels._npu_triton_utils import get_num_cores, libentry
 
 COL_BLOCK_SIZE = 8192
 
@@ -52,7 +52,7 @@ def kimi_rmsnorm_infer_impl(x: torch.Tensor, w: torch.Tensor, eps: float) -> tor
     if n_rows == 0:
         return y.reshape(shape)
 
-    num_programs = triton.runtime.driver.active.utils.get_device_properties("npu")["num_vectorcore"]
+    num_programs = get_num_cores()
     _kimi_rmsnorm_kernel[(min(num_programs, n_rows),)](
         x_2d, y, w, x_2d.stride(0), y.stride(0), n_rows, n_cols, eps,
         BLOCK_SIZE_M=1, BLOCK_SIZE_N=min(COL_BLOCK_SIZE, triton.next_power_of_2(n_cols)),
