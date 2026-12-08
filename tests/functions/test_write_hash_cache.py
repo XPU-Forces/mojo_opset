@@ -59,6 +59,7 @@ def _build_replay_case(query_len, strided_slots, large_hashes, device):
 
 
 @pytest.mark.api("functions.write_hash_cache")
+@pytest.mark.accuracy
 @pytest.mark.bitwise
 @pytest.mark.parametrize("query_len", [1, 17, 257])
 @pytest.mark.parametrize("strided_slots", [False, True])
@@ -112,6 +113,7 @@ def test_write_hash_cache_replay_matches_reference(accuracy_backend, query_len, 
 
 
 @pytest.mark.api("functions.write_hash_cache")
+@pytest.mark.accuracy
 @pytest.mark.bitwise
 def test_write_hash_cache_scalar_golden(accuracy_backend):
     """The vectorized device kernel must agree with the per-row oracle."""
@@ -137,6 +139,7 @@ def test_write_hash_cache_scalar_golden(accuracy_backend):
 
 
 @pytest.mark.api("functions.write_hash_cache")
+@pytest.mark.accuracy
 @pytest.mark.bitwise
 def test_write_hash_cache_empty_input_is_noop(accuracy_backend):
     """num_tokens == 0 launches nothing and leaves history untouched."""
@@ -155,6 +158,7 @@ def test_write_hash_cache_empty_input_is_noop(accuracy_backend):
 
 
 @pytest.mark.api("functions.write_hash_cache")
+@pytest.mark.accuracy
 @pytest.mark.bitwise
 @pytest.mark.parametrize("seed", list(range(20)))
 def test_write_hash_cache_fuzz(accuracy_backend, seed):

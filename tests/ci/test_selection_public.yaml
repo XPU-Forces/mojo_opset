@@ -4604,3 +4604,30 @@ operators:
             - tests/modules/test_rope_cos_sin.py
           950/triton:
             - tests/modules/test_rope_cos_sin.py
+  write_hash_cache:
+    rules:
+      - paths:
+          - mojo_opset/functions/write_hash_cache.py
+          - mojo_opset/kernels/torch/write_hash_cache.py
+        jobs:
+          950/performance:
+            - tests/performance/functions/test_write_hash_cache.py
+          950/triton:
+            - tests/functions/test_write_hash_cache.py
+      - paths:
+          - mojo_opset/kernels/npu_a5_triton/write_hash_cache.py
+        jobs:
+          950/performance:
+            - tests/performance/functions/test_write_hash_cache.py
+          950/triton:
+            - tests/functions/test_write_hash_cache.py
+      - paths:
+          - tests/functions/test_write_hash_cache.py
+        jobs:
+          950/triton:
+            - tests/functions/test_write_hash_cache.py
+      - paths:
+          - tests/performance/functions/test_write_hash_cache.py
+        jobs:
+          950/performance:
+            - tests/performance/functions/test_write_hash_cache.py
