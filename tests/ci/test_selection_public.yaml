@@ -940,6 +940,33 @@ operators:
         jobs:
           950/performance:
             - tests/performance/functions/test_dense_gemm.py
+  glm5_next_lightning_indexer:
+    rules:
+      - paths:
+          - mojo_opset/functions/glm5_next_lightning_indexer.py
+          - mojo_opset/kernels/torch/glm5_next_lightning_indexer.py
+        jobs:
+          950/performance:
+            - tests/performance/functions/test_glm5_next_lightning_indexer.py
+          950/triton:
+            - tests/functions/test_glm5_next_lightning_indexer.py
+      - paths:
+          - mojo_opset/kernels/npu_a5_triton/glm5_next_lightning_indexer.py
+        jobs:
+          950/performance:
+            - tests/performance/functions/test_glm5_next_lightning_indexer.py
+          950/triton:
+            - tests/functions/test_glm5_next_lightning_indexer.py
+      - paths:
+          - tests/functions/test_glm5_next_lightning_indexer.py
+        jobs:
+          950/triton:
+            - tests/functions/test_glm5_next_lightning_indexer.py
+      - paths:
+          - tests/performance/functions/test_glm5_next_lightning_indexer.py
+        jobs:
+          950/performance:
+            - tests/performance/functions/test_glm5_next_lightning_indexer.py
   group_gemm:
     rules:
       - paths:

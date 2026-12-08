@@ -22,6 +22,7 @@ supported shapes, dtypes and options.
 | `flex_attention_v2_bwd` | triton | triton |
 | `gelu` | triton, torch_npu | triton, torch_npu |
 | `gemm`, `mxfp8_dequant_gemm`, `mxfp4_gemm` | — | native |
+| `glm5_next_lightning_indexer` | — | triton |
 | `group_gemm` | triton, torch_npu, native | triton, torch_npu |
 | `group_rms_norm_infer` | triton, torch_npu | triton, torch_npu |
 | `hc_collapse` | triton | triton |
