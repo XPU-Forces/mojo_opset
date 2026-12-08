@@ -27,6 +27,7 @@ supported shapes, dtypes and options.
 | `hc_collapse` | triton | triton |
 | `indexer` | triton components | triton components |
 | `join_prob_reject_sampling` | triton | triton |
+| `kpool_decode_update_and_maybe_write_cache_batched` | triton | triton |
 | `layer_norm_infer` | triton | triton |
 | `layer_norm_quant` | torch_npu | torch_npu |
 | `lightning_indexer` | triton | triton |
