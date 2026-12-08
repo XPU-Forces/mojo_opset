@@ -19,6 +19,7 @@ npu.a5:
   group_rms_norm_infer: triton
   hc_collapse: triton
   join_prob_reject_sampling: triton
+  kpool_decode_update_and_maybe_write_cache_batched: triton
   layer_norm_infer: triton
   layer_norm_quant: torch_npu
   lightning_indexer: triton
