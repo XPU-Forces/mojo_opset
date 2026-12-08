@@ -36,6 +36,7 @@ from .indexer import indexer
 from .indexer import lightning_indexer
 from .layernorm_gated import layer_norm_gated
 from .indexer_k_norm_rope_store import indexer_k_norm_rope_store
+from .kpool_decode_update_and_maybe_write_cache_batched import kpool_decode_update_and_maybe_write_cache_batched
 from .kv_cache import store_paged_kv_cache
 from .mhc_post import mhc_post
 from .moe_finalize_routing import moe_finalize_routing
@@ -115,6 +116,7 @@ __all__ = [
     "indexer",
     "indexer_k_norm_rope_store",
     "join_prob_reject_sampling",
+    "kpool_decode_update_and_maybe_write_cache_batched",
     "layer_norm_gated",
     "layer_norm_infer",
     "layer_norm_quant",
