@@ -154,8 +154,10 @@ def test_rms_norm_gated_bias_residual_bitwise(accuracy_backend):
 
 
 # ---------------------------------------------------------------------------
-# Independent CPU fp64 oracle: validates the `torch` reference itself, so a bug
-# shared by the reference and the accelerator cannot pass unnoticed.
+# Tier 1 dual reference: the accelerator must match both the CPU torch baseline
+# and an independent +1-tier CPU golden. The torch backward is additionally
+# checked against a CPU fp64 oracle, so a bug shared by the reference and the
+# accelerator cannot pass unnoticed.
 # ---------------------------------------------------------------------------
 
 
@@ -163,7 +165,7 @@ def test_rms_norm_gated_bias_residual_bitwise(accuracy_backend):
 @pytest.mark.accuracy
 @pytest.mark.parametrize("activation", ["silu", "sigmoid"])
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16, torch.float16])
-def test_rms_norm_gated_reference_matches_cpu_fp64(accuracy_backend, activation, dtype):
+def test_rms_norm_gated_dual_reference(accuracy_backend, activation, dtype):
     implementation, _, device = accuracy_backend
     T, D, eps = 37, 129, 1e-6
     x = torch.randn(T, D, device=device, dtype=dtype, requires_grad=True)
@@ -172,27 +174,24 @@ def test_rms_norm_gated_reference_matches_cpu_fp64(accuracy_backend, activation,
     bias = torch.randn(D, device=device, dtype=dtype, requires_grad=True)
     residual = torch.randn(T, D, device=device, dtype=dtype, requires_grad=True)
 
-    # Tier 1 dual reference: the accelerator output must match both the CPU torch
-    # implementation and the independent CPU fp64 oracle (forward only).
-    accelerator = functions.rms_norm_gated(
-        x,
-        g,
-        weight=weight,
-        bias=bias,
-        activation=activation,
-        eps=eps,
-        residual=residual,
+    def run(x, g, weight, bias, residual, implementation):
+        return functions.rms_norm_gated(
+            x,
+            g,
+            weight=weight,
+            bias=bias,
+            activation=activation,
+            eps=eps,
+            residual=residual,
+            implementation=implementation,
+        )
+
+    check_dual_reference(
+        run,
+        (x, g, weight, bias, residual),
         implementation=implementation,
-    )
-    cpu_torch = functions.rms_norm_gated(
-        x.detach().cpu(),
-        g.detach().cpu(),
-        weight=weight.detach().cpu(),
-        bias=bias.detach().cpu(),
-        activation=activation,
-        eps=eps,
-        residual=residual.detach().cpu(),
-        implementation="torch",
+        tier=1,
+        backward=False,
     )
 
     xd, gd, wd, bd, rd = (
@@ -209,14 +208,6 @@ def test_rms_norm_gated_reference_matches_cpu_fp64(accuracy_backend, activation,
         gate = sigmoid
     expected = pre_gate * gate
     expected_grads = torch.autograd.grad(expected.sum(), (xd, gd, wd, bd, rd))
-
-    check_dual_reference(
-        accelerator,
-        cpu_torch.to(accelerator),
-        expected.to(accelerator),
-        dtype,
-        backward=False,
-    )
 
     # The torch reference's own backward must also match the fp64 oracle.
     actual = functions.rms_norm_gated(
