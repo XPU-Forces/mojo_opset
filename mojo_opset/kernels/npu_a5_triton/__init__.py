@@ -46,6 +46,7 @@ OPS = {
     "causal_conv1d": "convolution",
     "flash_attention": "swa",
     "flash_attention_infer": "swa",
+    "glm5_next_lightning_indexer": "glm5_next_lightning_indexer",
     "silu": "silu",
     "gelu": "gelu",
     "swiglu": "swiglu",
