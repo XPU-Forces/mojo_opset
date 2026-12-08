@@ -77,6 +77,37 @@ def assert_close(actual, expected, dtype=None, *, name="tensor", max_print=5, rt
         raise AssertionError("\n".join(details)) from None
 
 
+# Tier 1 is the strictest per-dtype budget: the accelerator must match both the
+# torch reference and an independent CPU reference within the same tolerance.
+TIER_TOLERANCES = {"tier1": TOLERANCES}
+
+
+def check_dual_reference(
+    actual,
+    torch_reference,
+    cpu_reference,
+    dtype=None,
+    *,
+    backward=False,
+    name="output",
+    tier="tier1",
+):
+    """Validate ``actual`` against a torch reference and an independent CPU reference.
+
+    ``backward=False`` compares forward outputs only. The two references must be
+    independent: ``torch_reference`` is the operator's torch implementation and
+    ``cpu_reference`` is a hand-written oracle (for example CPU fp64).
+    """
+    if tier not in TIER_TOLERANCES:
+        raise ValueError(f"Unsupported tolerance tier: {tier}")
+    if backward:
+        raise NotImplementedError("dual-reference backward comparison is not implemented")
+    dtype = actual.dtype if dtype is None else dtype
+    rtol, atol = TIER_TOLERANCES[tier].get(dtype, (0, 0))
+    assert_close(actual, torch_reference, dtype, rtol=rtol, atol=atol, name=f"{name} vs torch")
+    assert_close(actual, cpu_reference, dtype, rtol=rtol, atol=atol, name=f"{name} vs cpu")
+
+
 def check_forward_backward(function, inputs, *, implementation, gradient_scale=1.0, grad_tolerances=None, **kwargs):
     """Run candidate/reference forward and backward, then check outputs and gradients.
 
