@@ -1,0 +1,58 @@
+"""Ascend A5 Triton: mask ``[B, T]`` -> ``cu_seqlens[B + 1]``.
+
+Implements ``F.pad(lens.cumsum(0, dtype), (1, 0))`` with two kernels: the row-sum
+kernel from :mod:`prepare_lens_from_mask`, then a single-program prefix sum over
+the ``B`` lens. The scan is integer-exact; ``B`` is small for varlen attention
+masks, so one program is enough. ``BLOCK_B`` is autotuned per ``B``.
+"""
+
+from typing import Optional
+
+import torch
+import triton
+import triton.language as tl
+
+from .prepare_lens_from_mask import prepare_lens_from_mask_fwd
+
+_CU_CONFIGS = [
+    triton.Config({"BLOCK_B": block}, num_warps=4, num_stages=1)
+    for block in [8, 16, 32, 64, 128, 256, 512, 1024]
+]
+
+
+@triton.autotune(configs=_CU_CONFIGS, key=["B"])
+@triton.jit(do_not_specialize=["B"])
+def _cu_seqlens_kernel(
+    lens_ptr,   # *int32 [B]
+    cu_ptr,     # *dtype [B + 1]
+    B,
+    BLOCK_B: tl.constexpr,
+):
+    carry = tl.zeros([1], dtype=tl.int32)
+    for b0 in range(0, B, BLOCK_B):
+        offs = b0 + tl.arange(0, BLOCK_B)
+        keep = offs < B
+        v = tl.load(lens_ptr + offs, mask=keep, other=0).to(tl.int32)
+        cs = tl.cumsum(v, axis=0) + carry
+        tl.store(cu_ptr + 1 + offs, cs.to(cu_ptr.dtype.element_ty), mask=keep)
+        carry += tl.sum(v, axis=0)
+    tl.store(cu_ptr, 0)
+
+
+def prepare_cu_seqlens_from_mask_fwd(
+    mask: torch.Tensor,
+    dtype: Optional[torch.dtype] = torch.int32,
+) -> torch.Tensor:
+    """Return ``cu_seqlens[B + 1]`` with a leading zero."""
+    if dtype is None:
+        dtype = torch.int32
+    if dtype not in (torch.int32, torch.int64):
+        raise ValueError("triton path supports int32/int64 output only")
+
+    lens = prepare_lens_from_mask_fwd(mask).reshape(-1)
+    B = lens.numel()
+    cu = torch.empty(B + 1, device=mask.device, dtype=dtype)
+    if B == 0:
+        return cu.zero_()
+    _cu_seqlens_kernel[(1,)](lens, cu, B)
+    return cu
