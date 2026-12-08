@@ -4610,9 +4610,20 @@ operators:
           - mojo_opset/functions/write_hash_cache.py
           - mojo_opset/kernels/torch/write_hash_cache.py
         jobs:
+          910b/performance:
+            - tests/performance/functions/test_write_hash_cache.py
+          910b/triton:
+            - tests/functions/test_write_hash_cache.py
           950/performance:
             - tests/performance/functions/test_write_hash_cache.py
           950/triton:
+            - tests/functions/test_write_hash_cache.py
+      - paths:
+          - mojo_opset/kernels/npu_a2_triton/write_hash_cache.py
+        jobs:
+          910b/performance:
+            - tests/performance/functions/test_write_hash_cache.py
+          910b/triton:
             - tests/functions/test_write_hash_cache.py
       - paths:
           - mojo_opset/kernels/npu_a5_triton/write_hash_cache.py
@@ -4624,10 +4635,14 @@ operators:
       - paths:
           - tests/functions/test_write_hash_cache.py
         jobs:
+          910b/triton:
+            - tests/functions/test_write_hash_cache.py
           950/triton:
             - tests/functions/test_write_hash_cache.py
       - paths:
           - tests/performance/functions/test_write_hash_cache.py
         jobs:
+          910b/performance:
+            - tests/performance/functions/test_write_hash_cache.py
           950/performance:
             - tests/performance/functions/test_write_hash_cache.py
