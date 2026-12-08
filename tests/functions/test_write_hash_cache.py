@@ -29,6 +29,16 @@ def _scalar_reference(input_ids, token_map, dead_mask, slot_mapping, cache, dead
     return torch.tensor(cache_list, dtype=cache.dtype, device=cache.device)
 
 
+def _row_oracle(cache, input_ids, token_map, dead_mask, slot_mapping, dead_id=DEAD_ID):
+    """Per-row oracle on a device copy, for caches too large to ``tolist()``."""
+    expected = cache.clone()
+    token_map_list = token_map.tolist()
+    for token, slot, is_dead in zip(input_ids.tolist(), slot_mapping.tolist(), dead_mask.tolist()):
+        if slot >= 0:
+            expected[slot] = dead_id if is_dead else token_map_list[token]
+    return expected
+
+
 def _strided_view(values, stride, device):
     storage = torch.zeros(values.numel() * stride, dtype=values.dtype, device=device)
     view = storage[::stride]
@@ -204,3 +214,37 @@ def test_write_hash_cache_fuzz(accuracy_backend, seed):
     actual = torch.full((cache_size,), SENTINEL, dtype=torch.int32, device=device)
     functions.write_hash_cache(input_ids, token_map, dead_mask, slots, actual, implementation=implementation)
     assert_close(actual, expected, rtol=0, atol=0)
+
+
+@pytest.mark.api("functions.write_hash_cache")
+@pytest.mark.accuracy
+@pytest.mark.bitwise
+@pytest.mark.parametrize("cache_size", [2**24 - 1, 2**24, 2**24 + 4096], ids=["below_limit", "at_limit", "above_limit"])
+def test_write_hash_cache_large_cache_boundary(accuracy_backend, cache_size):
+    """Both sides of the 2**24 float32-exact limit must write bit-exactly.
+
+    Row masks are compared in float32 while the cache stays below 2**24; at or
+    above it the rounded compare would drop rows, so the int64 path takes over.
+    Slots adjacent to the limit pin the boundary itself.
+    """
+    implementation, _, device = accuracy_backend
+    torch.manual_seed(11)
+    num_tokens = 513
+    token_map = torch.randint(0, 200000, (1024,), dtype=torch.int32, device=device)
+    input_ids = torch.randint(0, 1024, (num_tokens,), dtype=torch.int64, device=device)
+    dead_mask = torch.rand(num_tokens, device=device) < 0.3
+    # Random slots stay far below the limit: a duplicate of a boundary slot
+    # would make the parallel write order-dependent.
+    slots = torch.randperm(8 * num_tokens, device=device)[:num_tokens]
+    slots[7::11] = -1
+    boundary = [
+        slot
+        for slot in sorted({2**24 - 1, 2**24, 2**24 + 1, cache_size - 2, cache_size - 1})
+        if 2**24 - 64 <= slot < cache_size
+    ]
+    slots[: len(boundary)] = torch.tensor(boundary, dtype=torch.int64, device=device)
+
+    cache = torch.full((cache_size,), SENTINEL, dtype=torch.int32, device=device)
+    expected = _row_oracle(cache, input_ids, token_map, dead_mask, slots)
+    functions.write_hash_cache(input_ids, token_map, dead_mask, slots, cache, implementation=implementation)
+    assert torch.equal(cache, expected), f"mismatch at cache_size={cache_size} (boundary slots {boundary})"
