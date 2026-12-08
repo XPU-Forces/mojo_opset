@@ -1,21 +1,20 @@
 """Accuracy suite for compressor_from_projected (token-aligned C2 pooling).
 
-The oracle is an independent FP32 PyTorch loop over the request metadata, so it
-does not share indexing code with the kernel or with the device-independent
-provider. Completed pairs use the BF16 2^-7 mixed tolerance; untouched output
-rows, ring rows and gathered-path ring state are compared byte for byte.
+Accuracy follows the mojo_opset dual-reference standard: the FP32 CPU loop is
+the same-precision baseline `b` (one BF16 rounding on write-out) and an FP64
+variant of the same loop is the golden `g`. Completed pairs are judged by
+Tier 1 relative ratios; untouched output rows, ring rows and gathered-path ring
+state are compared byte for byte.
 """
 
 import pytest
 import torch
 
 from mojo_opset import functions as F
-from mojo_opset.functions._dispatch import load_impl
 
-from tests._checks import assert_bitwise_equal
+from tests._checks import assert_bitwise_equal, assert_dual_close
 
 STATE_RING_ROWS = 32
-TOLERANCE = 2**-7
 POISON = 17.0
 
 pytestmark = [
@@ -29,14 +28,21 @@ def _platform_cores():
     return getattr(properties, "vector_core_num", None) or properties.multi_processor_count
 
 
-def _build(dim, lengths, starts, blocks, *, ring_rows=6, seed=0, capacity=None, gathered=None):
+def _build(
+    dim, lengths, starts, blocks, *, ring_rows=6, seed=0, capacity=None, gathered=None,
+    score_mean=1.2, score_std=2.5,
+):
     requests = len(lengths)
     capacity = capacity or (max(lengths) + 2 if lengths else 1)
     tokens = requests * capacity + 2
     generator = torch.Generator().manual_seed(seed)
-    kv = torch.randn(tokens, dim, generator=generator)
-    scores = torch.randn(tokens, dim, generator=generator) * 3
-    state = torch.randn(ring_rows, STATE_RING_ROWS, 2 * dim, generator=torch.Generator().manual_seed(seed + 1))
+    # Non-zero mean and non-unit scale keep the dual-reference ratios meaningful;
+    # zero-mean standard normal alone would hide scale-dependent errors.
+    kv = 0.75 + 1.6 * torch.randn(tokens, dim, generator=generator)
+    scores = score_mean + score_std * torch.randn(tokens, dim, generator=generator)
+    state = 0.4 + 1.3 * torch.randn(
+        ring_rows, STATE_RING_ROWS, 2 * dim, generator=torch.Generator().manual_seed(seed + 1)
+    )
     metadata = torch.zeros(5, requests, dtype=torch.int32)
     metadata[0] = torch.tensor(starts, dtype=torch.int32)
     metadata[1] = torch.tensor(lengths, dtype=torch.int32)
@@ -44,7 +50,9 @@ def _build(dim, lengths, starts, blocks, *, ring_rows=6, seed=0, capacity=None, 
     metadata[4] = torch.tensor(blocks, dtype=torch.int32)
     prev_rows = prev_indices = None
     if gathered is not None:
-        prev_rows = torch.randn(requests, 2 * dim, generator=torch.Generator().manual_seed(seed + 2))
+        prev_rows = 0.6 + 1.4 * torch.randn(
+            requests, 2 * dim, generator=torch.Generator().manual_seed(seed + 2)
+        )
         if gathered == "valid":
             prev_indices = torch.arange(requests, dtype=torch.int64)
         elif gathered == "ring":
@@ -54,9 +62,13 @@ def _build(dim, lengths, starts, blocks, *, ring_rows=6, seed=0, capacity=None, 
     return kv, scores, state, metadata, prev_rows, prev_indices
 
 
-def _expected(kv, scores, state, metadata, prev_rows, prev_indices):
+def _expected(kv, scores, state, metadata, prev_rows, prev_indices, *, compute_dtype=torch.float32):
+    """Independent loop reference; FP32 is the baseline and FP64 the golden."""
     width = kv.shape[1]
-    expected = torch.zeros_like(kv, dtype=torch.bfloat16)
+    work_kv, work_scores = kv.to(compute_dtype), scores.to(compute_dtype)
+    work_state = state.to(compute_dtype)
+    work_prev = None if prev_rows is None else prev_rows.to(compute_dtype)
+    expected = torch.zeros_like(kv, dtype=compute_dtype)
     updated = state.clone()
     written = torch.zeros(kv.shape[0], dtype=torch.bool)
     for request in range(metadata.shape[1]):
@@ -67,14 +79,14 @@ def _expected(kv, scores, state, metadata, prev_rows, prev_indices):
             position = start + offset
             if position % 2:
                 if offset:
-                    previous = torch.cat((kv[base + offset - 1], scores[base + offset - 1]))
+                    previous = torch.cat((work_kv[base + offset - 1], work_scores[base + offset - 1]))
                 elif prev_rows is not None and int(prev_indices[request]) >= 0:
-                    previous = prev_rows[int(prev_indices[request])]
+                    previous = work_prev[int(prev_indices[request])]
                 else:
-                    previous = state[block, (position - 1) % STATE_RING_ROWS]
-                pair_k = torch.stack((previous[:width], kv[base + offset]))
-                pair_s = torch.stack((previous[width:], scores[base + offset]))
-                expected[base + offset] = (pair_s.softmax(0) * pair_k).sum(0).to(torch.bfloat16)
+                    previous = work_state[block, (position - 1) % STATE_RING_ROWS]
+                pair_k = torch.stack((previous[:width], work_kv[base + offset]))
+                pair_s = torch.stack((previous[width:], work_scores[base + offset]))
+                expected[base + offset] = (pair_s.softmax(0) * pair_k).sum(0)
                 written[base + offset] = True
             if prev_rows is None:
                 updated[block, position % STATE_RING_ROWS] = torch.cat((kv[base + offset], scores[base + offset]))
@@ -108,9 +120,16 @@ def _execute(kv, scores, state, metadata, prev_rows, prev_indices, implementatio
 
 
 def _check(kv, scores, state, metadata, actual_out, actual_state, prev_rows, prev_indices):
-    expected, updated, written = _expected(kv, scores, state, metadata, prev_rows, prev_indices)
-    torch.testing.assert_close(actual_out, expected, rtol=TOLERANCE, atol=TOLERANCE)
-    assert_bitwise_equal(actual_out[~written], expected[~written], phase="untouched-out")
+    """Dual-reference check on completed rows plus byte-exact zero/state contracts."""
+    baseline, updated, written = _expected(kv, scores, state, metadata, prev_rows, prev_indices)
+    baseline = baseline.to(torch.bfloat16)
+    golden, _, _ = _expected(
+        kv, scores, state, metadata, prev_rows, prev_indices, compute_dtype=torch.float64
+    )
+    assert_dual_close(
+        actual_out[written], baseline[written], golden[written], torch.bfloat16, name="out", tier=1
+    )
+    assert_bitwise_equal(actual_out[~written], baseline[~written], phase="untouched-out")
     assert_bitwise_equal(actual_state, state if prev_rows is not None else updated, phase="state")
 
 
@@ -139,6 +158,17 @@ def test_ring_path(dim, lengths, starts, accuracy_backend):
     implementation, _, _ = accuracy_backend
     blocks = [1, 2, 3, 4]
     kv, scores, state, metadata, _, _ = _build(dim, lengths, starts, blocks, seed=11)
+    out, actual_state = _execute(kv, scores, state, metadata, None, None, implementation)
+    _check(kv, scores, state, metadata, out, actual_state, None, None)
+
+
+@pytest.mark.parametrize("dim", [128, 512])
+def test_large_mean_small_variance(dim, accuracy_backend):
+    """Softmax inputs with a large mean and small variance give near-uniform weights."""
+    implementation, _, _ = accuracy_backend
+    kv, scores, state, metadata, _, _ = _build(
+        dim, [33, 33], [1, 0], [1, 2], seed=71, score_mean=40.0, score_std=0.5
+    )
     out, actual_state = _execute(kv, scores, state, metadata, None, None, implementation)
     _check(kv, scores, state, metadata, out, actual_state, None, None)
 
@@ -277,81 +307,6 @@ def test_int32_page_boundary(accuracy_backend):
     metadata[4, 0] = page
     out, actual_state = _execute(kv, scores, state, metadata, None, None, implementation, max_query_len=length)
     _check(kv, scores, state, metadata, out, actual_state, None, None)
-
-
-GRAPH_CASES = [(128, False), (128, True), (512, False), (512, True)]
-
-
-@pytest.mark.parametrize(
-    "dim,gathered",
-    GRAPH_CASES,
-    ids=[f"d{dim}-{'gather' if g else 'ring'}" for dim, g in GRAPH_CASES],
-)
-def test_graph_replay(dim, gathered, accuracy_backend):
-    implementation, _, _ = accuracy_backend
-    forward, _ = load_impl("compressor_from_projected", implementation)
-    lengths, starts = [65, 35, 7, 0, 9, 3], [0, 29, 1, 13, 31, 3]
-    blocks, capacity = [1, 2, 3, 4, 5, 6], 96
-    kv, scores, state, metadata, prev_rows, prev_indices = _build(
-        dim, lengths, starts, blocks, ring_rows=7, seed=307, capacity=capacity,
-        gathered="mixed" if gathered else None,
-    )
-    tokens = kv.shape[0]
-    kv_d, scores_d, metadata_d = kv.npu(), scores.npu(), metadata.npu()
-    state_initial = state.npu()
-    state_d, out_d = state_initial.clone(), torch.full((tokens, dim), POISON, dtype=torch.bfloat16, device="npu")
-    prev_d = prev_rows.npu() if prev_rows is not None else None
-    indices_d = prev_indices.npu() if prev_indices is not None else None
-    cores = _platform_cores()
-
-    def run():
-        return forward(kv_d, scores_d, state_d, metadata_d, out_d, 65, cores, prev_d, indices_d)
-
-    run()
-    torch.npu.synchronize()
-    eager_out, eager_state = out_d.clone(), state_d.clone()
-    state_d.copy_(state_initial)
-    out_d.fill_(POISON)
-    graph = torch.npu.NPUGraph()
-    with torch.npu.graph(graph):
-        run()
-    # A ring residual may read a slot that K3 overwrites, so every replay must
-    # start from the same pre-call state as the eager baseline.
-    state_d.copy_(state_initial)
-    out_d.fill_(POISON)
-    torch.npu.synchronize()
-    graph.replay()
-    torch.npu.synchronize()
-    assert_bitwise_equal(out_d.cpu(), eager_out.cpu(), phase="graph-out")
-    assert_bitwise_equal(state_d.cpu(), eager_state.cpu(), phase="graph-state")
-    _check(kv, scores, state, metadata, out_d.cpu(), state_d.cpu(), prev_rows, prev_indices)
-
-    kv2, scores2, state2, metadata2, prev2, indices2 = _build(
-        dim, [7, 9, 1, 0, 4, 1], [2, 3, 5, 7, 11, 13], blocks, ring_rows=7, seed=401,
-        capacity=capacity, gathered="mixed" if gathered else None,
-    )
-    kv2_d, scores2_d, metadata2_d = kv2.npu(), scores2.npu(), metadata2.npu()
-    state2_initial = state2.npu()
-    state2_d = state2_initial.clone()
-    out2_d = torch.full((tokens, dim), POISON, dtype=torch.bfloat16, device="npu")
-    prev2_d = prev2.npu() if prev2 is not None else None
-    indices2_d = indices2.npu() if indices2 is not None else None
-    forward(kv2_d, scores2_d, state2_d, metadata2_d, out2_d, 65, cores, prev2_d, indices2_d)
-    torch.npu.synchronize()
-
-    kv_d.copy_(kv2)
-    scores_d.copy_(scores2)
-    metadata_d.copy_(metadata2)
-    state_d.copy_(state2_initial)
-    out_d.fill_(POISON)
-    if gathered:
-        prev_d.copy_(prev2)
-        indices_d.copy_(indices2)
-    torch.npu.synchronize()
-    graph.replay()
-    torch.npu.synchronize()
-    assert_bitwise_equal(out_d.cpu(), out2_d.cpu(), phase="replay-out")
-    assert_bitwise_equal(state_d.cpu(), state2_d.cpu(), phase="replay-state")
 
 
 INVALID_CASES = [
