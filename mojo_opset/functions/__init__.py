@@ -62,6 +62,8 @@ from .sampling import reject_sampling
 from .sampling import top_k_sampling
 from .sampling import top_p_filter
 from .sampling import top_p_sampling
+from .prepare_cu_seqlens_from_mask import prepare_cu_seqlens_from_mask
+from .prepare_lens_from_mask import prepare_lens_from_mask
 from .sdpa import diffusion_attention
 from .sdpa import sdpa_infer
 from .silu import silu
@@ -109,6 +111,8 @@ __all__ = [
     "paged_prefill_gqa_infer",
     "paged_prefill_swa_infer",
     "prefill_gqa_infer",
+    "prepare_cu_seqlens_from_mask",
+    "prepare_lens_from_mask",
     "quant_batch_gemm_reduce_sum",
     "quant_gemm",
     "reject_sampling",

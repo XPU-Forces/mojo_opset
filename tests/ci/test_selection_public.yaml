@@ -4755,3 +4755,87 @@ operators:
             - tests/modules/test_rope_cos_sin.py
           950/triton:
             - tests/modules/test_rope_cos_sin.py
+  prepare_lens_from_mask:
+    rules:
+      - paths:
+          - mojo_opset/functions/prepare_lens_from_mask.py
+          - mojo_opset/kernels/torch/prepare_lens_from_mask.py
+        jobs:
+          910b/performance:
+            - tests/performance/functions/test_prepare_seqlens.py
+          910b/triton:
+            - tests/functions/test_prepare_lens_from_mask.py
+          950/performance:
+            - tests/performance/functions/test_prepare_seqlens.py
+          950/triton:
+            - tests/functions/test_prepare_lens_from_mask.py
+      - paths:
+          - mojo_opset/kernels/npu_a2_triton/prepare_lens_from_mask.py
+        jobs:
+          910b/performance:
+            - tests/performance/functions/test_prepare_seqlens.py
+          910b/triton:
+            - tests/functions/test_prepare_lens_from_mask.py
+      - paths:
+          - mojo_opset/kernels/npu_a5_triton/prepare_lens_from_mask.py
+        jobs:
+          950/performance:
+            - tests/performance/functions/test_prepare_seqlens.py
+          950/triton:
+            - tests/functions/test_prepare_lens_from_mask.py
+      - paths:
+          - tests/functions/test_prepare_lens_from_mask.py
+        jobs:
+          910b/triton:
+            - tests/functions/test_prepare_lens_from_mask.py
+          950/triton:
+            - tests/functions/test_prepare_lens_from_mask.py
+      - paths:
+          - tests/performance/functions/test_prepare_seqlens.py
+        jobs:
+          910b/performance:
+            - tests/performance/functions/test_prepare_seqlens.py
+          950/performance:
+            - tests/performance/functions/test_prepare_seqlens.py
+  prepare_cu_seqlens_from_mask:
+    rules:
+      - paths:
+          - mojo_opset/functions/prepare_cu_seqlens_from_mask.py
+          - mojo_opset/kernels/torch/prepare_cu_seqlens_from_mask.py
+        jobs:
+          910b/performance:
+            - tests/performance/functions/test_prepare_seqlens.py
+          910b/triton:
+            - tests/functions/test_prepare_cu_seqlens_from_mask.py
+          950/performance:
+            - tests/performance/functions/test_prepare_seqlens.py
+          950/triton:
+            - tests/functions/test_prepare_cu_seqlens_from_mask.py
+      - paths:
+          - mojo_opset/kernels/npu_a2_triton/prepare_cu_seqlens_from_mask.py
+        jobs:
+          910b/performance:
+            - tests/performance/functions/test_prepare_seqlens.py
+          910b/triton:
+            - tests/functions/test_prepare_cu_seqlens_from_mask.py
+      - paths:
+          - mojo_opset/kernels/npu_a5_triton/prepare_cu_seqlens_from_mask.py
+        jobs:
+          950/performance:
+            - tests/performance/functions/test_prepare_seqlens.py
+          950/triton:
+            - tests/functions/test_prepare_cu_seqlens_from_mask.py
+      - paths:
+          - tests/functions/test_prepare_cu_seqlens_from_mask.py
+        jobs:
+          910b/triton:
+            - tests/functions/test_prepare_cu_seqlens_from_mask.py
+          950/triton:
+            - tests/functions/test_prepare_cu_seqlens_from_mask.py
+      - paths:
+          - tests/performance/functions/test_prepare_seqlens.py
+        jobs:
+          910b/performance:
+            - tests/performance/functions/test_prepare_seqlens.py
+          950/performance:
+            - tests/performance/functions/test_prepare_seqlens.py

@@ -41,6 +41,8 @@ supported shapes, dtypes and options.
 | `paged_prefill_gqa_infer` | triton, torch_npu | triton, torch_npu |
 | `paged_prefill_swa_infer` | triton, torch_npu | triton, torch_npu |
 | `prefill_gqa_infer` | torch_npu | torch_npu |
+| `prepare_cu_seqlens_from_mask` | triton | triton |
+| `prepare_lens_from_mask` | triton | triton |
 | `quant_batch_gemm_reduce_sum` | — | — |
 | `quant_gemm` | triton, torch_npu | triton, torch_npu |
 | `reject_sampling` | triton | triton |
