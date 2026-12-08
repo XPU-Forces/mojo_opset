@@ -90,6 +90,9 @@ jobs:
     steps:
       - name: Configure Git
         run: |
+          # The workspace is owned by the runner host user; git inside the job container
+          # needs an explicit safe.directory entry to read it.
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
           python3 - <<'PY'
           import subprocess
 
@@ -194,7 +197,9 @@ jobs:
           source "$MOJO_CI_WORK_DIR/venv/bin/activate"
           BASE_REF_ARGS=()
           if [ "${{ github.event_name }}" = "pull_request" ] && [ -n "${{ github.base_ref }}" ]; then
-            git fetch --no-tags --depth=1 origin "${{ github.base_ref }}" || true
+            # A full fetch keeps merge-base intact; a depth=1 fetch would graft a shallow
+            # boundary into the complete clone and break git diff base...HEAD.
+            git fetch --no-tags origin "${{ github.base_ref }}" || true
             BASE_REF_ARGS=(--base-ref "origin/${{ github.base_ref }}")
           fi
           timeout --signal=TERM --kill-after=60s 90m \
