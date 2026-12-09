@@ -32,6 +32,12 @@
 #include "fa_bwd/host.h"
 #endif
 
+#ifdef MOJO_NATIVE_HAS_PRIVATE_BINDINGS
+namespace mojo::native::a2 {
+void BindPrivate(pybind11::module_& m);
+}
+#endif
+
 TORCH_LIBRARY_IMPL(mojo_npu_native_a2, PrivateUse1, m) {
 #ifdef MOJO_NATIVE_WITH_SWIGLU_FWD
   m.impl("swiglu_fwd", TORCH_FN(mojo::native::a2::SwigluForward));
@@ -62,4 +68,10 @@ TORCH_LIBRARY_IMPL(mojo_npu_native_a2, PrivateUse1, m) {
 #endif
 }
 
-PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) { (void)m; }
+PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
+#ifdef MOJO_NATIVE_HAS_PRIVATE_BINDINGS
+  mojo::native::a2::BindPrivate(m);
+#else
+  (void)m;
+#endif
+}

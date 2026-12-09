@@ -96,10 +96,14 @@ def pytest_collection_modifyitems(config, items):
 @pytest.fixture(scope="session")
 def accuracy_backend(pytestconfig):
     explicit_target = pytestconfig.getoption("--mojo-target")
-    if int(os.getenv("WORLD_SIZE", "1")) > 1 and explicit_target and explicit_target.startswith("npu."):
-        import torch_npu  # noqa: F401
-
-        torch.npu.set_device(int(os.environ["LOCAL_RANK"]))
+    if int(os.getenv("WORLD_SIZE", "1")) > 1 and (explicit_target is None or explicit_target.startswith("npu.")):
+        try:
+            import torch_npu  # noqa: F401
+        except ImportError:
+            if explicit_target is not None:
+                raise
+        else:
+            torch.npu.set_device(int(os.environ["LOCAL_RANK"]))
     detected = detect_target(explicit_target)
     target = detected.key
 
@@ -129,15 +133,16 @@ def accuracy_backend(pytestconfig):
 @pytest.fixture(scope="session")
 def ep_group(accuracy_backend):
     implementation, target, _ = accuracy_backend
-    if not target.startswith("npu.a5") or implementation not in (None, "native"):
-        pytest.skip("EP tests require A5 native")
+    if not target.startswith(("npu.a2", "npu.a5")) or implementation not in (None, "native"):
+        pytest.skip("EP tests require A2 or A5 native")
     from mojo_opset import Target
     from mojo_opset.functions._dispatch import resolve_implementation
 
     if (implementation or resolve_implementation("moe_dispatch", Target.parse(target))) != "native":
         pytest.skip("EP tests require the selected native provider")
-    if int(os.getenv("WORLD_SIZE", "1")) not in (2, 4):
-        pytest.skip("launch EP tests with torchrun --nproc_per_node=2 or 4")
+    allowed_world_sizes = (2, 4, 8, 16) if target.startswith("npu.a2") else (2, 4)
+    if int(os.getenv("WORLD_SIZE", "1")) not in allowed_world_sizes:
+        pytest.skip(f"launch EP tests with torchrun --nproc_per_node in {allowed_world_sizes}")
     import torch.distributed as dist
     import torch_npu  # noqa: F401
 
