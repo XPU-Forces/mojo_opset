@@ -45,35 +45,35 @@ def unpack_seq_fwd(
 ) -> torch.Tensor:
     """Unpack ``[B, Lmax, ...]`` to ``[N, ...]`` with ``N == lengths.sum()``."""
     original_shape = packed_tensor.shape
-    if packed_tensor.ndim > 3:
-        packed_2d = packed_tensor.reshape(original_shape[0], original_shape[1], -1)
-    else:
-        packed_2d = packed_tensor
+    packed_2d = packed_tensor.flatten(2)
     D = packed_2d.shape[2]
     if not packed_2d.is_contiguous():
         packed_2d = packed_2d.contiguous()
 
     B, Lmax = packed_2d.shape[0], packed_2d.shape[1]
-    lengths_i = lengths.to(torch.int32)
+    # The kernel reads lengths linearly, so a strided view must be densified.
+    lengths_i = lengths.to(torch.int32).contiguous()
     N = int(lengths_i.sum().item())
     starts = torch.cumsum(lengths_i, 0, dtype=torch.int32) - lengths_i
 
     out = torch.empty((N, D), device=packed_tensor.device, dtype=packed_tensor.dtype)
 
-    blk = _pick_block(Lmax * D)
-    grid = (B, triton.cdiv(Lmax * D, blk))
-    _unpack_seq_kernel[grid](
-        packed_2d,
-        out,
-        lengths_i,
-        starts,
-        Lmax,
-        D,
-        B,
-        BLOCK=blk,
-        num_warps=4,
-        num_stages=2,
-    )
+    # A2 rejects a grid dimension of 0, so skip the launch when there is no work.
+    if Lmax > 0 and D > 0:
+        blk = _pick_block(Lmax * D)
+        grid = (B, triton.cdiv(Lmax * D, blk))
+        _unpack_seq_kernel[grid](
+            packed_2d,
+            out,
+            lengths_i,
+            starts,
+            Lmax,
+            D,
+            B,
+            BLOCK=blk,
+            num_warps=4,
+            num_stages=2,
+        )
 
     if packed_tensor.ndim > 3:
         out = out.reshape((N,) + original_shape[2:])
