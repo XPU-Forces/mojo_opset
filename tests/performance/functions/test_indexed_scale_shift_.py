@@ -1,4 +1,6 @@
+import hashlib
 import json
+from pathlib import Path
 
 import pytest
 import torch
@@ -17,9 +19,51 @@ KERNEL = "_indexed_scale_shift_kernel"
 FLUSH_BYTES = 1024**3
 
 
+@pytest.fixture(scope="module")
+def cold_l2_cases(pytestconfig, perf_environment):
+    # The session report can also contain other operators with a different
+    # timer or eviction policy. This file describes only the six cold cases.
+    common = pytestconfig._mojo_perf_report
+    output = Path(pytestconfig.getoption("--perf-output"))
+    output = output.with_name(f"{output.stem}.indexed-scale-shift-cold-l2.json")
+    output.parent.mkdir(parents=True, exist_ok=True)
+    report = {
+        "schema_version": 2,
+        "created_at": common["created_at"],
+        "revision": common["revision"],
+        "host": common["host"],
+        "environment": common["environment"],
+        "measurement": {
+            "timers": ["profiler"],
+            "profiler_timer": common["measurement"]["profiler_timer"],
+            "batch": 1,
+            "reduction": "span",
+            "cache": {"profiler": {"instances": 1, "flush_bytes": FLUSH_BYTES, "restore_input_each_sample": True}},
+            "warmup": pytestconfig.getoption("--perf-warmup"),
+            "repeats": pytestconfig.getoption("--perf-repeats"),
+            "harness_sha256": common["measurement"]["harness_sha256"],
+        },
+        "exitstatus": int(pytest.ExitCode.TESTS_FAILED),
+        "cases": [],
+        "skipped": [],
+    }
+
+    def write_report():
+        staging = output.with_suffix(".json.tmp")
+        staging.write_text(json.dumps(report, indent=2, allow_nan=False) + "\n", encoding="utf-8")
+        staging.replace(output)
+
+    # Replace any previous successful report before collecting new samples.
+    write_report()
+    yield report["cases"]
+    if len(report["cases"]) == len(MODEL_CASES):
+        report["exitstatus"] = int(pytest.ExitCode.OK)
+    write_report()
+
+
 @pytest.mark.api("functions.indexed_scale_shift_")
 @pytest.mark.parametrize("rows,text_rows,counts", MODEL_CASES)
-def test_indexed_scale_shift(perf_environment, request, tmp_path, rows, text_rows, counts):
+def test_indexed_scale_shift(perf_environment, cold_l2_cases, request, tmp_path, rows, text_rows, counts):
     adapter, device, target, implementation = perf_environment
     selected = check_implementation((OP,), implementation, target)[OP]
     if selected != "triton":
@@ -59,16 +103,17 @@ def test_indexed_scale_shift(perf_environment, request, tmp_path, rows, text_row
     for sample in kernels:
         assert len(sample) == 1 and KERNEL in sample[0]["name"], sample
 
-    # The suite's standard case rows describe the selected session-wide timers.
-    # Record this dedicated cold-only measurement separately in the same JSON.
-    report = request.config._mojo_perf_report.setdefault(
-        "indexed_scale_shift_cold_l2", {"flush_bytes": FLUSH_BYTES, "warmup": warmup, "repeats": repeats, "cases": []}
-    )
-    report["cases"].append({
-        "scene": request.node.callspec.id,
-        "shape": [rows, x.shape[1]],
-        "condition_counts": counts,
-        "implementation": selected,
-        "device_us": summarize(samples),
-        "kernels": kernels,
+    cold_l2_cases.append({
+        "id": request.node.nodeid,
+        "parameters": {
+            "op": OP,
+            "shape": [rows, x.shape[1]],
+            "text_rows": text_rows,
+            "condition_counts": counts,
+            "dtype": "bfloat16",
+            "phase": "forward",
+            "implementation": selected,
+            "workload_sha256": hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
+        },
+        "metrics": {"profiler_span_us": {**summarize(samples), "kernels": kernels}},
     })
