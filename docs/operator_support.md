@@ -21,6 +21,8 @@ supported shapes, dtypes and options.
 | `flex_attention_v2` | triton | triton |
 | `flex_attention_v2_fwd` | triton | triton |
 | `flex_attention_v2_bwd` | triton | triton |
+| `fused_q_kv_rmsnorm` | triton | triton |
+| `fused_q_kv_rmsnorm_quant` | — | triton |
 | `gelu` | triton, torch_npu | triton, torch_npu |
 | `gemm`, `mxfp8_dequant_gemm`, `mxfp4_gemm` | — | native |
 | `group_gemm` | triton, torch_npu, native | triton, torch_npu |
