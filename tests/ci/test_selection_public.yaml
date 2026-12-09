@@ -2762,6 +2762,33 @@ operators:
             - tests/performance/modules/test_gemm.py
           950/performance:
             - tests/performance/modules/test_gemm.py
+  quantize_and_insert_k_cache:
+    rules:
+      - paths:
+          - mojo_opset/functions/quantize_and_insert_k_cache.py
+          - mojo_opset/kernels/torch/quantize_and_insert_k_cache.py
+        jobs:
+          950/performance:
+            - tests/performance/functions/test_quantize_and_insert_k_cache.py
+          950/triton:
+            - tests/functions/test_quantize_and_insert_k_cache.py
+      - paths:
+          - mojo_opset/kernels/npu_a5_triton/quantize_and_insert_k_cache.py
+        jobs:
+          950/performance:
+            - tests/performance/functions/test_quantize_and_insert_k_cache.py
+          950/triton:
+            - tests/functions/test_quantize_and_insert_k_cache.py
+      - paths:
+          - tests/functions/test_quantize_and_insert_k_cache.py
+        jobs:
+          950/triton:
+            - tests/functions/test_quantize_and_insert_k_cache.py
+      - paths:
+          - tests/performance/functions/test_quantize_and_insert_k_cache.py
+        jobs:
+          950/performance:
+            - tests/performance/functions/test_quantize_and_insert_k_cache.py
   reject_sampling:
     rules:
       - paths:
