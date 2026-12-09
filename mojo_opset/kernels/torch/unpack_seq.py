@@ -8,10 +8,7 @@ def unpack_seq_fwd(
     lengths: torch.Tensor,
 ) -> torch.Tensor:
     original_shape = packed_tensor.shape
-    if packed_tensor.ndim > 3:
-        packed_2d = packed_tensor.reshape(original_shape[0], original_shape[1], -1)
-    else:
-        packed_2d = packed_tensor
+    packed_2d = packed_tensor.flatten(2)
 
     lens = lengths.tolist()
     N = int(sum(lens))
