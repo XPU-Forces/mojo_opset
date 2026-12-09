@@ -522,3 +522,33 @@ def test_residual_add_rms_norm_infer_mixed_precision(accuracy_backend, operator_
     assert_dual_close(s_act, s_base, s_gold, torch.float32, name="infer_s")
 
 
+@pytest.mark.api("functions.rms_norm")
+@pytest.mark.accuracy
+def test_rms_norm_outer_strided_and_fma_nr(accuracy_backend, monkeypatch):
+    implementation, _, device = accuracy_backend
+    torch.manual_seed(40)
+    # Non-contiguous outer-strided Q slice from fused QKV: (1, 129, 52, 256) -> (1, 129, 36, 256).
+    qkv = torch.randn((1, 129, 52, 256), dtype=torch.bfloat16, device=device)
+    q_ref = qkv[:, :, :36, :].detach().clone().requires_grad_(True)
+    w_ref = torch.randn((256,), dtype=torch.bfloat16, device=device, requires_grad=True)
+
+    q_leaf = qkv.detach().clone().requires_grad_(True)
+    q_view = q_leaf[:, :, :36, :]
+    assert not q_view.is_contiguous()
+    w_impl = w_ref.detach().clone().requires_grad_(True)
+
+    y_ref = F.rms_norm(q_ref, w_ref, 1e-6, implementation="torch")
+    y_impl = F.rms_norm(q_view, w_impl, 1e-6, implementation=implementation)
+    assert (y_ref.float() - y_impl.float()).abs().max().item() <= 2e-2
+
+    dy = torch.randn_like(y_ref)
+    y_ref.backward(dy)
+    y_impl.backward(dy)
+    assert (q_ref.grad.float() - q_leaf.grad[:, :, :36, :].float()).abs().max().item() <= 5e-2
+    assert (w_ref.grad.float() - w_impl.grad.float()).abs().max().item() <= 2e-1
+
+    monkeypatch.setenv("MOJO_RMSNORM_FMA_NR", "1")
+    y_nr = F.rms_norm(qkv[:, :, :36, :].detach(), w_ref.detach(), 1e-6, implementation=implementation)
+    assert (y_ref.detach().float() - y_nr.float()).abs().max().item() <= 2e-2
+
+
