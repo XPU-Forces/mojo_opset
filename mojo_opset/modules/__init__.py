@@ -37,6 +37,7 @@ from .paged_attention import PagedDecodeSWAInfer
 from .paged_attention import PagedPrefillGQAInfer
 from .paged_attention import PagedPrefillSWAInfer
 from .paged_attention import PrefillGQAInfer
+from .position_embedding import PosEmbedInterp
 from .quantization import Dequant
 from .quantization import DynamicQuant
 from .quantization import StaticQuant
@@ -79,6 +80,7 @@ __all__ = [
     "PagedDecodeSWAInfer",
     "PagedPrefillGQAInfer",
     "PagedPrefillSWAInfer",
+    "PosEmbedInterp",
     "PrefillGQAInfer",
     "QuantBatchGemmReduceSum",
     "QuantGemm",
