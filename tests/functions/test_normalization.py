@@ -14,7 +14,6 @@ from tests._checks import check_dual_reference
 from tests._compile import compile_fullgraph
 
 from .._checks import assert_close
-from .._checks import clone_with_grad
 
 GROUP_LEADING_SHAPES = [((7, 128), (3, 128)), ((7, 2, 128), (3, 4, 128))]
 
@@ -552,3 +551,40 @@ def test_rms_norm_outer_strided_and_fma_nr(accuracy_backend, monkeypatch):
     assert (y_ref.detach().float() - y_nr.float()).abs().max().item() <= 2e-2
 
 
+@pytest.mark.api("functions.rms_norm")
+@pytest.mark.parametrize(
+    "parent_shape,start,end,dtype",
+    [
+        ((1, 64, 38, 256), 2, 38, torch.bfloat16),
+        ((2, 32, 3, 2048), 1, 2, torch.bfloat16),
+        ((1, 32, 2, 3072), 0, 1, torch.bfloat16),
+        ((1, 16, 2, 4096), 1, 2, torch.float32),
+    ],
+)
+@pytest.mark.accuracy
+def test_rms_norm_outer_strided_grad_and_wide_d(accuracy_backend, parent_shape, start, end, dtype):
+    implementation, _, device = accuracy_backend
+    torch.manual_seed(42)
+    packed_x = torch.randn(parent_shape, dtype=dtype, device=device)
+    packed_dy = torch.randn(parent_shape, dtype=dtype, device=device)
+    w_init = torch.randn(parent_shape[-1], dtype=torch.float32, device=device)
+
+    x_ref = packed_x[:, :, start:end, :].contiguous().detach().requires_grad_(True)
+    w_ref = w_init.detach().clone().requires_grad_(True)
+    y_ref = F.rms_norm(x_ref, w_ref, 1e-6, implementation="torch")
+    y_ref.backward(packed_dy[:, :, start:end, :].contiguous())
+
+    # Keep both x and grad_output non-contiguous outer-strided views.
+    x_dut = packed_x[:, :, start:end, :].detach().requires_grad_(True)
+    w_dut = w_init.detach().clone().requires_grad_(True)
+    assert not x_dut.is_contiguous()
+    dy_strided = packed_dy[:, :, start:end, :]
+    assert not dy_strided.is_contiguous()
+    y_dut = F.rms_norm(x_dut, w_dut, 1e-6, implementation=implementation)
+    y_dut.backward(dy_strided)
+
+    atol = 2e-2 if dtype == torch.bfloat16 else 1e-4
+    rtol = 2e-2 if dtype == torch.bfloat16 else 1e-4
+    torch.testing.assert_close(y_dut, y_ref, atol=atol, rtol=rtol)
+    torch.testing.assert_close(x_dut.grad, x_ref.grad, atol=atol, rtol=rtol)
+    torch.testing.assert_close(w_dut.grad, w_ref.grad, atol=5e-2 if dtype == torch.bfloat16 else 1e-3, rtol=rtol)
