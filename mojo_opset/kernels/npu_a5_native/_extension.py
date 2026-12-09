@@ -14,8 +14,8 @@ _DISPATCH_DEVICES = {"PrivateUse1": ("npu", "privateuseone"), "CPU": ("cpu",)}
 _ACTIVE = threading.local()
 
 
-def define(schema: str) -> str:
-    return _LIBRARY.define(schema, tags=_CUSTOM_OP_TAGS)
+def define(schema: str, *, tags=_CUSTOM_OP_TAGS) -> str:
+    return _LIBRARY.define(schema, tags=tags)
 
 
 def _check_dispatch_device(qualname: str, dispatch_key: str, args, kwargs) -> None:
