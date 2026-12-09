@@ -196,14 +196,42 @@ def _backward_fake(do, q, k, v, out, lse, cuq, cuk, window, global_size, scale):
 
 
 def swa_fwd(
-    q, k, v, cuq, cuk, is_causal, local_window_size, global_window_size, softmax_scale, gqa_interleave, output_f32
+    q,
+    k,
+    v,
+    cuq,
+    cuk,
+    is_causal,
+    local_window_size,
+    global_window_size,
+    softmax_scale,
+    gqa_interleave,
+    output_f32,
+    return_lse=False,
 ):
+    if return_lse:
+        raise NotImplementedError("torch_npu SWA does not support return_lse=True because backward dlse is unsupported")
     _validate(q, k, v, is_causal, local_window_size, global_window_size, gqa_interleave, output_f32)
     return _forward(q, k, v, cuq, cuk, local_window_size, global_window_size, softmax_scale)
 
 
 def swa_bwd(
-    do, q, k, v, out, lse, cuq, cuk, is_causal, local_window_size, global_window_size, softmax_scale, gqa_interleave
+    do,
+    q,
+    k,
+    v,
+    out,
+    lse,
+    cuq,
+    cuk,
+    is_causal,
+    local_window_size,
+    global_window_size,
+    softmax_scale,
+    gqa_interleave,
+    dlse=None,
 ):
+    if dlse is not None:
+        raise NotImplementedError("torch_npu SWA backward does not support dlse")
     _validate(q, k, v, is_causal, local_window_size, global_window_size, gqa_interleave)
     return _backward(do, q, k, v, out, lse, cuq, cuk, local_window_size, global_window_size, softmax_scale)
