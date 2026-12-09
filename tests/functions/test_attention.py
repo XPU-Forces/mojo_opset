@@ -361,6 +361,7 @@ def test_swa_infer_accuracy(
     accuracy_backend, batch, q_heads, kv_heads, dim, max_q, max_cache, dtype, layout, global_window, local_window
 ):
     implementation, _, device = accuracy_backend
+    check_swa_case(accuracy_backend, dtype=dtype, dim=dim, interleave=layout == "ABAB", op="swa_infer")
     inputs = _make_swa_infer_case(batch, q_heads, kv_heads, dim, max_q, max_cache, dtype, device)
     options = dict(
         local_window_size=local_window,
@@ -435,8 +436,8 @@ def test_native_swa_infer_compile_matches_eager(accuracy_backend):
 @pytest.mark.api("functions.swa_infer")
 def test_swa_infer_compiles_as_single_leaf(accuracy_backend, operator_test):
     implementation, target, device = accuracy_backend
-    if operator_test["swa_infer"] != "triton" or not target.startswith("npu."):
-        pytest.skip("NPU Triton inference leaf contract")
+    if operator_test["swa_infer"] not in ("triton", "native") or not target.startswith("npu."):
+        pytest.skip("NPU inference leaf contract")
     preload("swa_infer", implementation=implementation, target=target)
     q = torch.randn(128, 8, 128, dtype=torch.bfloat16, device=device)
     k = torch.randn(256, 2, 128, dtype=q.dtype, device=device)
@@ -471,7 +472,12 @@ def test_swa_infer_compiles_as_single_leaf(accuracy_backend, operator_test):
 )
 def test_attention_compiles_forward_backward_leaves(accuracy_backend, operator_test, op, output_f32):
     implementation, target, device = accuracy_backend
-    if operator_test[op] not in ("triton", "torch_npu") or not target.startswith("npu."):
+    allowed_impls = (
+        ("triton", "torch_npu", "native")
+        if (op == "swa" and target.startswith("npu.a5"))
+        else ("triton", "torch_npu")
+    )
+    if operator_test[op] not in allowed_impls or not target.startswith("npu."):
         pytest.skip("NPU leaf decomposition contract")
     if op == "swa":
         implementation = check_swa_case(accuracy_backend, output_f32=output_f32)
@@ -508,7 +514,7 @@ def test_attention_compiles_forward_backward_leaves(accuracy_backend, operator_t
 
     expected_forward = {"swa_fwd"}
     expected_backward = {"swa_preprocess", "swa_dkdv", "swa_dq"}
-    if op == "swa" and implementation == "torch_npu":
+    if op == "swa" and implementation in ("torch_npu", "native"):
         expected_backward = {"swa_bwd"}
     if op == "flash_attention" and implementation == "torch_npu":
         expected_forward = {"flash_attention_fwd"}

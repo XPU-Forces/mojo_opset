@@ -55,6 +55,7 @@ def _swa_forward(
     softmax_scale: Optional[float] = None,
     gqa_interleave: bool = False,
     q_chunk_size: int = 1024,
+    softcap: float = 0.0,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     total_q_len, n_q_heads, head_dim = q.shape
     n_kv_heads = k.shape[1]
@@ -98,6 +99,8 @@ def _swa_forward(
             q_chunk = q[q_batch_start + qc_start : q_batch_start + qc_end].permute(1, 0, 2)
 
             s_chunk = _bmm_contract(q_chunk, k_i_T, q.dtype).to(acc_dtype) * softmax_scale
+            if softcap > 0.0:
+                s_chunk = softcap * torch.tanh(s_chunk / softcap)
 
             if is_causal:
                 s_mask = _generate_window_mask_chunk(
@@ -141,7 +144,14 @@ def swa_fwd(
     softmax_scale: float,
     gqa_interleave: bool,
     output_f32: bool = False,
-) -> tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor]]:
+    *,
+    dropout_p: float = 0.0,
+    dropout_mask: Optional[torch.Tensor] = None,
+    softcap: float = 0.0,
+):
+    if dropout_p:
+        raise NotImplementedError("Torch reference swa does not implement dropout_p > 0")
+    del dropout_mask
     output, softmax_lse, output_cache = _swa_forward(
         q,
         k,
@@ -153,6 +163,7 @@ def swa_fwd(
         global_window_size,
         softmax_scale,
         gqa_interleave,
+        softcap=softcap,
     )
     return output, softmax_lse, output_cache if output_f32 else None
 
@@ -168,11 +179,12 @@ def native_swa_infer_fwd(
 
 
 def swa_infer_fwd(
-    q, k, v, cu_q_lens, cu_k_lens, is_causal, local_window_size, global_window_size, softmax_scale, gqa_interleave
+    q, k, v, cu_q_lens, cu_k_lens, is_causal, local_window_size, global_window_size, softmax_scale, gqa_interleave,
+    *, softcap: float = 0.0,
 ):
     return _swa_forward(
         q, k, v, cu_q_lens, cu_k_lens, is_causal, local_window_size,
-        global_window_size, softmax_scale, gqa_interleave,
+        global_window_size, softmax_scale, gqa_interleave, softcap=softcap,
     )[0]
 
 
@@ -191,7 +203,14 @@ def swa_bwd(
     softmax_scale: Optional[float] = None,
     gqa_interleave: bool = False,
     q_chunk_size: int = 1024,
+    *,
+    dropout_p: float = 0.0,
+    dropout_mask: Optional[torch.Tensor] = None,
+    softcap: float = 0.0,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    if dropout_p:
+        raise NotImplementedError("Torch reference swa does not implement dropout_p > 0")
+    del dropout_mask
     _, n_q_heads, head_dim = q.shape
     n_kv_heads = k.shape[1]
     if softmax_scale is None:
@@ -247,6 +266,12 @@ def swa_bwd(
             do_chunk = grad_output[q_batch_start + qc_start : q_batch_start + qc_end].permute(1, 0, 2)
 
             s_chunk = _bmm_contract(q_chunk, k_i_expanded.mT, q.dtype).to(acc_dtype) * softmax_scale
+            if softcap > 0.0:
+                t_chunk = torch.tanh(s_chunk / softcap)
+                s_chunk = softcap * t_chunk
+                cap_deriv = 1.0 - t_chunk * t_chunk
+            else:
+                cap_deriv = None
 
             if is_causal:
                 s_mask = _generate_window_mask_chunk(
@@ -266,6 +291,8 @@ def swa_bwd(
             dp_chunk = _bmm_contract(do_chunk, v_i_expanded.mT, do_chunk.dtype).to(acc_dtype)
             delta_chunk = delta[q_batch_start + qc_start : q_batch_start + qc_end].permute(1, 0).unsqueeze(-1)
             ds_chunk = p_chunk * (dp_chunk - delta_chunk)
+            if cap_deriv is not None:
+                ds_chunk = ds_chunk * cap_deriv
             ds_chunk = ds_chunk * softmax_scale
             ds_chunk = ds_chunk.to(do_chunk.dtype)
             p_chunk = p_chunk.to(do_chunk.dtype)

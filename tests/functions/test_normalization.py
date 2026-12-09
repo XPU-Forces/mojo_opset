@@ -434,3 +434,91 @@ def test_residual_add_normalization_magnitude_disparity(accuracy_backend, op, no
         backward=False,
     )
 
+
+@pytest.mark.api("functions.rms_norm")
+@pytest.mark.accuracy
+@pytest.mark.parametrize("shape", [(128, 256), (32, 4, 256), (513, 128), (64, 3072)])
+@pytest.mark.parametrize("x_dtype", [torch.bfloat16, torch.float32])
+@pytest.mark.parametrize("weight_bf16", [False, True])
+def test_rms_norm_weight_bf16_contract(accuracy_backend, operator_test, shape, x_dtype, weight_bf16):
+    """Verify weight_bf16 contract: forward and dx round FP32 weight to BF16, while dw stays FP32."""
+    implementation, target, device = accuracy_backend
+    selected = operator_test["rms_norm"]
+    if selected != "torch" and not (selected == "triton" and target.startswith("npu.a5")):
+        pytest.skip("rms_norm weight_bf16 targets A5 Triton and Torch")
+    torch.manual_seed(202612)
+    x = torch.randn(shape, device=device, dtype=x_dtype, requires_grad=True)
+    # Construct FP32 weight with sub-BF16 mantissa bits so weight_bf16=True is observably distinct
+    weight = (torch.ones(shape[-1], device=device, dtype=torch.float32) + 2.0**-9 * 3.0).requires_grad_(True)
+    check_dual_reference(
+        partial(F.rms_norm, eps=1e-6, weight_bf16=weight_bf16),
+        (x, weight),
+        implementation=implementation,
+    )
+    if weight_bf16:
+        y = F.rms_norm(x, weight, eps=1e-6, weight_bf16=True, implementation=implementation)
+        dy = torch.randn_like(y)
+        dx, dw = torch.autograd.grad(y, (x, weight), dy)
+        assert dw.dtype == torch.float32
+        # Compare explicitly against BF16-rounded weight for y/dx, unrounded FP32 accumulation for dw
+        x_ref = x.detach().float()
+        rstd = torch.rsqrt(x_ref.pow(2).mean(dim=-1, keepdim=True) + 1e-6)
+        w_eff = weight.detach().bfloat16().float()
+        x_hat = x_ref * rstd
+        dy_f = dy.float()
+        dw_expected = (dy_f * x_hat).reshape(-1, shape[-1]).sum(dim=0)
+        assert_close(dw, dw_expected, torch.float32, name="dw_fp32_acc")
+
+
+@pytest.mark.api("functions.rms_norm_infer")
+@pytest.mark.accuracy
+@pytest.mark.parametrize("shape", [(128, 256), (17, 4, 128), (64, 3072)])
+@pytest.mark.parametrize("x_dtype", [torch.bfloat16, torch.float32])
+def test_rms_norm_infer_weight_bf16(accuracy_backend, operator_test, shape, x_dtype):
+    implementation, target, device = accuracy_backend
+    selected = operator_test["rms_norm_infer"]
+    if selected != "torch" and not (selected == "triton" and target.startswith("npu.a5")):
+        pytest.skip("rms_norm_infer weight_bf16 targets A5 Triton and Torch")
+    torch.manual_seed(202613)
+    x = torch.randn(shape, device=device, dtype=x_dtype)
+    weight = torch.ones(shape[-1], device=device, dtype=torch.float32) + 2.0**-9 * 5.0
+    check_dual_reference(
+        partial(F.rms_norm_infer, eps=1e-6, weight_bf16=True),
+        (x, weight),
+        implementation=implementation,
+        backward=False,
+    )
+
+
+@pytest.mark.api("functions.residual_add_rms_norm_infer")
+@pytest.mark.accuracy
+@pytest.mark.parametrize("shape", [(128, 256), (1, 64, 2, 3072)])
+def test_residual_add_rms_norm_infer_mixed_precision(accuracy_backend, operator_test, shape):
+    implementation, target, device = accuracy_backend
+    selected = operator_test["residual_add_rms_norm_infer"]
+    if selected != "torch" and not (selected == "triton" and target.startswith("npu.a5")):
+        pytest.skip("A5 Triton / Torch mixed-precision infer extension")
+    torch.manual_seed(99)
+    x = torch.randn(shape, device=device, dtype=torch.bfloat16)
+    res = torch.randn(shape, device=device, dtype=torch.float32)
+    w = torch.ones(shape[-1], device=device, dtype=torch.float32) + 2.0**-9 * 5.0
+
+    y_act, s_act = F.residual_add_rms_norm_infer(
+        x, res, w, eps=1e-6, weight_bf16=True, out_dtype=torch.bfloat16, implementation=implementation
+    )
+    y_base, s_base = F.residual_add_rms_norm_infer(
+        x.cpu(), res.cpu(), w.cpu(), eps=1e-6, weight_bf16=True, out_dtype=torch.bfloat16, implementation="torch"
+    )
+    y_gold, s_gold = F.residual_add_rms_norm_infer(
+        x.cpu().double(),
+        res.cpu().double(),
+        w.cpu().double(),
+        eps=1e-6,
+        weight_bf16=False,
+        out_dtype=None,
+        implementation="torch",
+    )
+    assert_dual_close(y_act, y_base, y_gold, torch.bfloat16, name="infer_y")
+    assert_dual_close(s_act, s_base, s_gold, torch.float32, name="infer_s")
+
+

@@ -4019,6 +4019,7 @@ operators:
             - tests/functions/test_attention.py
           950/native:
             - tests/functions/test_attention.py
+            - tests/functions/test_swa_extensions.py
           950/performance:
             - tests/performance/functions/test_attention.py
           950/torch_npu:
@@ -4026,6 +4027,7 @@ operators:
           950/triton:
             - tests/functions/test_attention.py
             - tests/functions/test_attention_dropout.py
+            - tests/functions/test_swa_extensions.py
       - paths:
           - mojo_opset/kernels/_npu_triton_utils.py
         jobs:
@@ -4038,6 +4040,7 @@ operators:
           950/triton:
             - tests/functions/test_attention.py
             - tests/functions/test_attention_dropout.py
+            - tests/functions/test_swa_extensions.py
       - paths:
           - mojo_opset/kernels/npu_a2_triton/swa.py
         jobs:
@@ -4056,6 +4059,7 @@ operators:
         jobs:
           950/native:
             - tests/functions/test_attention.py
+            - tests/functions/test_swa_extensions.py
           950/performance:
             - tests/performance/functions/test_attention.py
       - paths:
@@ -4069,6 +4073,7 @@ operators:
           950/triton:
             - tests/functions/test_attention.py
             - tests/functions/test_attention_dropout.py
+            - tests/functions/test_swa_extensions.py
       - paths:
           - mojo_opset/kernels/npu_torch_npu/swa.py
         jobs:
@@ -4099,6 +4104,13 @@ operators:
           950/triton:
             - tests/functions/test_attention_dropout.py
       - paths:
+          - tests/functions/test_swa_extensions.py
+        jobs:
+          950/native:
+            - tests/functions/test_swa_extensions.py
+          950/triton:
+            - tests/functions/test_swa_extensions.py
+      - paths:
           - tests/performance/functions/test_attention.py
         jobs:
           910b/performance:
@@ -4109,8 +4121,25 @@ operators:
     rules:
       - paths:
           - mojo_opset/functions/attention.py
-          - mojo_opset/kernels/_npu_triton_utils.py
           - mojo_opset/kernels/torch/attention.py
+        jobs:
+          910b/performance:
+            - tests/performance/modules/test_attention.py
+          910b/triton:
+            - tests/functions/test_attention.py
+            - tests/modules/test_attention.py
+          950/native:
+            - tests/functions/test_attention.py
+            - tests/functions/test_swa_extensions.py
+            - tests/modules/test_attention.py
+          950/performance:
+            - tests/performance/modules/test_attention.py
+          950/triton:
+            - tests/functions/test_attention.py
+            - tests/functions/test_swa_extensions.py
+            - tests/modules/test_attention.py
+      - paths:
+          - mojo_opset/kernels/_npu_triton_utils.py
         jobs:
           910b/performance:
             - tests/performance/modules/test_attention.py
@@ -4121,6 +4150,7 @@ operators:
             - tests/performance/modules/test_attention.py
           950/triton:
             - tests/functions/test_attention.py
+            - tests/functions/test_swa_extensions.py
             - tests/modules/test_attention.py
       - paths:
           - mojo_opset/kernels/npu_a2_triton/swa.py
@@ -4131,6 +4161,19 @@ operators:
             - tests/functions/test_attention.py
             - tests/modules/test_attention.py
       - paths:
+          - mojo_opset/kernels/npu_a5_native/_extension.py
+          - mojo_opset/kernels/npu_a5_native/swa.py
+          - native/src/common/npu.h
+          - native/src/npu_a5/sku_950pr/swa/**
+          - native/src/npu_a5/swa/**
+        jobs:
+          950/native:
+            - tests/functions/test_attention.py
+            - tests/functions/test_swa_extensions.py
+            - tests/modules/test_attention.py
+          950/performance:
+            - tests/performance/modules/test_attention.py
+      - paths:
           - mojo_opset/kernels/_philox.py
           - mojo_opset/kernels/npu_a5_triton/_attention_dropout.py
           - mojo_opset/kernels/npu_a5_triton/swa.py
@@ -4140,6 +4183,7 @@ operators:
             - tests/performance/modules/test_attention.py
           950/triton:
             - tests/functions/test_attention.py
+            - tests/functions/test_swa_extensions.py
             - tests/modules/test_attention.py
       - paths:
           - mojo_opset/modules/attention.py
@@ -4147,6 +4191,8 @@ operators:
           910b/performance:
             - tests/performance/modules/test_attention.py
           910b/triton:
+            - tests/modules/test_attention.py
+          950/native:
             - tests/modules/test_attention.py
           950/performance:
             - tests/performance/modules/test_attention.py
@@ -4157,12 +4203,23 @@ operators:
         jobs:
           910b/triton:
             - tests/functions/test_attention.py
+          950/native:
+            - tests/functions/test_attention.py
           950/triton:
             - tests/functions/test_attention.py
+      - paths:
+          - tests/functions/test_swa_extensions.py
+        jobs:
+          950/native:
+            - tests/functions/test_swa_extensions.py
+          950/triton:
+            - tests/functions/test_swa_extensions.py
       - paths:
           - tests/modules/test_attention.py
         jobs:
           910b/triton:
+            - tests/modules/test_attention.py
+          950/native:
             - tests/modules/test_attention.py
           950/triton:
             - tests/modules/test_attention.py

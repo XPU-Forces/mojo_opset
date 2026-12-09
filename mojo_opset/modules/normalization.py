@@ -117,16 +117,31 @@ class ResidualAddLayerNormInfer(LayerNormInfer):
 
 class ResidualAddRMSNormInfer(RMSNormInfer):
     def __init__(self, normalized_shape: int, eps: float = 1e-5, norm_pos: str = "pre", *,
+                 weight_bf16: bool = False, out_dtype: Optional[torch.dtype] = None,
                  implementation: Optional[str] = None, device=None, dtype=None):
         super().__init__(normalized_shape, eps, implementation=implementation, device=device, dtype=dtype)
         if norm_pos not in ("pre", "post"):
             raise ValueError("norm_pos must be 'pre' or 'post'")
         self.norm_pos = norm_pos
+        self.weight_bf16 = bool(weight_bf16)
+        self.out_dtype = out_dtype
 
     def forward(self, x: torch.Tensor, residual: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         return functions.residual_add_rms_norm_infer(
-            x, residual, self.weight, self.eps, norm_pos=self.norm_pos, implementation=self.implementation
+            x,
+            residual,
+            self.weight,
+            self.eps,
+            norm_pos=self.norm_pos,
+            weight_bf16=self.weight_bf16,
+            out_dtype=self.out_dtype,
+            implementation=self.implementation,
         )
 
     def extra_repr(self):
-        return super().extra_repr() + f", norm_pos={self.norm_pos!r}"
+        extra = super().extra_repr() + f", norm_pos={self.norm_pos!r}"
+        if self.weight_bf16:
+            extra += f", weight_bf16={self.weight_bf16}"
+        if self.out_dtype is not None:
+            extra += f", out_dtype={self.out_dtype}"
+        return extra

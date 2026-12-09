@@ -22,6 +22,7 @@ struct AICore_RT {
         static constexpr uint32_t L1_TOTAL_BYTES =
             A1_TOTAL_ELEMS * sizeof(InputT) +
             (K_L1_SLOTS + V_L1_SLOTS) * TILE_L1 * DIM * sizeof(InputT);
+        static constexpr bool SHARE_B2 = (2U * DIM * TILE_L0 * sizeof(InputT) > 64U * 1024U);
 
         AscendC::TBuf<AscendC::TPosition::A1> A1_tbuf;
         AscendC::TBuf<AscendC::TPosition::B1> K_B1_tbuf[K_L1_SLOTS];
@@ -42,18 +43,17 @@ struct AICore_RT {
         SWA_v5::A1Tensor<InputT, TILE_Q, TILE_L0> P_A1[P_L1_SLOTS];
         SWA_v5::B1Tensor<InputT, TILE_L1, DIM> V_B1[V_L1_SLOTS];
         SWA_v5::A2Tensor<InputT, TILE_Q, TILE_L0> P_A2;
-        SWA_v5::B2Tensor<InputT, DIM, TILE_L0> V_B2;
+        SWA_v5::B2Tensor<InputT, TILE_L0, DIM> V_B2;
         SWA_v5::CO1Tensor<float, TILE_Q, DIM> PV_CO1;
 
         __aicore__ inline void init(AscendC::TPipe& pipe) {
-            static_assert(DIM == 128, "v5 full path fixes head_dim=128");
+            static_assert(DIM == 128 || DIM == 256, "v5 full path supports head_dim in {128, 256}");
             static_assert(TILE_Q == 64 || TILE_Q == 128, "v5 full path expects TILE_Q=64 or 128");
             static_assert(TILE_L0 == 128, "v5 full path currently uses TILE_L0=128");
-            static_assert(TILE_L0 >= DIM);
             static_assert(TILE_L1 % TILE_L0 == 0 && TILE_L1 >= TILE_L0);
-            static_assert(2U * TILE_Q * TILE_L0 * sizeof(InputT) <= 64U * 1024U,
+            static_assert((TILE_Q * DIM + TILE_Q * TILE_L0) * sizeof(InputT) <= 64U * 1024U,
                 "FullPath Q/P L0A storage exceeds the 64 KiB L0A capacity");
-            static_assert(2U * DIM * TILE_L0 * sizeof(InputT) <= 64U * 1024U,
+            static_assert(DIM * TILE_L0 * sizeof(InputT) <= 64U * 1024U,
                 "FullPath K/V L0B storage exceeds the 64 KiB L0B capacity");
             static_assert(L1_TOTAL_BYTES <= 512U * 1024U,
                 "P/Q/shared-KV L1 buffers exceed the 512 KiB L1 capacity");
@@ -83,7 +83,7 @@ struct AICore_RT {
                 AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(V_B1[i].free_id);
             }
 
-            pipe.InitBuffer(Q_A2_tbuf, TILE_Q * TILE_L0 * sizeof(InputT));
+            pipe.InitBuffer(Q_A2_tbuf, TILE_Q * DIM * sizeof(InputT));
             Q_A2.tensor = Q_A2_tbuf.template Get<InputT>();
             Q_A2.alloc_id();
             AscendC::SetFlag<AscendC::HardEvent::M_MTE1>(Q_A2.free_id);
@@ -98,10 +98,16 @@ struct AICore_RT {
             K_B2.alloc_id();
             AscendC::SetFlag<AscendC::HardEvent::M_MTE1>(K_B2.free_id);
 
-            pipe.InitBuffer(V_B2_tbuf, DIM * TILE_L0 * sizeof(InputT));
-            V_B2.tensor = V_B2_tbuf.template Get<InputT>();
-            V_B2.alloc_id();
-            AscendC::SetFlag<AscendC::HardEvent::M_MTE1>(V_B2.free_id);
+            if constexpr (SHARE_B2) {
+                V_B2.tensor = K_B2.tensor;
+                V_B2.ready_id = K_B2.ready_id;
+                V_B2.free_id = K_B2.free_id;
+            } else {
+                pipe.InitBuffer(V_B2_tbuf, DIM * TILE_L0 * sizeof(InputT));
+                V_B2.tensor = V_B2_tbuf.template Get<InputT>();
+                V_B2.alloc_id();
+                AscendC::SetFlag<AscendC::HardEvent::M_MTE1>(V_B2.free_id);
+            }
 
             pipe.InitBuffer(QK_CO1_tbuf[0], TILE_Q * TILE_L0 * sizeof(float));
             QK_CO1.tensor = QK_CO1_tbuf[0].template Get<float>();

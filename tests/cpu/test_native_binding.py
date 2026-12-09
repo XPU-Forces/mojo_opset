@@ -281,3 +281,42 @@ def test_topk_and_swa_fake_do_not_load_native_library(monkeypatch, dtype, sorted
         )
         assert len(grads) == 3 and [g.shape for g in grads] == [q.shape, k.shape, v.shape]
         assert all(g.dtype == torch.bfloat16 for g in grads)
+
+
+def test_a2_legacy_abi_preserved_and_a5_extensions_rejected(monkeypatch):
+    from mojo_opset import Target
+    from mojo_opset import functions as F
+    from mojo_opset.kernels.npu_a2_native import _extension as a2_ext
+    from mojo_opset.utils import target as target_utils
+
+    monkeypatch.setattr(target_utils, "_AUTO_TARGET", Target.parse("npu.a2"))
+    monkeypatch.setattr(a2_ext, "load_ops", lambda *a, **kw: pytest.fail("fake execution loaded A2 native library"))
+    with FakeTensorMode():
+        q = torch.empty(17, 4, 128, dtype=torch.bfloat16, requires_grad=True)
+        k = torch.empty(17, 2, 128, dtype=torch.bfloat16, requires_grad=True)
+        cos = torch.empty(17, 64, dtype=torch.float32)
+        sin = torch.empty_like(cos)
+        # 5-arg paired RoPE ABI on untouched A2 native still works end-to-end
+        yq, yk = F.rope(q, k, cos, sin, unsqueeze_dim=1, implementation="native")
+        dq, dk = torch.autograd.grad((yq, yk), (q, k), (torch.empty_like(yq), torch.empty_like(yk)))
+        assert dq.shape == q.shape and dk.shape == k.shape
+        # A5/Torch-only extensions cleanly raise NotImplementedError on untouched A2 providers
+        with pytest.raises(NotImplementedError, match="A5 Triton and Torch"):
+            F.rope(q, None, cos, sin, unsqueeze_dim=1, implementation="native")
+        with pytest.raises(NotImplementedError, match="A5 Triton and Torch"):
+            F.rope(q, k, cos, sin, unsqueeze_dim=1, inverse=True, implementation="native")
+
+        # Verify supports_* guards across rope_infer / rms_norm / normalization without importing NPU Triton on pure-CPU runners
+        legacy_stub = lambda *a, **kw: (lambda *xs: xs, lambda *xs: xs)
+        for mod_name in ("position_embedding", "rms_norm", "normalization"):
+            monkeypatch.setattr(importlib.import_module(f"mojo_opset.functions.{mod_name}"), "load_impl", legacy_stub)
+        with pytest.raises(NotImplementedError, match="A5 Triton and Torch"):
+            F.rope_infer(q.detach(), None, cos, sin, head_first=False)
+        x = torch.empty(17, 128, dtype=torch.bfloat16, requires_grad=True)
+        w = torch.empty(128, dtype=torch.float32, requires_grad=True)
+        with pytest.raises(NotImplementedError, match="A5 Triton and Torch"):
+            F.rms_norm(x, w, 1e-6, weight_bf16=True)
+        with pytest.raises(NotImplementedError, match="A5 Triton and Torch"):
+            F.rms_norm_infer(x.detach(), w.detach(), 1e-6, weight_bf16=True)
+        with pytest.raises(NotImplementedError, match="A5 Triton and Torch"):
+            F.residual_add_rms_norm_infer(x.detach(), x.detach(), w.detach(), 1e-6, weight_bf16=True)

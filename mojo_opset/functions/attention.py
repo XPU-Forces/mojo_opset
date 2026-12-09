@@ -1,3 +1,4 @@
+import math
 from typing import Optional
 
 import torch
@@ -44,9 +45,11 @@ class SwaFunction(torch.autograd.Function):
         implementation,
         dropout_p=0.0,
         dropout_mask=None,
+        softcap=0.0,
     ):
         _validate_inputs(q, k, v, cu_q_lens, cu_k_lens)
         softmax_scale = q.shape[-1] ** -0.5 if softmax_scale is None else float(softmax_scale)
+        softcap = float(softcap)
         is_causal, gqa_interleave, output_f32 = bool(is_causal), bool(gqa_interleave), bool(output_f32)
         # Fused callers must reuse both wrappers from one load_impl binding.
         if hasattr(ctx, "forward_kernel") or hasattr(ctx, "backward_kernel"):
@@ -57,8 +60,13 @@ class SwaFunction(torch.autograd.Function):
         else:
             forward, backward = load_impl("swa", implementation, require_backward=True)
         ctx.forward_kernel, ctx.backward_kernel = forward, backward
-        # Keep the dropout-free ABI for providers that do not implement dropout.
-        dropout_kwargs = {"dropout_p": dropout_p, "dropout_mask": dropout_mask} if dropout_p else {}
+        # Keep the dropout-free / softcap-free ABI for providers that do not implement them.
+        extra_kwargs = {}
+        if dropout_p:
+            extra_kwargs["dropout_p"] = dropout_p
+            extra_kwargs["dropout_mask"] = dropout_mask
+        if softcap > 0.0:
+            extra_kwargs["softcap"] = softcap
         output, softmax_lse, output_cache, *mask_cache = forward(
             q,
             k,
@@ -71,10 +79,11 @@ class SwaFunction(torch.autograd.Function):
             softmax_scale,
             gqa_interleave,
             output_f32,
-            **dropout_kwargs,
+            **extra_kwargs,
         )
         dropout_mask = mask_cache[0] if dropout_p else None
         ctx.dropout_p = dropout_p
+        ctx.softcap = softcap
         ctx.is_causal = is_causal
         ctx.local_window_size = local_window_size
         ctx.global_window_size = global_window_size
@@ -89,7 +98,13 @@ class SwaFunction(torch.autograd.Function):
     @once_differentiable
     def backward(ctx, grad_output):
         q, k, v, output_cache, softmax_lse, cu_q_lens, cu_k_lens, dropout_mask = ctx.saved_tensors
-        dropout_kwargs = {"dropout_p": ctx.dropout_p, "dropout_mask": dropout_mask} if ctx.dropout_p else {}
+        extra_kwargs = {}
+        if ctx.dropout_p:
+            extra_kwargs["dropout_p"] = ctx.dropout_p
+            extra_kwargs["dropout_mask"] = dropout_mask
+        softcap = getattr(ctx, "softcap", 0.0)
+        if softcap > 0.0:
+            extra_kwargs["softcap"] = softcap
         grad_q, grad_k, grad_v = ctx.backward_kernel(
             grad_output.contiguous(),
             q,
@@ -104,9 +119,9 @@ class SwaFunction(torch.autograd.Function):
             ctx.global_window_size,
             ctx.softmax_scale,
             ctx.gqa_interleave,
-            **dropout_kwargs,
+            **extra_kwargs,
         )
-        grads = (grad_q, grad_k, grad_v) + (None,) * 11
+        grads = (grad_q, grad_k, grad_v) + (None,) * 12
         # Fused callers use an explicit context, without autograd's metadata.
         return grads[: len(ctx.needs_input_grad)] if hasattr(ctx, "needs_input_grad") else grads
 
@@ -214,6 +229,7 @@ def swa(
     implementation: Optional[str] = None,
     dropout_p: float = 0.0,
     dropout_mask: Optional[torch.Tensor] = None,
+    softcap: float = 0.0,
 ) -> torch.Tensor:
     """Packed variable-length sliding-window attention in TND layout.
 
@@ -226,10 +242,22 @@ def swa(
     Backward reuses it. Dropout=0 ignores the mask and consumes no RNG; supplying
     a mask also consumes no RNG. Currently dropout is supported by the A5 Triton
     provider; see kernels/npu_a5_triton/_attention_dropout.py for its layout.
+    When softcap > 0, scaled logits are capped via softcap * tanh(score / softcap)
+    in FP32 prior to masking and softmax.
     """
+    if isinstance(softcap, bool) or not math.isfinite(float(softcap)) or float(softcap) < 0.0:
+        raise ValueError("softcap must be a finite non-negative float")
+    softcap = float(softcap)
     dropout_p = float(dropout_p)
     if not 0.0 <= dropout_p < 1.0:
         raise ValueError("dropout_p must be in [0, 1)")
+    if torch.compiler.is_compiling():
+        if k is q:
+            k = k.view_as(k)
+        if v is q or v is k:
+            v = v.view_as(v)
+        if cu_k_lens is cu_q_lens:
+            cu_k_lens = cu_k_lens.view_as(cu_k_lens)
     return SwaFunction.apply(
         q,
         k,
@@ -245,6 +273,7 @@ def swa(
         implementation,
         dropout_p,
         dropout_mask,
+        softcap,
     )
 
 
@@ -260,6 +289,7 @@ def swa_infer(
     global_window_size: Optional[int] = None,
     softmax_scale: Optional[float] = None,
     gqa_interleave: bool = False,
+    softcap: float = 0.0,
     implementation: Optional[str] = None,
 ) -> torch.Tensor:
     """Forward-only packed TND sliding-window attention, including cached KV.
@@ -269,10 +299,14 @@ def swa_infer(
     Use swa() for training; this path invokes the inference kernel directly.
     """
     _validate_inputs(q, k, v, cu_q_lens, cu_k_lens)
+    if isinstance(softcap, bool) or not math.isfinite(float(softcap)) or float(softcap) < 0.0:
+        raise ValueError("softcap must be a finite non-negative float")
+    softcap = float(softcap)
     if torch.is_grad_enabled() and any(x.requires_grad for x in (q, k, v)):
         raise RuntimeError("swa_infer does not support autograd; use swa() or torch.no_grad()")
     forward, _ = load_impl("swa_infer", implementation)
     scale = q.shape[-1] ** -0.5 if softmax_scale is None else float(softmax_scale)
+    extra_kwargs = {"softcap": softcap} if softcap > 0.0 else {}
     return forward(
         q,
         k,
@@ -284,6 +318,7 @@ def swa_infer(
         global_window_size,
         scale,
         bool(gqa_interleave),
+        **extra_kwargs,
     )
 
 
