@@ -325,9 +325,12 @@ def swa_fwd(
     dropout_p: float = 0.0,
     dropout_mask: Optional[torch.Tensor] = None,
     softcap: float = 0.0,
+    return_lse: bool = False,
 ):
     if dropout_p:
         raise NotImplementedError("AscendC SWA does not implement dropout_p > 0")
+    if return_lse:
+        raise NotImplementedError("AscendC SWA does not support return_lse=True because backward dlse is unsupported")
     del dropout_mask
     local_window_size, global_window_size = _normalize_windows(k, local_window_size, global_window_size)
     _validate_training_options(
@@ -377,9 +380,12 @@ def swa_bwd(
     dropout_p: float = 0.0,
     dropout_mask: Optional[torch.Tensor] = None,
     softcap: float = 0.0,
+    dlse: Optional[torch.Tensor] = None,
 ):
     if dropout_p:
         raise NotImplementedError("AscendC SWA does not implement dropout_p > 0")
+    if dlse is not None:
+        raise NotImplementedError("AscendC SWA backward does not support dlse")
     del dropout_mask
     local_window_size, global_window_size = _normalize_windows(k, local_window_size, global_window_size)
     _validate_training_options(

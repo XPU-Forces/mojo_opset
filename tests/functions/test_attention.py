@@ -464,13 +464,18 @@ def test_swa_infer_compiles_as_single_leaf(accuracy_backend, operator_test):
 
 
 @pytest.mark.parametrize(
-    "op,output_f32",
+    "op,output_f32,return_lse",
     [
-        pytest.param(op, f32, marks=pytest.mark.api("functions." + op))
-        for op, f32 in [("swa", False), ("swa", True), ("flash_attention", False)]
+        pytest.param(op, f32, ret_lse, marks=pytest.mark.api("functions." + op))
+        for op, f32, ret_lse in [
+            ("swa", False, False),
+            ("swa", True, False),
+            ("swa", True, True),
+            ("flash_attention", False, False),
+        ]
     ],
 )
-def test_attention_compiles_forward_backward_leaves(accuracy_backend, operator_test, op, output_f32):
+def test_attention_compiles_forward_backward_leaves(accuracy_backend, operator_test, op, output_f32, return_lse):
     implementation, target, device = accuracy_backend
     allowed_impls = (
         ("triton", "torch_npu", "native")
@@ -481,6 +486,8 @@ def test_attention_compiles_forward_backward_leaves(accuracy_backend, operator_t
         pytest.skip("NPU leaf decomposition contract")
     if op == "swa":
         implementation = check_swa_case(accuracy_backend, output_f32=output_f32)
+        if return_lse and implementation in ("native", "torch_npu"):
+            pytest.skip(f"{implementation} SWA does not support return_lse=True")
     preload(op, implementation=implementation, target=target)
     nodes = {"forward": [], "backward": []}
 
@@ -500,7 +507,7 @@ def test_attention_compiles_forward_backward_leaves(accuracy_backend, operator_t
         # A zero-copy view keeps Q/K offsets equal without duplicating storage.
         if op == "flash_attention":
             return F.flash_attention(q, k, v, cu, cu.view_as(cu), 128, 128, causal=True, implementation=implementation)
-        return F.swa(
+        res = F.swa(
             q,
             k,
             v,
@@ -509,8 +516,10 @@ def test_attention_compiles_forward_backward_leaves(accuracy_backend, operator_t
             local_window_size=63,
             global_window_size=4,
             output_f32=output_f32,
+            return_lse=return_lse,
             implementation=implementation,
         )
+        return res[0] if return_lse else res
 
     expected_forward = {"swa_fwd"}
     expected_backward = {"swa_preprocess", "swa_dkdv", "swa_dq"}
@@ -992,4 +1001,133 @@ def test_swa_native_queue_and_guard(accuracy_backend):
     check_interleaved_streams(fn, contiguous_inputs, alt_inputs, backward=True)
     check_queued_storage_resize(fn, contiguous_inputs, backward=True)
     check_stream_storage_retirement(fn, contiguous_inputs, backward=True)
+
+
+@pytest.mark.api("functions.swa")
+@pytest.mark.accuracy
+@pytest.mark.parametrize(
+    "dim,q_heads,kv_heads,local_window,global_window,interleave,has_dlse,softcap",
+    [
+        (128, 4, 2, 128, 16, False, False, 0.0),
+        (128, 6, 2, 127, 0, False, True, 0.0),
+        (128, 6, 2, 127, 4, True, True, 0.0),
+        (128, 4, 2, None, 0, False, True, 0.0),
+        (256, 6, 2, 127, 0, False, False, 0.0),
+        (256, 6, 2, 127, 0, False, True, 0.0),
+        (256, 6, 2, 255, 4, True, True, 0.0),
+        (128, 4, 2, 127, 4, False, True, 50.0),
+    ],
+)
+def test_swa_return_lse_and_dlse_accuracy(
+    accuracy_backend, dim, q_heads, kv_heads, local_window, global_window, interleave, has_dlse, softcap
+):
+    implementation, target, device = accuracy_backend
+    if softcap > 0.0 and target.startswith("npu.a2"):
+        pytest.skip("A2 Triton SWA does not support softcap")
+    selected = check_swa_case(
+        accuracy_backend,
+        dtype=torch.bfloat16,
+        dim=dim,
+        interleave=interleave,
+        windows=(local_window, global_window),
+    )
+    if selected in ("native", "torch_npu"):
+        pytest.skip(f"{selected} SWA does not support return_lse=True")
+    generator = torch.Generator().manual_seed(29)
+    cq = torch.tensor([0, 97, 256], dtype=torch.int32, device=device)
+    ck = torch.tensor([0, 129, 320], dtype=torch.int32, device=device)
+    inputs = tuple(
+        torch.randn(tokens, heads, dim, generator=generator, dtype=torch.bfloat16).to(device).requires_grad_()
+        for tokens, heads in ((256, q_heads), (320, kv_heads), (320, kv_heads))
+    )
+    options = dict(
+        is_causal=True,
+        local_window_size=local_window,
+        global_window_size=global_window,
+        gqa_interleave=interleave,
+        output_f32=selected != "torch_npu",
+        softcap=softcap,
+        return_lse=True,
+    )
+
+    def run(q_in, k_in, v_in, *, implementation):
+        out, lse = F.swa(q_in, k_in, v_in, cq, ck, implementation=implementation, **options)
+        assert lse.shape == (q_heads, 256)
+        return (out, lse) if has_dlse else (out, lse.detach())
+
+    check_dual_reference(
+        run,
+        inputs,
+        implementation=implementation,
+        tier=2,
+    )
+
+
+@pytest.mark.reference
+def test_swa_return_lse_rejected_on_unsupported_providers():
+    from mojo_opset.kernels.npu_a5_native import swa as native_swa
+
+    mods = [native_swa]
+    if importlib.util.find_spec("torch_npu") is not None:
+        from mojo_opset.kernels.npu_torch_npu import swa as torch_npu_swa
+
+        mods.append(torch_npu_swa)
+
+    q = torch.randn(16, 4, 128, dtype=torch.bfloat16)
+    k = torch.randn(16, 2, 128, dtype=torch.bfloat16)
+    v = torch.randn_like(k)
+    cu = torch.tensor([0, 16], dtype=torch.int32)
+    for mod in mods:
+        with pytest.raises(NotImplementedError, match="return_lse"):
+            mod.swa_fwd(q, k, v, cu, cu, True, 15, 0, 128**-0.5, False, False, return_lse=True)
+        with pytest.raises(NotImplementedError, match="dlse"):
+            mod.swa_bwd(
+                q, q, k, v, q, torch.zeros(4, 16), cu, cu, True, 15, 0, 128**-0.5, False, dlse=torch.zeros(4, 16)
+            )
+
+
+@pytest.mark.reference
+def test_swa_return_lse_unused_lse_does_not_materialize_dlse():
+    from mojo_opset.functions import attention
+
+    def fake_fwd(q, k, v, cuq, cuk, is_causal, lw, gw, scale, interleave, output_f32, return_lse=False):
+        del k, v, cuq, cuk, is_causal, lw, gw, scale, interleave, output_f32, return_lse
+        out = q.clone()
+        lse = q.new_zeros((q.shape[1], q.shape[0]), dtype=torch.float32)
+        return out, lse, None
+
+    def eager_bwd(do, q, k, v, out, lse, cuq, cuk, is_causal, lw, gw, scale, interleave, dlse=None):
+        del q, out, lse, cuq, cuk, is_causal, lw, gw, scale, interleave
+        if dlse is not None:
+            raise AssertionError("unused softmax_lse should not materialize dlse in eager mode")
+        return do.clone(), torch.zeros_like(k), torch.zeros_like(v)
+
+    def compiled_bwd(do, q, k, v, out, lse, cuq, cuk, is_causal, lw, gw, scale, interleave, dlse=None):
+        del q, out, lse, cuq, cuk, is_causal, lw, gw, scale, interleave
+        grad_q = do.clone() if dlse is None else do.clone() + dlse.transpose(0, 1).unsqueeze(-1).to(do.dtype) * 0
+        return grad_q, torch.zeros_like(k), torch.zeros_like(v)
+
+    q = torch.randn(8, 2, 16, requires_grad=True)
+    k = torch.randn(8, 2, 16, requires_grad=True)
+    v = torch.randn(8, 2, 16, requires_grad=True)
+    cu = torch.tensor([0, 8], dtype=torch.int32)
+
+    orig_load = attention.load_impl
+    try:
+        attention.load_impl = lambda *args, **kwargs: (fake_fwd, eager_bwd)
+        out, _ = F.swa(q, k, v, cu, cu.view_as(cu), local_window_size=7, global_window_size=0, return_lse=True)
+        out.sum().backward()
+
+        attention.load_impl = lambda *args, **kwargs: (fake_fwd, compiled_bwd)
+
+        def fn(q, k, v):
+            out, _ = F.swa(q, k, v, cu, cu.view_as(cu), local_window_size=7, global_window_size=0, return_lse=True)
+            return out.sum()
+
+        compiled = compile_fullgraph(fn, backend="aot_eager")
+        loss = compiled(q, k, v)
+        loss.backward()
+    finally:
+        attention.load_impl = orig_load
+        torch._dynamo.reset()
 

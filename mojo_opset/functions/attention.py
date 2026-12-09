@@ -1,5 +1,7 @@
 import math
+
 from typing import Optional
+from typing import Union
 
 import torch
 
@@ -46,11 +48,13 @@ class SwaFunction(torch.autograd.Function):
         dropout_p=0.0,
         dropout_mask=None,
         softcap=0.0,
+        return_lse=False,
     ):
         _validate_inputs(q, k, v, cu_q_lens, cu_k_lens)
         softmax_scale = q.shape[-1] ** -0.5 if softmax_scale is None else float(softmax_scale)
         softcap = float(softcap)
         is_causal, gqa_interleave, output_f32 = bool(is_causal), bool(gqa_interleave), bool(output_f32)
+        return_lse = bool(return_lse)
         # Fused callers must reuse both wrappers from one load_impl binding.
         if hasattr(ctx, "forward_kernel") or hasattr(ctx, "backward_kernel"):
             forward = getattr(ctx, "forward_kernel", None)
@@ -60,13 +64,15 @@ class SwaFunction(torch.autograd.Function):
         else:
             forward, backward = load_impl("swa", implementation, require_backward=True)
         ctx.forward_kernel, ctx.backward_kernel = forward, backward
-        # Keep the dropout-free / softcap-free ABI for providers that do not implement them.
+        # Keep the optional-feature-free ABI for providers that do not implement them.
         extra_kwargs = {}
         if dropout_p:
             extra_kwargs["dropout_p"] = dropout_p
             extra_kwargs["dropout_mask"] = dropout_mask
         if softcap > 0.0:
             extra_kwargs["softcap"] = softcap
+        if return_lse:
+            extra_kwargs["return_lse"] = True
         output, softmax_lse, output_cache, *mask_cache = forward(
             q,
             k,
@@ -84,6 +90,7 @@ class SwaFunction(torch.autograd.Function):
         dropout_mask = mask_cache[0] if dropout_p else None
         ctx.dropout_p = dropout_p
         ctx.softcap = softcap
+        ctx.return_lse = return_lse
         ctx.is_causal = is_causal
         ctx.local_window_size = local_window_size
         ctx.global_window_size = global_window_size
@@ -92,12 +99,20 @@ class SwaFunction(torch.autograd.Function):
         ctx.save_for_backward(
             q, k, v, output_cache if output_f32 else output, softmax_lse, cu_q_lens, cu_k_lens, dropout_mask
         )
+        if return_lse:
+            ctx.set_materialize_grads(False)
+            return output, softmax_lse
         return output
 
     @staticmethod
     @once_differentiable
-    def backward(ctx, grad_output):
+    def backward(ctx, grad_output, grad_lse=None):
+        if grad_output is None and grad_lse is None:
+            grads = (None,) * 16
+            return grads[: len(ctx.needs_input_grad)] if hasattr(ctx, "needs_input_grad") else grads
         q, k, v, output_cache, softmax_lse, cu_q_lens, cu_k_lens, dropout_mask = ctx.saved_tensors
+        if grad_output is None:
+            grad_output = torch.zeros_like(q)
         extra_kwargs = {}
         if ctx.dropout_p:
             extra_kwargs["dropout_p"] = ctx.dropout_p
@@ -105,6 +120,8 @@ class SwaFunction(torch.autograd.Function):
         softcap = getattr(ctx, "softcap", 0.0)
         if softcap > 0.0:
             extra_kwargs["softcap"] = softcap
+        if grad_lse is not None:
+            extra_kwargs["dlse"] = grad_lse.contiguous()
         grad_q, grad_k, grad_v = ctx.backward_kernel(
             grad_output.contiguous(),
             q,
@@ -121,7 +138,7 @@ class SwaFunction(torch.autograd.Function):
             ctx.gqa_interleave,
             **extra_kwargs,
         )
-        grads = (grad_q, grad_k, grad_v) + (None,) * 12
+        grads = (grad_q, grad_k, grad_v) + (None,) * 13
         # Fused callers use an explicit context, without autograd's metadata.
         return grads[: len(ctx.needs_input_grad)] if hasattr(ctx, "needs_input_grad") else grads
 
@@ -230,7 +247,8 @@ def swa(
     dropout_p: float = 0.0,
     dropout_mask: Optional[torch.Tensor] = None,
     softcap: float = 0.0,
-) -> torch.Tensor:
+    return_lse: bool = False,
+) -> Union[torch.Tensor, tuple[torch.Tensor, torch.Tensor]]:
     """Packed variable-length sliding-window attention in TND layout.
 
     output_f32 retains an extra FP32 output for backward accuracy; otherwise
@@ -244,6 +262,9 @@ def swa(
     provider; see kernels/npu_a5_triton/_attention_dropout.py for its layout.
     When softcap > 0, scaled logits are capped via softcap * tanh(score / softcap)
     in FP32 prior to masking and softmax.
+    When return_lse is True, returns ``(output, softmax_lse)`` where
+    ``softmax_lse`` has shape ``[num_q_heads, total_q_tokens]`` (FP32, natural
+    log) and participates in autograd via ``dlse`` in backward.
     """
     if isinstance(softcap, bool) or not math.isfinite(float(softcap)) or float(softcap) < 0.0:
         raise ValueError("softcap must be a finite non-negative float")
@@ -274,6 +295,7 @@ def swa(
         dropout_p,
         dropout_mask,
         softcap,
+        return_lse,
     )
 
 
