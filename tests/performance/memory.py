@@ -1,9 +1,6 @@
 """Allocator-tracked device memory, measured separately from timing/profiling."""
 
 
-from tests.performance._workload import StatefulWorkload
-
-
 def measure_memory(workload, adapter, device):
     runtime = adapter.runtime
     names = ("memory_allocated", "max_memory_allocated", "reset_peak_memory_stats")
@@ -18,18 +15,11 @@ def measure_memory(workload, adapter, device):
     runtime.reset_peak_memory_stats(device)
     # Timing already warmed every instance. Keep outputs alive through completion.
     # No profiler, eviction buffer, empty_cache or timing events in this pass.
-    prior_peak = 0
     for fn in functions:
-        if isinstance(fn, StatefulWorkload):
-            # Retain prior measurements and exclude allocations from this reset.
-            prior_peak = max(prior_peak, int(runtime.max_memory_allocated(device)))
-            fn.prepare()
-            runtime.synchronize()
-            runtime.reset_peak_memory_stats(device)
         result = fn()
         runtime.synchronize()
         del result
-    peak = max(prior_peak, int(runtime.max_memory_allocated(device)))
+    peak = int(runtime.max_memory_allocated(device))
     return {
         "baseline_allocated_bytes": allocated,
         "peak_allocated_bytes": peak,

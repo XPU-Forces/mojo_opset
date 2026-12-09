@@ -665,16 +665,9 @@ def test_timing_measurement_modes_and_input_rotation(monkeypatch):
         "record_function",
         contextmanager(lambda _: (prof_calls.append("start"), (yield), prof_calls.append("end"))[1]),
     )
-    stateful = timing.StatefulWorkload(lambda: prof_calls.append(0), lambda: prof_calls.append("reset"))
-    prof_res = timing.measure(
-        [stateful], prof_adapter, timers=["profiler"], warmup=3, repeats=3,
-        make_flush_buffer=lambda: SimpleNamespace(fill_=lambda _: prof_calls.append("flush")),
-    )
+    prof_res = timing.measure([lambda: prof_calls.append(0)], prof_adapter, timers=["profiler"], warmup=3, repeats=3)
     before = prof_calls[prof_calls.index("capture") + 1 : prof_calls.index("start")]
     assert [v for v in before if isinstance(v, int)] == [0] * 3
-    for index, action in enumerate(prof_calls):
-        if action == "start":
-            assert prof_calls[index - 3:index] == ["reset", "flush", "sync"]
     assert prof_res["profiler_span_us"]["samples"] == [2.0] * 3
 
     # Event-batched timing without per-call sync.
@@ -707,53 +700,6 @@ def test_timing_measurement_modes_and_input_rotation(monkeypatch):
     assert event_calls[-8:] == ["sync", "event", "b", "a", "b", "a", "event", "sync"]
     with pytest.raises(ValueError, match="batch must"):
         timing.measure([lambda: None, lambda: None], event_adapter, timers=["event"], batch=0)
-
-
-@pytest.mark.parametrize("timer", ["event", "e2e"])
-def test_stateful_measurement_restores_input_outside_timer(monkeypatch, timer):
-    calls = []
-    clock = iter(range(0, 6000, 1000))
-    monkeypatch.setattr(timing.time, "perf_counter_ns", lambda: (calls.append("clock"), next(clock))[1])
-
-    class Event:
-        def __init__(self, **kwargs):
-            pass
-
-        def record(self):
-            calls.append("clock")
-
-        def elapsed_time(self, other):
-            return 0.001
-
-    def make_workload(name):
-        ready = False
-
-        def prepare():
-            nonlocal ready
-            ready = True
-            calls.append(("prepare", name))
-
-        def run():
-            nonlocal ready
-            assert ready
-            ready = False
-            calls.append(("run", name))
-
-        return timing.StatefulWorkload(run, prepare)
-
-    workloads = [make_workload("a"), make_workload("b")]
-    adapter = SimpleNamespace(runtime=SimpleNamespace(Event=Event, synchronize=lambda: calls.append("sync")))
-    result = timing.measure(workloads, adapter, timers=[timer], warmup=1, repeats=3)
-    assert result[f"{timer}_us"]["samples"] == [1.0] * 3
-    clocks = [position for position, call in enumerate(calls) if call == "clock"]
-    sampled = clocks[-6:]
-    for start, end, name in zip(sampled[::2], sampled[1::2], ("b", "a", "b"), strict=True):
-        assert calls[start - 2:start] == [("prepare", name), "sync"]
-        expected = [("run", name), "sync"] if timer == "e2e" else [("run", name)]
-        assert calls[start + 1:end] == expected
-
-    with pytest.raises(ValueError, match="Event batching is unavailable"):
-        timing.measure(workloads, adapter, timers=["event"], warmup=1, repeats=3, batch=2)
 
 
 def _report(samples=(100, 100, 100)):
@@ -867,34 +813,6 @@ def test_report_comparison_validation_and_cli_contracts(tmp_path):
     protected.write_text(original_json)
     assert main([str(protected), str(protected), "--output", str(protected)]) == 2
     assert protected.read_text() == original_json
-
-
-def test_stateful_memory_measurement_excludes_reset_allocations():
-    state = {"input": 3, "peak": 100}
-    inputs = []
-    operation_peaks = iter((140, 120))
-
-    def prepare():
-        state.update(input=3, peak=999)
-
-    def run():
-        inputs.append(state["input"])
-        state["input"] *= 2
-        state["peak"] = next(operation_peaks)
-
-    def reset_peak(device):
-        state["peak"] = 100
-
-    runtime = SimpleNamespace(
-        synchronize=lambda: None,
-        memory_allocated=lambda device: 100,
-        max_memory_allocated=lambda device: state["peak"],
-        reset_peak_memory_stats=reset_peak,
-    )
-    workload = timing.StatefulWorkload(run, prepare)
-    measured = measure_memory([workload, workload], SimpleNamespace(runtime=runtime), "fake:1")
-    assert inputs == [3, 3]
-    assert measured == {"baseline_allocated_bytes": 100, "peak_allocated_bytes": 140, "incremental_peak_bytes": 40}
 
 
 def test_memory_measurement_and_report_comparison(tmp_path):
