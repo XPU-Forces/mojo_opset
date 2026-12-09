@@ -25,6 +25,14 @@ PACK_CASES = [
     (16, [1, 2, 3, 4, 5, 6, 7, 8] * 2, 256),
 ]
 
+# Zero-length sequences and the all-empty group (N == 0, Lmax == 0).
+ZERO_LENGTH_PATTERNS = [
+    [3, 0, 4],  # zero-length sequence in the middle
+    [0, 5, 0],  # zero-length sequences at both ends
+    [0, 0, 0],  # every sequence empty: N == 0
+    [0],  # a single empty sequence: Lmax == 0
+]
+
 
 @pytest.mark.api("functions.pack_seq")
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16, torch.float16])
@@ -62,6 +70,29 @@ def test_pack_seq_3d(accuracy_backend, dtype):
 
 
 @pytest.mark.api("functions.pack_seq")
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16, torch.float16])
+@pytest.mark.parametrize("lengths_list", ZERO_LENGTH_PATTERNS)
+@pytest.mark.accuracy
+def test_pack_seq_zero_length(accuracy_backend, lengths_list, dtype):
+    implementation, _, device = accuracy_backend
+    B, Lmax, D = len(lengths_list), max(lengths_list), 16
+    x = torch.randn(sum(lengths_list), D, device=device, dtype=dtype)
+    lengths = torch.tensor(lengths_list, device=device)
+
+    actual = F.pack_seq(x, lengths, implementation=implementation)
+    expected = F.pack_seq(x, lengths, implementation="torch")
+
+    assert actual.shape == (B, Lmax, D)
+    assert_close(actual, expected, rtol=0, atol=0)
+    # A zero-length sequence must be pad end to end. Guard Lmax > 0 so the
+    # slice is never empty (the all-empty group is covered by the shape check).
+    if Lmax > 0:
+        for b, length in enumerate(lengths_list):
+            if length == 0:
+                assert torch.all(actual[b] == -float("inf"))
+
+
+@pytest.mark.api("functions.pack_seq")
 @pytest.mark.parametrize("pad_value", [-100.0, -10.0, 0.0, 10.0, 100.0, -float("inf")])
 @pytest.mark.accuracy
 def test_pack_seq_custom_pad(accuracy_backend, pad_value):
@@ -83,7 +114,8 @@ def test_pack_seq_custom_pad(accuracy_backend, pad_value):
 def test_pack_seq_uint8(accuracy_backend):
     implementation, _, device = accuracy_backend
     lengths_list = [4, 6]
-    x = torch.randint(0, 255, (10, 16), device=device, dtype=torch.uint8)
+    # Keep valid bytes in [1, 255] so none can collide with the 0 pad.
+    x = torch.randint(1, 256, (10, 16), device=device, dtype=torch.uint8)
     lengths = torch.tensor(lengths_list, device=device)
 
     actual = F.pack_seq(x, lengths, pad_value=0, implementation=implementation)
@@ -110,6 +142,40 @@ def test_pack_seq_strided_input(accuracy_backend):
 
 
 @pytest.mark.api("functions.pack_seq")
+@pytest.mark.accuracy
+def test_pack_seq_non_contiguous_lengths(accuracy_backend):
+    implementation, _, device = accuracy_backend
+    lengths_list = [3, 0, 4, 2]
+    storage = torch.empty(2 * len(lengths_list), device=device, dtype=torch.int32)
+    storage[::2] = torch.tensor(lengths_list, device=device)
+    lengths = storage[::2]
+    assert not lengths.is_contiguous()
+    x = torch.randn(sum(lengths_list), 16, device=device, dtype=torch.float16)
+
+    actual = F.pack_seq(x, lengths, implementation=implementation)
+    expected = F.pack_seq(x, lengths, implementation="torch")
+
+    assert actual.shape == (4, 4, 16)
+    assert_close(actual, expected, rtol=0, atol=0)
+
+
+@pytest.mark.api("functions.pack_seq")
+@pytest.mark.accuracy
+def test_pack_seq_empty_3d(accuracy_backend):
+    implementation, _, device = accuracy_backend
+    lengths_list = [0, 0]
+    x = torch.randn(0, 4, 16, device=device, dtype=torch.float16)
+    lengths = torch.tensor(lengths_list, device=device)
+
+    actual = F.pack_seq(x, lengths, implementation=implementation)
+    expected = F.pack_seq(x, lengths, implementation="torch")
+
+    assert actual.shape == (2, 0, 4, 16)
+    assert actual.numel() == 0
+    assert_close(actual, expected, rtol=0, atol=0)
+
+
+@pytest.mark.api("functions.pack_seq")
 @pytest.mark.bitwise
 def test_pack_seq_bitwise(accuracy_backend):
     implementation, _, device = accuracy_backend
@@ -132,7 +198,8 @@ def test_pack_seq_bitwise(accuracy_backend):
 )
 def test_pack_seq_rejects_bad_lengths(lengths_list, message):
     x = torch.randn(10, 4)
-    lengths = torch.tensor(lengths_list)
+    # Explicit int64 so the empty case exercises the size check, not the dtype check.
+    lengths = torch.tensor(lengths_list, dtype=torch.int64)
     with pytest.raises(ValueError, match=message):
         F.pack_seq(x, lengths, implementation="torch")
 
@@ -157,11 +224,12 @@ def test_pack_seq_rejects_1d_input():
 
 @pytest.mark.reference
 @pytest.mark.api("functions.pack_seq")
-def test_pack_seq_rejects_bad_uint8_pad():
+@pytest.mark.parametrize("pad_value", [-1.0, 0.0, 256])
+def test_pack_seq_rejects_bad_uint8_pad(pad_value):
     x = torch.randint(0, 255, (10, 4), dtype=torch.uint8)
     lengths = torch.tensor([5, 5])
     with pytest.raises(ValueError, match="uint8"):
-        F.pack_seq(x, lengths, pad_value=-1.0, implementation="torch")
+        F.pack_seq(x, lengths, pad_value=pad_value, implementation="torch")
 
 
 @pytest.mark.reference

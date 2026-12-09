@@ -65,37 +65,37 @@ def pack_seq_fwd(
     pad_constexpr: int | float = int(pad_value) if is_uint8 else float(pad_value)
 
     original_shape = x.shape
-    if x.ndim > 2:
-        x_2d = x.reshape(original_shape[0], -1)
-    else:
-        x_2d = x
+    x_2d = x.flatten(1)
     D = x_2d.shape[1]
     if not x_2d.is_contiguous():
         x_2d = x_2d.contiguous()
 
     B = lengths.numel()
     Lmax = int(lengths.max().item())
-    lengths_i = lengths.to(torch.int32)
+    # The kernel reads lengths linearly, so a strided view must be densified.
+    lengths_i = lengths.to(torch.int32).contiguous()
     starts = torch.cumsum(lengths_i, 0, dtype=torch.int32) - lengths_i
 
     out = torch.empty((B, Lmax, D), device=x.device, dtype=x.dtype)
 
-    blk = _pick_block(Lmax * D)
-    grid = (B, triton.cdiv(Lmax * D, blk))
-    _pack_seq_kernel[grid](
-        x_2d,
-        out,
-        lengths_i,
-        starts,
-        D,
-        Lmax,
-        B,
-        PAD_VALUE=pad_constexpr,
-        PAD_IS_UINT8=is_uint8,
-        BLOCK=blk,
-        num_warps=4,
-        num_stages=2,
-    )
+    # A2 rejects a grid dimension of 0, so skip the launch when there is no work.
+    if Lmax > 0 and D > 0:
+        blk = _pick_block(Lmax * D)
+        grid = (B, triton.cdiv(Lmax * D, blk))
+        _pack_seq_kernel[grid](
+            x_2d,
+            out,
+            lengths_i,
+            starts,
+            D,
+            Lmax,
+            B,
+            PAD_VALUE=pad_constexpr,
+            PAD_IS_UINT8=is_uint8,
+            BLOCK=blk,
+            num_warps=4,
+            num_stages=2,
+        )
 
     if x.ndim > 2:
         out = out.reshape((B, Lmax) + original_shape[1:])
