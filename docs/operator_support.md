@@ -61,8 +61,8 @@ supported shapes, dtypes and options.
 | `static_quant` | triton | triton |
 | `store_lowrank` | triton | triton |
 | `store_paged_kv_cache` | triton | triton |
-| `swa` | triton, torch_npu | triton, torch_npu |
-| `swa_infer` | triton | triton |
+| `swa` | triton, torch_npu | triton, torch_npu, native |
+| `swa_infer` | triton | triton, native |
 | `swiglu` | triton, torch_npu, native | triton, torch_npu |
 | `top_k_sampling` | triton | triton |
 | `topk_infer` | — | native |

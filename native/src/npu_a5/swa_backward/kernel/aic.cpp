@@ -3,7 +3,7 @@
 #include "kernel/runtime.h"
 #include "kernel/task_scheduler.h"
 
-namespace SWA_v5::Backward {
+namespace SWA_v5::SWA_BWD_NS {
 
 struct AicStageTask {
     TaskInfo task;
@@ -864,4 +864,4 @@ private:
     AscendC::TEventID fix_to_scalar_event_;
 };
 
-}  // namespace SWA_v5::Backward
+}  // namespace SWA_v5::SWA_BWD_NS

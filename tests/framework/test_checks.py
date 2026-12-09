@@ -65,6 +65,7 @@ def test_selection_config_errors_and_composite_requirements(monkeypatch):
     "implementation,target,dtype,dim,skipped",
     [
         ("native", "npu.a5.950pr", torch.bfloat16, 128, False),
+        ("native", "npu.a5.950pr", torch.bfloat16, 256, False),
         ("native", "npu.a5.950dt", torch.float32, 128, True),
         ("native", "npu.a5.950pr", torch.bfloat16, 96, True),
         ("triton", "npu.a5.950pr", torch.float32, 96, False),
@@ -73,7 +74,7 @@ def test_selection_config_errors_and_composite_requirements(monkeypatch):
 def test_a5_native_swa_case_selection(implementation, target, dtype, dim, skipped):
     backend = (implementation, target, "npu")
     if skipped:
-        with pytest.raises(pytest.skip.Exception, match="BF16 head_dim=128"):
+        with pytest.raises(pytest.skip.Exception, match=r"BF16 head_dim in \(128, 256\)"):
             check_swa_case(backend, dtype=dtype, dim=dim)
     else:
         assert check_swa_case(backend, dtype=dtype, dim=dim) == implementation

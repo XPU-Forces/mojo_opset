@@ -1,5 +1,6 @@
 """Device-independent inference normalization semantics."""
 
+import torch
 import torch.nn.functional as F
 
 
@@ -7,8 +8,15 @@ def layer_norm_infer_fwd(x, weight, bias, eps):
     return F.layer_norm(x, (x.shape[-1],), weight, bias, eps).to(x.dtype).contiguous()
 
 
-def rms_norm_infer_fwd(x, weight, eps):
+def rms_norm_infer_fwd(x, weight, eps, weight_bf16=False):
+    if weight_bf16 and weight is not None and weight.dtype != torch.bfloat16:
+        compute_dtype = torch.float32 if x.dtype in (torch.float16, torch.bfloat16) else x.dtype
+        w_eff = weight.to(torch.bfloat16).to(compute_dtype)
+        return F.rms_norm(x.to(compute_dtype), (x.shape[-1],), w_eff, eps).to(x.dtype).contiguous()
     return F.rms_norm(x, (x.shape[-1],), weight, eps).to(x.dtype).contiguous()
+
+
+rms_norm_infer_fwd.supports_weight_bf16 = True
 
 
 def group_rms_norm_infer_fwd(input_groups, weight, eps):
@@ -25,7 +33,25 @@ def residual_add_layer_norm_infer_fwd(x, residual, weight, bias, eps):
     return layer_norm_infer_fwd(summed, weight, bias, eps), summed
 
 
-def residual_add_rms_norm_infer_fwd(x, residual, weight, eps):
+def residual_add_rms_norm_infer_fwd(x, residual, weight, eps, weight_bf16=False, out_dtype=None):
     # Match MojoResidualAddRMSNorm's rounding boundary before normalization.
-    summed = x + residual
-    return rms_norm_infer_fwd(summed, weight, eps), summed
+    if not weight_bf16 and out_dtype is None and x.dtype == residual.dtype:
+        summed = x + residual
+        return rms_norm_infer_fwd(summed, weight, eps), summed
+    res_dtype = residual.dtype
+    resolved_out_dtype = res_dtype if out_dtype is None else out_dtype
+    add_dtype = torch.float64 if (x.dtype == torch.float64 or res_dtype == torch.float64) else torch.float32
+    summed = (residual.to(add_dtype) + x.to(add_dtype)).to(res_dtype).contiguous()
+    compute_dtype = torch.float32 if res_dtype in (torch.float16, torch.bfloat16) else res_dtype
+    values = summed.to(compute_dtype)
+    rstd = torch.rsqrt(values.pow(2).mean(dim=-1, keepdim=True) + eps)
+    w_eff = (
+        weight.to(torch.bfloat16).to(compute_dtype)
+        if (weight_bf16 and weight.dtype != torch.bfloat16)
+        else weight.to(compute_dtype)
+    )
+    normed = (values * rstd * w_eff).to(resolved_out_dtype).contiguous()
+    return normed, summed
+
+
+residual_add_rms_norm_infer_fwd.supports_mixed_precision = True

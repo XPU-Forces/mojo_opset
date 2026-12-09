@@ -430,6 +430,14 @@ def _load_dropout_mask(
 
 
 @triton.jit
+def _tanh_f32(x):
+    ax = tl.abs(x)
+    e = tl.math.exp(-2.0 * ax)
+    t = (1.0 - e) / (1.0 + e)
+    return tl.where(x >= 0.0, t, -t)
+
+
+@triton.jit
 def _sdpa_acc_fwd_MxN(
     acc_ptr,
     l_i,
@@ -446,6 +454,8 @@ def _sdpa_acc_fwd_MxN(
     fp8_v: tl.constexpr,
     dropout_keep=None,
     inverse_keep_prob: tl.constexpr = 1.0,
+    softcap=0.0,
+    HAS_SOFTCAP: tl.constexpr = False,
 ):
     if mask is False:
         return acc_ptr, l_i, m_i
@@ -458,6 +468,8 @@ def _sdpa_acc_fwd_MxN(
     # tl.extra.cann.extension.compile_hint(qk, "tile_cube_loop")
 
     qk = qk * qk_scale
+    if HAS_SOFTCAP:
+        qk = softcap * _tanh_f32(qk * (1.0 / softcap))
     if mask is not None and mask is not True:
         qk = tl.where(mask, qk, -1e6)  # 32B # bool
 
@@ -492,7 +504,7 @@ def _sdpa_acc_fwd_MxN(
 
 
 @libentry()
-@triton.jit
+@triton.jit(do_not_specialize=["bsz", "softcap"])
 def _sdpa_infer_kernel(
     o_ptr,
     q_ptr,
@@ -502,6 +514,7 @@ def _sdpa_infer_kernel(
     cu_q_lens_ptr,
     cu_total_seq_lens_ptr,
     scale,
+    softcap,
     stride_ot,
     stride_oh,
     stride_od,
@@ -527,6 +540,7 @@ def _sdpa_infer_kernel(
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
     BLOCK_D: tl.constexpr,
+    HAS_SOFTCAP: tl.constexpr = False,
 ):
     tl.static_assert(HEAD_DIM <= BLOCK_D, "BLOCK_SIZE_D should not be less than HEAD_DIM")
     pid = tl.program_id(0)
@@ -641,6 +655,10 @@ def _sdpa_infer_kernel(
                     BLOCK_N,
                     BLOCK_D,
                     v_ptr.dtype.element_ty == tl.float8e5,
+                    None,
+                    1.0,
+                    softcap,
+                    HAS_SOFTCAP,
                 )
 
             cur_o_block_ptr = tl.make_block_ptr(
@@ -660,17 +678,17 @@ def swa_infer_fwd(
     q: torch.Tensor, k: torch.Tensor, v: torch.Tensor,
     cu_q_lens: torch.Tensor, cu_k_lens: torch.Tensor,
     is_causal: bool, local_window_size: Optional[int], global_window_size: Optional[int],
-    softmax_scale: float, gqa_interleave: bool,
+    softmax_scale: float, gqa_interleave: bool, softcap: float = 0.0,
 ) -> torch.Tensor:
     if is_causal and local_window_size is None and global_window_size is None:
         local_window_size = k.shape[0]
     return swa_infer_impl(q, k, v, cu_q_lens, cu_k_lens, is_causal, local_window_size,
-                          global_window_size, softmax_scale, gqa_interleave)
+                          global_window_size, softmax_scale, gqa_interleave, softcap=softcap)
 
 
 @swa_infer_fwd.register_fake
 def _swa_infer_fake(q, k, v, cu_q_lens, cu_k_lens, is_causal, local_window_size,
-                    global_window_size, softmax_scale, gqa_interleave):
+                    global_window_size, softmax_scale, gqa_interleave, softcap=0.0):
     return torch.empty_like(q, memory_format=torch.contiguous_format)
 
 
@@ -685,11 +703,12 @@ def swa_infer_impl(
     global_window_size: Optional[int] = None,
     softmax_scale: Optional[float] = None,
     gqa_interleave: bool = False,
+    softcap: float = 0.0,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     if global_window_size is None:
         global_window_size = 0
 
-    if q.dtype == torch.float32:
+    if q.dtype == torch.float32 or q.shape[-1] > 128:
         BLOCK_M = 64
         BLOCK_N = 64
     else:
@@ -727,6 +746,7 @@ def swa_infer_impl(
         cu_q_lens,
         cu_total_seq_lens,
         softmax_scale,
+        float(softcap),
         o.stride(0),
         o.stride(1),
         o.stride(2),
@@ -752,6 +772,7 @@ def swa_infer_impl(
         BLOCK_M,
         BLOCK_N,
         BLOCK_D,
+        softcap > 0.0,
         enable_ubuf_saving=True,
         limit_auto_multi_buffer_of_local_buffer="no-l0c",
         limit_auto_multi_buffer_buffer="no-limit",
@@ -919,6 +940,10 @@ def _swa_paged_prefill_kernel(
                     BLOCK_N,
                     BLOCK_D,
                     v_ptr.dtype.element_ty == tl.float8e5,
+                    None,
+                    1.0,
+                    0.0,
+                    False,
                 )
 
             cur_o_block_ptr = tl.make_block_ptr(
@@ -1594,7 +1619,7 @@ def swa_paged_decode_impl(
 # Packed batches change bsz and the token-derived LSE leading stride at runtime.
 # Keep the fixed contiguous Q/K/V/O strides specialized for alignment lowering.
 @libentry()
-@triton.jit(do_not_specialize=["bsz", "stride_lse_h", "dropout_row_words"])
+@triton.jit(do_not_specialize=["bsz", "stride_lse_h", "dropout_row_words", "softcap"])
 def _swa_fwd_kernel(
     o_ptr,
     o_f32_ptr,
@@ -1606,6 +1631,7 @@ def _swa_fwd_kernel(
     cu_q_lens_ptr,
     cu_total_seq_lens_ptr,
     scale,
+    softcap,
     dropout_mask_ptr,
     dropout_row_words,
     DROPOUT_P: tl.constexpr,
@@ -1638,6 +1664,7 @@ def _swa_fwd_kernel(
     HEAD_DIM: tl.constexpr,
     BLOCK_D: tl.constexpr,
     OUTPUT_F32: tl.constexpr,
+    HAS_SOFTCAP: tl.constexpr,
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
 ):
@@ -1781,6 +1808,8 @@ def _swa_fwd_kernel(
                     v_ptr.dtype.element_ty == tl.float8e5,
                     dropout_keep,
                     1.0 / (1.0 - DROPOUT_P),
+                    softcap,
+                    HAS_SOFTCAP,
                 )
 
             lse_i = m_i + tl.math.log(l_i)
@@ -1825,23 +1854,28 @@ def swa_fwd_impl(
     output_f32: bool = False,
     dropout_p: float = 0.0,
     dropout_mask: Optional[torch.Tensor] = None,
+    softcap: float = 0.0,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     # mask_size, mask = get_aux_mask()
 
     if global_window_size is None:
         global_window_size = 0
 
+    tot_q_toks, num_q_heads, head_dim = q.shape
+    tot_kv_toks, num_kv_heads, _ = k.shape
+    large_row = q.dtype == torch.float32 or head_dim > 128
+    fwd_block_m = 64 if (dropout_p or large_row) else 128
+    fwd_block_n = 64 if large_row else 128
+
     causal_mask = get_mask_causal_with_window(
-        128,
-        128,
+        fwd_block_m if large_row else 128,
+        fwd_block_n,
         local_window_size,
         global_window_size
     )
     causal_mask_m_size, causal_mask_n_size = causal_mask.shape
 
     bsz = cu_q_lens.shape[0] - 1
-    tot_q_toks, num_q_heads, head_dim = q.shape
-    tot_kv_toks, num_kv_heads, _ = k.shape
     o = torch.zeros_like(q, memory_format=torch.contiguous_format)
     softmax_lse = torch.zeros((num_q_heads, tot_q_toks), dtype=torch.float32, device=q.device) + float("-inf")
 
@@ -1871,6 +1905,7 @@ def swa_fwd_impl(
         cu_q_lens,
         cu_total_seq_lens,
         softmax_scale,
+        float(softcap),
         dropout_mask,
         dropout_mask.shape[-1] if dropout_mask is not None else 0,
         dropout_p,
@@ -1903,13 +1938,14 @@ def swa_fwd_impl(
         head_dim,
         BLOCK_D,
         output_f32,
+        softcap > 0.0,
         limit_auto_multi_buffer_buffer="no-limit",
         hfusion_enable_multiple_consumer_fusion=True,
         intra_cache_num=3,
         inter_cache_num=2,
         enable_buffer_insert_optimization=True,
         enable_ub_refine_opt = True,
-        **{**SWA_FWD_OPTIONS, "BLOCK_M": 64 if dropout_p else 128},
+        **{**SWA_FWD_OPTIONS, "BLOCK_M": fwd_block_m, "BLOCK_N": fwd_block_n},
     )
     if output_f32:
         return o, softmax_lse, o_f32
@@ -1983,6 +2019,8 @@ def _sdpa_single_block_bwd_dkdv(
     fp8_v: tl.constexpr,
     dropout_keep=None,
     inverse_keep_prob: tl.constexpr = 1.0,
+    softcap=0.0,
+    HAS_SOFTCAP: tl.constexpr = False,
 ):
     if mask is False:
         return dk_ptr, dv_ptr
@@ -1996,6 +2034,10 @@ def _sdpa_single_block_bwd_dkdv(
     qk = tl.dot(q, k_T)
     # tl.extra.cann.extension.compile_hint(qk, "tile_cube_loop")
     qk = qk * qk_scale
+    if HAS_SOFTCAP:
+        t_cap = _tanh_f32(qk * (1.0 / softcap))
+        qk = softcap * t_cap
+        cap_deriv = 1.0 - t_cap * t_cap
 
     # -- Compute p ----
     # Softmax weights p = exp(qk - lse.unsqueeze(1))
@@ -2020,7 +2062,10 @@ def _sdpa_single_block_bwd_dkdv(
         dp = tl.where(dropout_keep, dp * inverse_keep_prob, 0.0)
 
     # dsT = pT * (dpT - dT)
-    ds = p * (dp - d[:, None]) * qk_scale
+    ds = p * (dp - d[:, None])
+    if HAS_SOFTCAP:
+        ds = ds * cap_deriv
+    ds = ds * qk_scale
     ds_cast = ds.to(q.dtype)
 
     # -- Compute dK ----
@@ -2060,6 +2105,8 @@ def _sdpa_single_block_bwd_dq(
     DROPOUT_LOCAL: tl.constexpr = None,
     DROPOUT_P: tl.constexpr = 0.0,
     inverse_keep_prob: tl.constexpr = 1.0,
+    softcap=0.0,
+    HAS_SOFTCAP: tl.constexpr = False,
 ):
     if mask is False:
         return dq_ptr
@@ -2071,6 +2118,10 @@ def _sdpa_single_block_bwd_dq(
     qk = tl.dot(q, k_T)  # [BLOCK_M, BLOCK_N]
     # tl.extra.cann.extension.compile_hint(qk, "tile_cube_loop")
     qk = qk * qk_scale
+    if HAS_SOFTCAP:
+        t_cap = _tanh_f32(qk * (1.0 / softcap))
+        qk = softcap * t_cap
+        cap_deriv = 1.0 - t_cap * t_cap
 
     # -- Compute p ----
     # Softmax weights p = exp(qk - lse)
@@ -2105,7 +2156,10 @@ def _sdpa_single_block_bwd_dq(
         dp = tl.where(dropout_keep, dp * inverse_keep_prob, 0.0)
 
     # ds = p * (dp - d)
-    ds = p * (dp - d[:, None]) * qk_scale
+    ds = p * (dp - d[:, None])
+    if HAS_SOFTCAP:
+        ds = ds * cap_deriv
+    ds = ds * qk_scale
     if mask is not None and mask is not True:
         # Padded dot products can contain NaNs; zero probabilities alone
         # do not suppress them before the dQ reduction.
@@ -2120,6 +2174,9 @@ def _sdpa_single_block_bwd_dq(
 
 
 def _swa_dropout_prune(configs, named_args, **kwargs):
+    if named_args["HEAD_DIM"] > 128 or named_args["q_ptr"].dtype == torch.float32:
+        return [c for c in configs if c.kwargs["BLOCK_M"] == 64 and c.kwargs["BLOCK_N"] == 64]
+    configs = [c for c in configs if c.kwargs["BLOCK_M"] == 128]
     if named_args["DROPOUT_P"]:
         return [config for config in configs if config.kwargs["BLOCK_N"] == 64]
     return configs
@@ -2130,12 +2187,14 @@ def _swa_dropout_prune(configs, named_args, **kwargs):
     configs=[
         triton.Config({"BLOCK_M": 128, "BLOCK_N": BN, "multibuffer": True})
         for BN in [64, 128]
+    ] + [
+        triton.Config({"BLOCK_M": 64, "BLOCK_N": 64, "multibuffer": False}),
     ],
     key=["HEAD_DIM", "NUM_KV_HEADS", "IS_CAUSAL", "GLOBAL_WINDOW", "LOCAL_WINDOW", "DROPOUT_P"],
     prune_configs_by={"early_config_prune": _swa_dropout_prune},
 )
 # The packed batch size and [head, token] leading strides vary with the batch.
-@triton.jit(do_not_specialize=["bsz", "stride_delta_h", "stride_lse_h", "dropout_row_words"])
+@triton.jit(do_not_specialize=["bsz", "stride_delta_h", "stride_lse_h", "dropout_row_words", "softcap"])
 def _swa_bwd_dkdv_kernel(
     dk_ptr,
     dv_ptr,
@@ -2149,6 +2208,7 @@ def _swa_bwd_dkdv_kernel(
     cu_q_lens_ptr,
     cu_total_seq_lens_ptr,
     scale,
+    softcap,
     dropout_mask_ptr,
     dropout_row_words,
     DROPOUT_P: tl.constexpr,
@@ -2185,6 +2245,7 @@ def _swa_bwd_dkdv_kernel(
     GQA_INTERLEAVE: tl.constexpr,
     HEAD_DIM: tl.constexpr,
     BLOCK_D: tl.constexpr,
+    HAS_SOFTCAP: tl.constexpr,
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
 ):
@@ -2416,6 +2477,8 @@ def _swa_bwd_dkdv_kernel(
                                 v_ptr.dtype.element_ty == tl.float8e5,
                                 dropout_keep,
                                 1.0 / (1.0 - DROPOUT_P),
+                                softcap,
+                                HAS_SOFTCAP,
                             )
                     tl.extra.cann.extension.compile_hint(dv, "matmul_at_least_once")
                     tl.extra.cann.extension.compile_hint(dk, "matmul_at_least_once")
@@ -2442,9 +2505,13 @@ def _swa_bwd_dkdv_kernel(
 
 # Noncausal or dropout dQ needs smaller tiles to fit the UB budget.
 @libentry()
-@triton.heuristics({"BLOCK_M": lambda args: 128 if args["IS_CAUSAL"] and not args["DROPOUT_P"] else 64})
+@triton.heuristics({
+    "BLOCK_M": lambda args: 64
+    if (not args["IS_CAUSAL"] or args["DROPOUT_P"] or args["HEAD_DIM"] > 128 or args["q_ptr"].dtype == torch.float32)
+    else 128
+})
 # The packed batch size and [head, token] leading strides vary with the batch.
-@triton.jit(do_not_specialize=["bsz", "stride_delta_h", "stride_lse_h", "dropout_row_words"])
+@triton.jit(do_not_specialize=["bsz", "stride_delta_h", "stride_lse_h", "dropout_row_words", "softcap"])
 def _swa_bwd_dq_kernel(
     dq_ptr,
     do_ptr,
@@ -2457,6 +2524,7 @@ def _swa_bwd_dq_kernel(
     cu_q_lens_ptr,
     cu_total_seq_lens_ptr,
     scale,
+    softcap,
     dropout_mask_ptr,
     dropout_row_words,
     DROPOUT_P: tl.constexpr,
@@ -2490,6 +2558,7 @@ def _swa_bwd_dq_kernel(
     GQA_INTERLEAVE: tl.constexpr,
     HEAD_DIM: tl.constexpr,
     BLOCK_D: tl.constexpr,
+    HAS_SOFTCAP: tl.constexpr,
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
 ):
@@ -2638,6 +2707,8 @@ def _swa_bwd_dq_kernel(
                     LOCAL_WINDOW,
                     DROPOUT_P,
                     1.0 / (1.0 - DROPOUT_P),
+                    softcap,
+                    HAS_SOFTCAP,
                 )
 
             # cur_dq_block_ptr = tl.advance(dq_block_ptr, (q_block_start.to(tl.int32), 0))
@@ -2703,20 +2774,23 @@ def swa_dkdv(
     gqa_interleave: bool,
     dropout_p: float = 0.0,
     dropout_mask: Optional[torch.Tensor] = None,
+    softcap: float = 0.0,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     # mask_size, mask = get_aux_mask()
-
-    causal_mask = get_mask_causal_with_window(
-        128,
-        128,
-        local_window_size,
-        global_window_size
-    )
-    causal_mask_m_size, causal_mask_n_size = causal_mask.shape
 
     bsz = cu_q_lens.shape[0] - 1
     tot_q_toks, num_q_heads, head_dim = q.shape
     tot_kv_toks, num_kv_heads, _ = k.shape
+    large_row = q.dtype == torch.float32 or head_dim > 128
+    mask_tile = 64 if large_row else 128
+
+    causal_mask = get_mask_causal_with_window(
+        mask_tile,
+        mask_tile,
+        local_window_size,
+        global_window_size
+    )
+    causal_mask_m_size, causal_mask_n_size = causal_mask.shape
 
     o = o.contiguous()
     do = do.contiguous()
@@ -2745,6 +2819,7 @@ def swa_dkdv(
         cu_q_lens,
         cu_total_seq_lens,
         softmax_scale,
+        float(softcap),
         dropout_mask,
         dropout_mask.shape[-1] if dropout_mask is not None else 0,
         dropout_p,
@@ -2781,6 +2856,7 @@ def swa_dkdv(
         gqa_interleave,
         head_dim,
         BLOCK_D,
+        softcap > 0.0,
         limit_auto_multi_buffer_buffer="no-limit",
         hfusion_enable_multiple_consumer_fusion=True,
         unit_flag=unit_flag,
@@ -2808,6 +2884,7 @@ def _swa_dkdv_fake(
     gqa_interleave,
     dropout_p=0.0,
     dropout_mask=None,
+    softcap=0.0,
 ):
     return (
         torch.empty_like(k, memory_format=torch.contiguous_format),
@@ -2833,15 +2910,19 @@ def swa_dq(
     gqa_interleave: bool,
     dropout_p: float = 0.0,
     dropout_mask: Optional[torch.Tensor] = None,
+    softcap: float = 0.0,
 ) -> torch.Tensor:
     # mask_size, mask = get_aux_mask()
-
-    causal_mask = get_mask_causal_with_window(128, 128, local_window_size, global_window_size)
-    causal_mask_m_size, causal_mask_n_size = causal_mask.shape
 
     bsz = cu_q_lens.shape[0] - 1
     tot_q_toks, num_q_heads, head_dim = q.shape
     tot_kv_toks, num_kv_heads, _ = k.shape
+    large_row = q.dtype == torch.float32 or head_dim > 128
+    mask_tile = 64 if large_row else 128
+    dq_options = {**SWA_DQ_OPTIONS, "BLOCK_N": 64, "multibuffer": False} if large_row else SWA_DQ_OPTIONS
+
+    causal_mask = get_mask_causal_with_window(mask_tile, mask_tile, local_window_size, global_window_size)
+    causal_mask_m_size, causal_mask_n_size = causal_mask.shape
 
     o = o.contiguous()
     do = do.contiguous()
@@ -2868,6 +2949,7 @@ def swa_dq(
         cu_q_lens,
         cu_total_seq_lens,
         softmax_scale,
+        float(softcap),
         dropout_mask,
         dropout_mask.shape[-1] if dropout_mask is not None else 0,
         dropout_p,
@@ -2901,13 +2983,14 @@ def swa_dq(
         gqa_interleave,
         head_dim,
         BLOCK_D,
+        softcap > 0.0,
         limit_auto_multi_buffer_buffer="no-limit",
         hfusion_enable_multiple_consumer_fusion=True,
         unit_flag=unit_flag,
         limit_auto_multi_buffer_of_local_buffer="no-l0c",
         intra_cache_num=3,
         inter_cache_num=2,
-        **SWA_DQ_OPTIONS,
+        **dq_options,
     )
 
     return dq
@@ -2931,6 +3014,7 @@ def _swa_dq_fake(
     gqa_interleave,
     dropout_p=0.0,
     dropout_mask=None,
+    softcap=0.0,
 ):
     return torch.empty_like(q, memory_format=torch.contiguous_format)
 
@@ -2951,6 +3035,7 @@ def swa_bwd_impl(
     gqa_interleave: bool,
     dropout_p: float = 0.0,
     dropout_mask: Optional[torch.Tensor] = None,
+    softcap: float = 0.0,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     delta = swa_preprocess(do, o)
     args = (
@@ -2970,6 +3055,7 @@ def swa_bwd_impl(
         gqa_interleave,
         dropout_p,
         dropout_mask,
+        softcap,
     )
     dk, dv = swa_dkdv(*args)
     dq = swa_dq(*args)
@@ -2983,7 +3069,7 @@ def swa_bwd_impl(
     schema="(Tensor q, Tensor k, Tensor v, Tensor cu_q_lens, Tensor cu_k_lens, "
            "bool is_causal, SymInt? local_window_size, SymInt? global_window_size, "
            "float softmax_scale, bool gqa_interleave, bool output_f32=False, "
-           "float dropout_p=0.0, Tensor? dropout_mask=None) -> (Tensor, Tensor, Tensor?)",
+           "float dropout_p=0.0, Tensor? dropout_mask=None, float softcap=0.0) -> (Tensor, Tensor, Tensor?)",
 )
 def _swa_fwd(
     q: torch.Tensor,
@@ -2999,6 +3085,7 @@ def _swa_fwd(
     output_f32: bool = False,
     dropout_p: float = 0.0,
     dropout_mask: Optional[torch.Tensor] = None,
+    softcap: float = 0.0,
 ) -> Tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor]]:
     if is_causal and local_window_size is None and global_window_size is None:
         local_window_size = k.shape[0]
@@ -3016,6 +3103,7 @@ def _swa_fwd(
         output_f32,
         dropout_p,
         dropout_mask,
+        softcap,
     )
     # Do not return O twice: custom-op outputs cannot alias each other.
     return result if output_f32 else (result[0], result[1], None)
@@ -3036,8 +3124,9 @@ def _swa_fwd_fake(
     output_f32=False,
     dropout_p=0.0,
     dropout_mask=None,
+    softcap=0.0,
 ):
-    del k, v, cu_q_lens, cu_k_lens, is_causal
+    del k, v, cu_q_lens, cu_k_lens, is_causal, softcap
     del local_window_size, global_window_size, softmax_scale, gqa_interleave
     return (
         torch.empty_like(q, memory_format=torch.contiguous_format),
@@ -3060,6 +3149,7 @@ def swa_fwd(
     output_f32=False,
     dropout_p=0.0,
     dropout_mask=None,
+    softcap=0.0,
 ):
     if dropout_p:
         expected = (
@@ -3090,6 +3180,7 @@ def swa_fwd(
         output_f32,
         dropout_p,
         dropout_mask,
+        softcap,
     )
     return (*result, dropout_mask) if dropout_p else result
 
@@ -3110,6 +3201,7 @@ def swa_bwd(
     gqa_interleave: bool,
     dropout_p: float = 0.0,
     dropout_mask: Optional[torch.Tensor] = None,
+    softcap: float = 0.0,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     if is_causal and local_window_size is None and global_window_size is None:
         local_window_size = k.shape[0]
@@ -3129,6 +3221,7 @@ def swa_bwd(
         gqa_interleave,
         dropout_p,
         dropout_mask,
+        softcap,
     )
 
 
