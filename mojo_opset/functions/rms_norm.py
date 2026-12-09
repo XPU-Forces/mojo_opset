@@ -20,7 +20,9 @@ class RmsNormFunction(torch.autograd.Function):
         forward, backward = load_impl("rms_norm", implementation, require_backward=True)
         if weight_bf16:
             if not getattr(forward, "supports_weight_bf16", False):
-                raise NotImplementedError("rms_norm with weight_bf16=True is currently supported on A5 Triton and Torch")
+                raise NotImplementedError(
+                    "rms_norm with weight_bf16=True is currently supported on A5 Triton and Torch"
+                )
             output, rstd = forward(x, weight, eps, True)
         else:
             output, rstd = forward(x, weight, eps)
@@ -33,11 +35,13 @@ class RmsNormFunction(torch.autograd.Function):
     @once_differentiable
     def backward(ctx, grad_output):
         x, weight, rstd = ctx.saved_tensors
-        grad_contig = grad_output.contiguous()
+        grad_in = (
+            grad_output if getattr(ctx.backward_kernel, "supports_strided_grad", False) else grad_output.contiguous()
+        )
         if ctx.weight_bf16:
-            grad_x, grad_weight = ctx.backward_kernel(grad_contig, x, weight, rstd, True)
+            grad_x, grad_weight = ctx.backward_kernel(grad_in, x, weight, rstd, True)
         else:
-            grad_x, grad_weight = ctx.backward_kernel(grad_contig, x, weight, rstd)
+            grad_x, grad_weight = ctx.backward_kernel(grad_in, x, weight, rstd)
         return grad_x, grad_weight, None, None, None
 
 

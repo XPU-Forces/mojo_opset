@@ -14,7 +14,7 @@ from mojo_opset.kernels._triton_utils import ceil_div
 from mojo_opset.kernels._triton_utils import torch_to_triton_dtype
 COL_BLOCKING_THRESHOLD = 10240
 COL_BLOCKING_BWD_THRESHOLD = 2048
-_STRIDED_MAX_D = 1024
+_STRIDED_MAX_D = 4096
 
 
 def _use_rmsnorm_fma_nr() -> bool:
@@ -610,7 +610,7 @@ def _rmsnorm_reduce_dw_kernel(
 
 
 @libentry()
-@triton.jit
+@triton.jit(do_not_specialize=["T", "H", "D", "stride_xt", "stride_xh"])
 def _strided_rmsnorm_fwd_kernel(
     Y_ptr,
     X_ptr,
@@ -628,26 +628,31 @@ def _strided_rmsnorm_fwd_kernel(
     WEIGHT_BF16: tl.constexpr = False,
     USE_FMA_NR: tl.constexpr = False,
 ):
-    pid = tl.program_id(0)
-    num_progs = tl.num_programs(0)
+    pid = tl.program_id(0).to(tl.int64)
+    num_progs = tl.num_programs(0).to(tl.int64)
+    t_i64 = T.to(tl.int64)
+    h_i64 = H.to(tl.int64)
+    d_i64 = D.to(tl.int64)
+    sxt = stride_xt.to(tl.int64)
+    sxh = stride_xh.to(tl.int64)
 
-    cols = tl.arange(0, BLOCK_D)
-    col_mask = cols < D
+    cols = tl.arange(0, BLOCK_D).to(tl.int64)
+    col_mask = cols < d_i64
     w = tl.load(W_ptr + cols, mask=col_mask, other=0.0)
     if WEIGHT_BF16:
         w = w.to(tl.bfloat16)
     w_f32 = w.to(tl.float32)
 
-    for t in range(pid, T, num_progs):
-        x_base = X_ptr + t * stride_xt
-        y_base = Y_ptr + t * H * D
-        r_base = RSTD_ptr + t * H
+    for t in range(pid, t_i64, num_progs):
+        x_base = X_ptr + t * sxt
+        y_base = Y_ptr + t * h_i64 * d_i64
+        r_base = RSTD_ptr + t * h_i64
         for h0 in range(0, H, BLOCK_M):
-            h_off = h0 + tl.arange(0, BLOCK_M)
-            h_mask = h_off < H
+            h_off = h0 + tl.arange(0, BLOCK_M).to(tl.int64)
+            h_mask = h_off < h_i64
             mask = h_mask[:, None] & col_mask[None, :]
 
-            x_f32 = tl.load(x_base + h_off[:, None] * stride_xh + cols[None, :], mask=mask, other=0.0).to(tl.float32)
+            x_f32 = tl.load(x_base + h_off[:, None] * sxh + cols[None, :], mask=mask, other=0.0).to(tl.float32)
             var = tl.sum(x_f32 * x_f32, axis=1) / D
             _v = var + eps
             rstd = tl.rsqrt(_v)
@@ -657,11 +662,11 @@ def _strided_rmsnorm_fwd_kernel(
                 tl.store(r_base + h_off, rstd, mask=h_mask)
 
             y = (x_f32 * rstd[:, None]) * w_f32[None, :]
-            tl.store(y_base + h_off[:, None] * D + cols[None, :], y.to(Y_ptr.dtype.element_ty), mask=mask)
+            tl.store(y_base + h_off[:, None] * d_i64 + cols[None, :], y.to(Y_ptr.dtype.element_ty), mask=mask)
 
 
 @libentry()
-@triton.jit
+@triton.jit(do_not_specialize=["T", "H", "D", "stride_xt", "stride_xh", "stride_dyt", "stride_dyh"])
 def _strided_rmsnorm_bwd_kernel(
     dY_ptr,
     dX_ptr,
@@ -680,11 +685,18 @@ def _strided_rmsnorm_bwd_kernel(
     BLOCK_M: tl.constexpr,
     WEIGHT_BF16: tl.constexpr = False,
 ):
-    pid = tl.program_id(0)
-    num_progs = tl.num_programs(0)
+    pid = tl.program_id(0).to(tl.int64)
+    num_progs = tl.num_programs(0).to(tl.int64)
+    t_i64 = T.to(tl.int64)
+    h_i64 = H.to(tl.int64)
+    d_i64 = D.to(tl.int64)
+    sxt = stride_xt.to(tl.int64)
+    sxh = stride_xh.to(tl.int64)
+    sdyt = stride_dyt.to(tl.int64)
+    sdyh = stride_dyh.to(tl.int64)
 
-    cols = tl.arange(0, BLOCK_D)
-    col_mask = cols < D
+    cols = tl.arange(0, BLOCK_D).to(tl.int64)
+    col_mask = cols < d_i64
     w = tl.load(W_ptr + cols, mask=col_mask, other=0.0)
     if WEIGHT_BF16:
         w = w.to(tl.bfloat16)
@@ -692,18 +704,18 @@ def _strided_rmsnorm_bwd_kernel(
     dw_acc = tl.zeros((BLOCK_D,), dtype=tl.float32)
     inv_d = 1.0 / D
 
-    for t in range(pid, T, num_progs):
-        x_base = X_ptr + t * stride_xt
-        dy_base = dY_ptr + t * stride_dyt
-        dx_base = dX_ptr + t * H * D
-        r_base = RSTD_ptr + t * H
+    for t in range(pid, t_i64, num_progs):
+        x_base = X_ptr + t * sxt
+        dy_base = dY_ptr + t * sdyt
+        dx_base = dX_ptr + t * h_i64 * d_i64
+        r_base = RSTD_ptr + t * h_i64
         for h0 in range(0, H, BLOCK_M):
-            h_off = h0 + tl.arange(0, BLOCK_M)
-            h_mask = h_off < H
+            h_off = h0 + tl.arange(0, BLOCK_M).to(tl.int64)
+            h_mask = h_off < h_i64
             mask = h_mask[:, None] & col_mask[None, :]
 
-            x_f32 = tl.load(x_base + h_off[:, None] * stride_xh + cols[None, :], mask=mask, other=0.0).to(tl.float32)
-            dy_f32 = tl.load(dy_base + h_off[:, None] * stride_dyh + cols[None, :], mask=mask, other=0.0).to(tl.float32)
+            x_f32 = tl.load(x_base + h_off[:, None] * sxh + cols[None, :], mask=mask, other=0.0).to(tl.float32)
+            dy_f32 = tl.load(dy_base + h_off[:, None] * sdyh + cols[None, :], mask=mask, other=0.0).to(tl.float32)
             rstd = tl.load(r_base + h_off, mask=h_mask, other=0.0)
 
             x_hat = x_f32 * rstd[:, None]
@@ -712,19 +724,21 @@ def _strided_rmsnorm_bwd_kernel(
             m = dy_f32 * w_f32[None, :]
             c = tl.sum(m * x_f32, axis=1) * (rstd * rstd * inv_d)
             dx = (m - x_f32 * c[:, None]) * rstd[:, None]
-            tl.store(dx_base + h_off[:, None] * D + cols[None, :], dx.to(dX_ptr.dtype.element_ty), mask=mask)
+            tl.store(dx_base + h_off[:, None] * d_i64 + cols[None, :], dx.to(dX_ptr.dtype.element_ty), mask=mask)
 
-    tl.store(dW_part_ptr + pid * D + cols, dw_acc, mask=col_mask)
+    tl.store(dW_part_ptr + pid * d_i64 + cols, dw_acc, mask=col_mask)
 
 
 def _strided_block_m(D: int) -> int:
-    if D <= 128:
-        return 32
     if D <= 256:
         return 32
     if D <= 512:
         return 16
-    return 8
+    if D <= 1024:
+        return 8
+    if D <= 2048:
+        return 4
+    return 2
 
 
 def _strided_block_m_bwd(D: int) -> int:
@@ -734,7 +748,11 @@ def _strided_block_m_bwd(D: int) -> int:
         return 16
     if D <= 512:
         return 8
-    return 4
+    if D <= 1024:
+        return 4
+    if D <= 2048:
+        return 2
+    return 1
 
 
 def _launch_strided_rmsnorm_fwd(
@@ -1147,4 +1165,5 @@ def _rms_norm_infer_fake(x, weight, eps, weight_bf16=False):
     return torch.empty_like(x, memory_format=torch.contiguous_format)
 
 
+rms_norm_bwd.supports_strided_grad = True
 rms_norm_infer_fwd.supports_weight_bf16 = True
