@@ -18,12 +18,28 @@ _COEFF_CHANNELS = _COMB_START + _COMB_CHANNELS
 _ALPHA_COUNT = 3
 
 # Parts of the FP32 weight approximation: high value and scaled residual.
-_RESIDUAL_SCALE = tl.constexpr(256.0)
 _PACKED_CHANNELS = 2 * _COEFF_CHANNELS
+# Normalize unusually small or large weight rows before conversion to x.dtype.
+_PACKED_PEAK_EXP = tl.constexpr(-4)
+_MIN_UNSCALED_EXP = tl.constexpr(-14)
+_MAX_UNSCALED_EXP = tl.constexpr(0)
+_FP32_EXP_BIAS = tl.constexpr(127)
+_FP32_MANTISSA_BITS = tl.constexpr(23)
+_FP16_MAX = tl.constexpr(65504.0)
+_POWER_OF_TWO_LIMIT = tl.constexpr(126)
+_FP32_MIN_NORMAL = tl.constexpr(2.0**-126)
+# Two FP32 ULPs at the channel peak separate terms at risk in the main dot.
+_FP32_GROUP_EXP_GAP = _FP32_MANTISSA_BITS - 1
+# Keep the original residual scale when it resolves the channel's weights.
+_DEFAULT_RESIDUAL_SHIFT = tl.constexpr(8)
+_MIN_DEFAULT_RESIDUAL_EXP = tl.constexpr(-22)
+_MAX_DEFAULT_RESIDUAL_EXP = tl.constexpr(-2)
+# Use more of FP16's exponent range when the residual and small terms compete.
+_FP16_WIDEN_RESIDUAL_GAP = tl.constexpr(20)
 
 # Tile sizes selected on Ascend 910B3. The Cube computes the 48 channels in
 # 32- and 16-channel tiles while the two Vector subcores share the token rows.
-_PACK_K_TILE = 2048
+_PACK_K_TILE = 4096
 _PROJECTION_M_TILE = 64
 _PROJECTION_K_TILE = 1024
 _SQUARE_K_TILE = 512
@@ -38,15 +54,82 @@ _K_PHASE_COUNT = tl.constexpr(8)
 _K_PHASE_STRIDE = tl.constexpr(3)
 
 
+@triton.jit
+def _power_of_two(exp):
+    return ((exp.to(tl.int32) + _FP32_EXP_BIAS) << _FP32_MANTISSA_BITS).to(tl.float32, bitcast=True)
+
+
+@triton.jit
+def _peak_exponent(max_abs):
+    return (max_abs.to(tl.uint32, bitcast=True) >> _FP32_MANTISSA_BITS).to(tl.int32) - _FP32_EXP_BIAS
+
+
+@triton.jit
+def _scaled_high(weight, scale, peak):
+    # Separate very small terms from the large FP32 Cube accumulation.
+    scaled = weight * scale
+    threshold = _power_of_two(tl.maximum(-_POWER_OF_TWO_LIMIT, peak - _FP32_GROUP_EXP_GAP)) * scale
+    high = tl.where(tl.abs(scaled) < threshold, 0.0, scaled)
+    return scaled, high
+
+
 @triton.jit(do_not_specialize=["K"])
-def _pack_projection_weights(Phi, Packed, K, BLOCK: tl.constexpr):
-    n = tl.program_id(1)
-    k = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
-    weight = tl.load(Phi + n * K + k, k < K, 0)
-    high = weight.to(Packed.dtype.element_ty)
-    low = ((weight - high.to(tl.float32)) * _RESIDUAL_SCALE).to(Packed.dtype.element_ty)
-    tl.store(Packed + n * K + k, high, k < K)
-    tl.store(Packed + (n + _COEFF_CHANNELS) * K + k, low, k < K)
+def _pack_projection_weights(Phi, Packed, Restore, K, BLOCK: tl.constexpr):
+    n = tl.program_id(0)
+    lane = tl.arange(0, BLOCK)
+    max_abs = tl.full((), 0, tl.float32)
+    for start in range(0, K, BLOCK):
+        k = start + lane
+        phi = tl.load(Phi + n * K + k, k < K, 0)
+        max_abs = tl.maximum(max_abs, tl.max(tl.abs(phi), 0))
+    peak = _peak_exponent(max_abs)
+    high_shift = tl.where(
+        (peak >= _MIN_UNSCALED_EXP) & (peak <= _MAX_UNSCALED_EXP),
+        0,
+        _PACKED_PEAK_EXP - peak,
+    )
+    high_shift = tl.maximum(-_POWER_OF_TWO_LIMIT, tl.minimum(_POWER_OF_TWO_LIMIT, high_shift))
+    high_scale = _power_of_two(high_shift)
+    max_residual = tl.full((), 0, tl.float32)
+    max_small = tl.full((), 0, tl.float32)
+    for start in range(0, K, BLOCK):
+        k = start + lane
+        weight = tl.load(Phi + n * K + k, k < K, 0)
+        scaled, high_input = _scaled_high(weight, high_scale, peak)
+        high = high_input.to(Packed.dtype.element_ty)
+        residual = scaled - high.to(tl.float32)
+        max_small = tl.maximum(max_small, tl.max(tl.abs(scaled - high_input), 0))
+        max_residual = tl.maximum(max_residual, tl.max(tl.abs(residual), 0))
+        tl.store(Packed + n * K + k, high, k < K)
+    residual_peak = _peak_exponent(max_residual)
+    low_shift = tl.where(
+        (residual_peak < _MIN_DEFAULT_RESIDUAL_EXP) | (residual_peak > _MAX_DEFAULT_RESIDUAL_EXP),
+        _PACKED_PEAK_EXP - residual_peak,
+        _DEFAULT_RESIDUAL_SHIFT,
+    )
+    low_shift = tl.maximum(-_POWER_OF_TWO_LIMIT, tl.minimum(_POWER_OF_TWO_LIMIT, low_shift))
+    low_scale = _power_of_two(low_shift)
+    low_restore = _power_of_two(-low_shift)
+    if Packed.dtype.element_ty == tl.float16:
+        small_peak = _peak_exponent(max_small)
+        widen = (max_small > 0.0) & (small_peak < residual_peak - _FP16_WIDEN_RESIDUAL_GAP)
+        # Map the largest residual to finite FP16 and retain the smallest terms
+        # in the residual plane, including terms represented as FP16 subnormals.
+        wide_restore = tl.maximum(max_residual * (1.0 / _FP16_MAX), _FP32_MIN_NORMAL)
+        low_scale = tl.where(widen, 1.0 / wide_restore, low_scale)
+        low_restore = tl.where(widen, wide_restore, low_restore)
+    tl.store(Restore + n, _power_of_two(-high_shift))
+    tl.store(Restore + _COEFF_CHANNELS + n, low_restore)
+    for start in range(0, K, BLOCK):
+        k = start + lane
+        weight = tl.load(Phi + n * K + k, k < K, 0)
+        scaled, high_input = _scaled_high(weight, high_scale, peak)
+        high = high_input.to(Packed.dtype.element_ty)
+        low = (scaled - high.to(tl.float32)) * low_scale
+        if Packed.dtype.element_ty == tl.float16:
+            low = tl.clamp(low, -_FP16_MAX, _FP16_MAX)
+        low = low.to(Packed.dtype.element_ty)
+        tl.store(Packed + (n + _COEFF_CHANNELS) * K + k, low, k < K)
 
 
 @triton.jit
@@ -107,11 +190,15 @@ def _mhc_coefficients_kernel(
 
 
 @triton.jit
-def _read_compensated(Project, row, channel, live, T):
+def _read_compensated(Project, Restore, row, channel, live, T, inv_rms):
     offset = row[None, :] + channel[:, None] * T
     high = tl.load(Project + offset, live[None, :], 0)
     low = tl.load(Project + offset + _COEFF_CHANNELS * T, live[None, :], 0)
-    return high + low * (1.0 / _RESIDUAL_SCALE)
+    high_restore = tl.load(Restore + channel)[:, None]
+    low_restore = tl.load(Restore + channel + _COEFF_CHANNELS)[:, None]
+    # Normalize both Cube accumulators before restoring the FP32 weight scale.
+    inv_rms = inv_rms[None, :]
+    return (high * inv_rms + (low * inv_rms) * low_restore) * high_restore
 
 
 @triton.jit
@@ -136,6 +223,7 @@ def _sinkhorn(matrix, eps):
 def _coefficients(
     Project,
     Square,
+    Restore,
     Alpha,
     Bias,
     Pre,
@@ -152,15 +240,13 @@ def _coefficients(
     d = tl.arange(0, _HC_MULT)
     channels = tl.arange(0, _COMB_CHANNELS) + _COMB_START
     square = tl.load(Square + m, live, 0)
-    p0 = _read_compensated(Project, m, d, live, T)
-    p1 = _read_compensated(Project, m, d + _HC_MULT, live, T)
-    scores = _read_compensated(Project, m, channels, live, T)
-
     inv_rms = tl.rsqrt(square * inv_width + norm_eps)
-    pre = tl.sigmoid(p0 * inv_rms[None, :] * tl.load(Alpha) + tl.load(Bias + d)[:, None]) + hc_eps
-    post = 2.0 * tl.sigmoid(p1 * inv_rms[None, :] * tl.load(Alpha + 1) + tl.load(Bias + _HC_MULT + d)[:, None])
-    scale = inv_rms * tl.load(Alpha + 2)
-    logits = scores * scale[None, :] + tl.load(Bias + channels)[:, None]
+    p0 = _read_compensated(Project, Restore, m, d, live, T, inv_rms)
+    p1 = _read_compensated(Project, Restore, m, d + _HC_MULT, live, T, inv_rms)
+    scores = _read_compensated(Project, Restore, m, channels, live, T, inv_rms)
+    pre = tl.sigmoid(p0 * tl.load(Alpha) + tl.load(Bias + d)[:, None]) + hc_eps
+    post = 2.0 * tl.sigmoid(p1 * tl.load(Alpha + 1) + tl.load(Bias + _HC_MULT + d)[:, None])
+    logits = scores * tl.load(Alpha + 2) + tl.load(Bias + channels)[:, None]
     matrix = _sinkhorn(tl.reshape(logits, (_HC_MULT, _HC_MULT, BM)), hc_eps)
 
     tl.store(Pre + m[:, None] * _HC_MULT + d[None, :], tl.trans(pre), live[:, None])
@@ -184,8 +270,8 @@ def _forward(x, phi, alpha, bias, rms_norm_eps):
         project = torch.empty((_PACKED_CHANNELS.value, tokens), **aux)
         square = torch.empty((tokens,), **aux)
         packed = torch.empty((_PACKED_CHANNELS.value, width), device=x.device, dtype=x.dtype)
-        pack_grid = (triton.cdiv(width, _PACK_K_TILE), coeff_channels)
-        _pack_projection_weights[pack_grid](phi, packed, width, _PACK_K_TILE)
+        restore = torch.empty((_PACKED_CHANNELS.value,), **aux)
+        _pack_projection_weights[(coeff_channels,)](phi, packed, restore, width, _PACK_K_TILE)
         cube_k_tiles = triton.cdiv(width, _PROJECTION_K_TILE)
         _mhc_coefficients_kernel[(triton.cdiv(tokens, _PROJECTION_M_TILE),)](
             x,
@@ -203,6 +289,7 @@ def _forward(x, phi, alpha, bias, rms_norm_eps):
         _coefficients[(triton.cdiv(tokens, _COEFFICIENT_M_TILE),)](
             project,
             square,
+            restore,
             alpha,
             bias,
             pre,
