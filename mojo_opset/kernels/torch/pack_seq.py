@@ -9,7 +9,7 @@ def pack_seq_fwd(
     pad_value: float | int = -float("inf"),
 ) -> torch.Tensor:
     original_shape = x.shape
-    x_2d = x.reshape(original_shape[0], -1) if x.ndim > 2 else x
+    x_2d = x.flatten(1)
 
     lens = lengths.tolist()
     B = len(lens)
