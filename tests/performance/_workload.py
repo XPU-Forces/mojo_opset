@@ -1,22 +1,8 @@
 """Build a repeatable public-autograd workload outside the timed region."""
 
-from dataclasses import dataclass
-from typing import Callable
-
 import torch
 
 from torch.utils._pytree import tree_leaves
-
-
-@dataclass(frozen=True)
-class StatefulWorkload:
-    """Restore mutable inputs before eviction and before each timed invocation."""
-
-    run: Callable
-    prepare: Callable
-
-    def __call__(self):
-        return self.run()
 
 
 def training(call, inputs, phase, *, grad_factory=torch.randn_like):
