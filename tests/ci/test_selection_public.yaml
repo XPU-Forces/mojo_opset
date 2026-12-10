@@ -1166,7 +1166,6 @@ operators:
     rules:
       - paths:
           - mojo_opset/functions/indexed_gate_rms_norm_scale_shift.py
-          - mojo_opset/functions/__init__.py
           - mojo_opset/kernels/torch/indexed_gate_rms_norm_scale_shift.py
           - mojo_opset/kernels/torch/__init__.py
           - tests/functions/test_indexed_gate_rms_norm_scale_shift.py
