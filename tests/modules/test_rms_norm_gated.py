@@ -328,6 +328,10 @@ def test_rms_norm_gated_compiled(accuracy_backend, backend):
     implementation, target, device = accuracy_backend
     if not target.startswith("npu.") or implementation == "torch":
         pytest.skip("NPU contiguous-output contract")
+    if target.startswith("npu.a2"):
+        # The A2 triton-ascend build routes launches through AutoTilingTuner.run,
+        # which Dynamo lists in SKIP_DIRS; fullgraph compile cannot trace it.
+        pytest.skip("A2 triton-ascend autotuner is not Dynamo-traceable")
     implementation = implementation or "triton"
     T, D, dtype = 64, 128, torch.float16
     x = torch.randn(T, D, device=device, dtype=dtype, requires_grad=True)
