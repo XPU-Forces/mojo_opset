@@ -41,6 +41,8 @@ def _build_cases():
     for dt in (BF16, FP16, FP32):
         for act in (None, "silu"):
             cases.append((4, 256, 4, dt, act, False, False, 0, "2d", False))
+            # bias must still apply when the weight is omitted
+            cases.append((4, 256, 4, dt, act, True, False, 0, "2d", False))
 
     # extreme hidden sizes (masked BD tail / single row)
     for d in (1, 3, 7, 513, 1023, 2047, 4096, 16384):
