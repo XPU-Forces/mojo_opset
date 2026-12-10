@@ -194,9 +194,6 @@ def causal_conv1d_update_fwd(
     receives ``x``; advance it with ``head = (head + 1) % W`` per decoding step.
     """
     shape = x.shape
-    if weight is not None and x.shape[-1] != weight.shape[0] and x.dim() >= 3:
-        x = x.reshape(x.shape[0], x.shape[1], -1)
-
     D = x.shape[-1]
     N = x.numel() // D
     # The state layout fixes W even when the weights are omitted.
