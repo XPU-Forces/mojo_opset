@@ -69,6 +69,7 @@ from .situ_and_mul import situ_and_mul
 from .store_lowrank import store_lowrank
 from .swiglu import swiglu
 from .topk import topk_infer
+from .write_hash_cache import write_hash_cache
 
 __all__ = [
     "gemm",
@@ -139,6 +140,7 @@ __all__ = [
     "varlen_fa_infer",
     "vision_rope_2d_infer",
     "vision_rope_cos_sin_2d",
+    "write_hash_cache",
 ]
 
 
