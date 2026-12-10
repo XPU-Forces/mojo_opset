@@ -33,6 +33,49 @@ common:
       910b/*: full
       950/*: full
 operators:
+  apply_candidate_mask:
+    rules:
+      - paths:
+          - mojo_opset/functions/candidate_blocks.py
+          - mojo_opset/kernels/_npu_triton_utils.py
+          - mojo_opset/kernels/torch/candidate_blocks.py
+        jobs:
+          910b/performance:
+            - tests/performance/functions/test_candidate_blocks.py
+          910b/triton:
+            - tests/functions/test_candidate_blocks.py
+          950/performance:
+            - tests/performance/functions/test_candidate_blocks.py
+          950/triton:
+            - tests/functions/test_candidate_blocks.py
+      - paths:
+          - mojo_opset/kernels/npu_a2_triton/candidate_blocks.py
+        jobs:
+          910b/performance:
+            - tests/performance/functions/test_candidate_blocks.py
+          910b/triton:
+            - tests/functions/test_candidate_blocks.py
+      - paths:
+          - mojo_opset/kernels/npu_a5_triton/candidate_blocks.py
+        jobs:
+          950/performance:
+            - tests/performance/functions/test_candidate_blocks.py
+          950/triton:
+            - tests/functions/test_candidate_blocks.py
+      - paths:
+          - tests/functions/test_candidate_blocks.py
+        jobs:
+          910b/triton:
+            - tests/functions/test_candidate_blocks.py
+          950/triton:
+            - tests/functions/test_candidate_blocks.py
+      - paths:
+          - tests/performance/functions/test_candidate_blocks.py
+        jobs:
+          910b/performance:
+            - tests/performance/functions/test_candidate_blocks.py
+          950/performance:
+            - tests/performance/functions/test_candidate_blocks.py
   apply_penalties_temperature:
     rules:
       - paths:
@@ -3732,6 +3775,49 @@ operators:
             - tests/performance/modules/test_attention.py
           950/performance:
             - tests/performance/modules/test_attention.py
+  select_candidate_blocks:
+    rules:
+      - paths:
+          - mojo_opset/functions/candidate_blocks.py
+          - mojo_opset/kernels/_npu_triton_utils.py
+          - mojo_opset/kernels/torch/candidate_blocks.py
+        jobs:
+          910b/performance:
+            - tests/performance/functions/test_candidate_blocks.py
+          910b/triton:
+            - tests/functions/test_candidate_blocks.py
+          950/performance:
+            - tests/performance/functions/test_candidate_blocks.py
+          950/triton:
+            - tests/functions/test_candidate_blocks.py
+      - paths:
+          - mojo_opset/kernels/npu_a2_triton/candidate_blocks.py
+        jobs:
+          910b/performance:
+            - tests/performance/functions/test_candidate_blocks.py
+          910b/triton:
+            - tests/functions/test_candidate_blocks.py
+      - paths:
+          - mojo_opset/kernels/npu_a5_triton/candidate_blocks.py
+        jobs:
+          950/performance:
+            - tests/performance/functions/test_candidate_blocks.py
+          950/triton:
+            - tests/functions/test_candidate_blocks.py
+      - paths:
+          - tests/functions/test_candidate_blocks.py
+        jobs:
+          910b/triton:
+            - tests/functions/test_candidate_blocks.py
+          950/triton:
+            - tests/functions/test_candidate_blocks.py
+      - paths:
+          - tests/performance/functions/test_candidate_blocks.py
+        jobs:
+          910b/performance:
+            - tests/performance/functions/test_candidate_blocks.py
+          950/performance:
+            - tests/performance/functions/test_candidate_blocks.py
   silu:
     rules:
       - paths:
