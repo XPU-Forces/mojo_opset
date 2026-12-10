@@ -2602,6 +2602,165 @@ operators:
             - tests/performance/modules/test_paged_attention.py
           950/performance:
             - tests/performance/modules/test_paged_attention.py
+  qk_norm_rope:
+    rules:
+      - paths:
+          - mojo_opset/functions/qk_norm_rope.py
+          - mojo_opset/kernels/torch/qk_norm_rope.py
+        jobs:
+          910b/performance:
+            - tests/performance/functions/test_qk_norm_rope.py
+          910b/torch_npu:
+            - tests/functions/test_qk_norm_rope.py
+            - tests/modules/test_qk_norm_rope.py
+          910b/triton:
+            - tests/functions/test_qk_norm_rope.py
+            - tests/modules/test_qk_norm_rope.py
+          950/performance:
+            - tests/performance/functions/test_qk_norm_rope.py
+          950/torch_npu:
+            - tests/functions/test_qk_norm_rope.py
+            - tests/modules/test_qk_norm_rope.py
+          950/triton:
+            - tests/functions/test_qk_norm_rope.py
+            - tests/modules/test_qk_norm_rope.py
+      - paths:
+          - mojo_opset/kernels/npu_a2_triton/qk_norm_rope.py
+        jobs:
+          910b/performance:
+            - tests/performance/functions/test_qk_norm_rope.py
+          910b/triton:
+            - tests/functions/test_qk_norm_rope.py
+            - tests/modules/test_qk_norm_rope.py
+      - paths:
+          - mojo_opset/kernels/npu_a5_triton/qk_norm_rope.py
+        jobs:
+          950/performance:
+            - tests/performance/functions/test_qk_norm_rope.py
+          950/triton:
+            - tests/functions/test_qk_norm_rope.py
+            - tests/modules/test_qk_norm_rope.py
+      - paths:
+          - mojo_opset/kernels/npu_torch_npu/qk_norm_rope.py
+        jobs:
+          910b/performance:
+            - tests/performance/functions/test_qk_norm_rope.py
+          910b/torch_npu:
+            - tests/functions/test_qk_norm_rope.py
+            - tests/modules/test_qk_norm_rope.py
+          950/performance:
+            - tests/performance/functions/test_qk_norm_rope.py
+          950/torch_npu:
+            - tests/functions/test_qk_norm_rope.py
+            - tests/modules/test_qk_norm_rope.py
+      - paths:
+          - mojo_opset/modules/qk_norm_rope.py
+        jobs:
+          910b/performance:
+            - tests/performance/functions/test_qk_norm_rope.py
+          910b/torch_npu:
+            - tests/modules/test_qk_norm_rope.py
+          910b/triton:
+            - tests/modules/test_qk_norm_rope.py
+          950/performance:
+            - tests/performance/functions/test_qk_norm_rope.py
+          950/torch_npu:
+            - tests/modules/test_qk_norm_rope.py
+          950/triton:
+            - tests/modules/test_qk_norm_rope.py
+      - paths:
+          - tests/functions/test_qk_norm_rope.py
+        jobs:
+          910b/torch_npu:
+            - tests/functions/test_qk_norm_rope.py
+          910b/triton:
+            - tests/functions/test_qk_norm_rope.py
+          950/torch_npu:
+            - tests/functions/test_qk_norm_rope.py
+          950/triton:
+            - tests/functions/test_qk_norm_rope.py
+      - paths:
+          - tests/modules/test_qk_norm_rope.py
+        jobs:
+          910b/torch_npu:
+            - tests/modules/test_qk_norm_rope.py
+          910b/triton:
+            - tests/modules/test_qk_norm_rope.py
+          950/torch_npu:
+            - tests/modules/test_qk_norm_rope.py
+          950/triton:
+            - tests/modules/test_qk_norm_rope.py
+      - paths:
+          - tests/performance/functions/test_qk_norm_rope.py
+        jobs:
+          910b/performance:
+            - tests/performance/functions/test_qk_norm_rope.py
+          950/performance:
+            - tests/performance/functions/test_qk_norm_rope.py
+  qk_norm_rope_infer:
+    rules:
+      - paths:
+          - mojo_opset/functions/qk_norm_rope.py
+          - mojo_opset/kernels/torch/qk_norm_rope.py
+        jobs:
+          910b/performance:
+            - tests/performance/functions/test_qk_norm_rope.py
+          910b/triton:
+            - tests/functions/test_qk_norm_rope.py
+            - tests/modules/test_qk_norm_rope.py
+          950/performance:
+            - tests/performance/functions/test_qk_norm_rope.py
+          950/triton:
+            - tests/functions/test_qk_norm_rope.py
+            - tests/modules/test_qk_norm_rope.py
+      - paths:
+          - mojo_opset/kernels/npu_a2_triton/qk_norm_rope.py
+        jobs:
+          910b/performance:
+            - tests/performance/functions/test_qk_norm_rope.py
+          910b/triton:
+            - tests/functions/test_qk_norm_rope.py
+            - tests/modules/test_qk_norm_rope.py
+      - paths:
+          - mojo_opset/kernels/npu_a5_triton/qk_norm_rope.py
+        jobs:
+          950/performance:
+            - tests/performance/functions/test_qk_norm_rope.py
+          950/triton:
+            - tests/functions/test_qk_norm_rope.py
+            - tests/modules/test_qk_norm_rope.py
+      - paths:
+          - mojo_opset/modules/qk_norm_rope.py
+        jobs:
+          910b/performance:
+            - tests/performance/functions/test_qk_norm_rope.py
+          910b/triton:
+            - tests/modules/test_qk_norm_rope.py
+          950/performance:
+            - tests/performance/functions/test_qk_norm_rope.py
+          950/triton:
+            - tests/modules/test_qk_norm_rope.py
+      - paths:
+          - tests/functions/test_qk_norm_rope.py
+        jobs:
+          910b/triton:
+            - tests/functions/test_qk_norm_rope.py
+          950/triton:
+            - tests/functions/test_qk_norm_rope.py
+      - paths:
+          - tests/modules/test_qk_norm_rope.py
+        jobs:
+          910b/triton:
+            - tests/modules/test_qk_norm_rope.py
+          950/triton:
+            - tests/modules/test_qk_norm_rope.py
+      - paths:
+          - tests/performance/functions/test_qk_norm_rope.py
+        jobs:
+          910b/performance:
+            - tests/performance/functions/test_qk_norm_rope.py
+          950/performance:
+            - tests/performance/functions/test_qk_norm_rope.py
   quant_batch_gemm_reduce_sum:
     rules:
       - paths:
