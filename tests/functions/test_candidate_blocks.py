@@ -2,6 +2,7 @@ import pytest
 import torch
 
 from mojo_opset import functions
+from mojo_opset import preload
 from tests._checks import assert_close
 from tests._compile import compile_fullgraph
 
@@ -226,6 +227,10 @@ def test_candidate_blocks_custom_op_check(accuracy_backend):
 def test_candidate_blocks_compile_matches_eager(accuracy_backend):
     """The select -> mask pipeline stays one fullgraph and matches eager."""
     implementation, _, device = accuracy_backend
+    # Graph capture refuses cold imports, and a sharded CI worker can run this
+    # test alone, so warm both bindings before compiling.
+    preload("select_candidate_blocks", implementation=implementation)
+    preload("apply_candidate_mask", implementation=implementation)
     logits, row_ks, row_ke, out, _ = _packed_case(256, 8, 32, False, device)
     logits[2, 5] = 0.0
 
