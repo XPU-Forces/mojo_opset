@@ -155,9 +155,8 @@ def test_rms_norm_gated_bias_residual_bitwise(accuracy_backend):
 
 # ---------------------------------------------------------------------------
 # Tier 1 dual reference: the accelerator must match both the CPU torch baseline
-# and an independent +1-tier CPU golden. The torch backward is additionally
-# checked against a CPU fp64 oracle, so a bug shared by the reference and the
-# accelerator cannot pass unnoticed.
+# and an independent +1-tier CPU golden in forward and backward, so a bug shared
+# by the reference and the accelerator cannot pass unnoticed.
 # ---------------------------------------------------------------------------
 
 
