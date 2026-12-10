@@ -494,6 +494,54 @@ def _candidate_flags_kernel(
 
 
 @triton.jit
+def _mask_flag_lookup(
+    flags,
+    flag_off,
+    cols,
+    start,
+    end,
+    width,
+    nblocks,
+    base,
+    TILE: tl.constexpr,
+    BLOCK_SIZE: tl.constexpr,
+    GATHER: tl.constexpr,
+    TILE_IN_WIDTH: tl.constexpr,
+):
+    """Per-lane block-flag lookup for tiles that are not block aligned.
+
+    `GATHER` selects the A1/P4 window preload + `tl.gather`; without
+    `tl.gather` (triton 3.2.x) the window is re-read per lane instead. Split
+    out of `_mask_1d_tile` so the aligned fast path can stay a static
+    `tl.constexpr` branch (triton 3.2 traces both arms of a dynamic `if`).
+    """
+    block = (cols - start) // BLOCK_SIZE
+    if GATHER:
+        if _TL_GATHER:
+            WIN: tl.constexpr = triton.next_power_of_2(TILE // BLOCK_SIZE + 1)
+            win = tl.load(
+                flags
+                + flag_off
+                + tl.minimum(tl.maximum(base + tl.arange(0, WIN), 0), nblocks)
+            )
+            idx = tl.minimum(tl.maximum(block - base, 0), WIN - 1)
+            keep = tl.gather(win.to(tl.float32), idx, 0) != 0
+        else:
+            if TILE_IN_WIDTH:
+                valid = (cols >= start) & (cols < end)
+            else:
+                valid = (cols >= start) & (cols < end) & (cols < width)
+            keep = tl.load(flags + flag_off + block, valid, other=0) != 0
+    else:
+        if TILE_IN_WIDTH:
+            valid = (cols >= start) & (cols < end)
+        else:
+            valid = (cols >= start) & (cols < end) & (cols < width)
+        keep = tl.load(flags + flag_off + block, valid, other=0) != 0
+    return keep
+
+
+@triton.jit
 def _mask_1d_tile(
     logits,
     flags,
@@ -532,7 +580,7 @@ def _mask_1d_tile(
         # contiguous window once and look the block flags up in UB instead.
         # A non-unit column stride needs the wider address buffer that this
         # path overruns (vector-core UB fault), so it keeps the scalar load.
-        WIN: tl.constexpr = triton.next_power_of_2(TILE // BLOCK_SIZE + 1)
+        #
         # Round 3 (component probe, opt_runs/probes/probe_mask_components.py):
         # the gather itself is only half the cost — the *window load* is
         # scalarised too, because `minimum(maximum(base + arange, 0), nblocks)`
@@ -544,42 +592,39 @@ def _mask_1d_tile(
         # broadcasts to its BLOCK_SIZE lanes — no gather, no clamp.
         # base < 0 can only happen on the single tile straddling `start`,
         # which keeps the clamped gather path.
+        #
         # A tile holds TILE // BLOCK_SIZE *complete* blocks, so the broadcast
         # below needs NB * BLOCK_SIZE == TILE exactly: block sizes that do not
         # divide TILE (3, 7, ...) would reshape 1023 lanes into 1024 and must
-        # take the gather path. Static predicate, folds away otherwise.
-        if (TILE % BLOCK_SIZE == 0) and (start % BLOCK_SIZE == 0) & (base >= 0):
-            NB: tl.constexpr = TILE // BLOCK_SIZE
-            keep = tl.load(flags + flag_off + base + tl.arange(0, NB)) != 0
-            keep = tl.reshape(
-                tl.broadcast_to(keep[:, None], (NB, BLOCK_SIZE)), (TILE,)
-            )
-        elif _TL_GATHER:
-            win = tl.load(
-                flags
-                + row * flags_pitch
-                + tl.minimum(tl.maximum(base + tl.arange(0, WIN), 0), nblocks)
-            )
-            block = (cols - start) // BLOCK_SIZE
-            idx = tl.minimum(tl.maximum(block - base, 0), WIN - 1)
-            keep = tl.gather(win.to(tl.float32), idx, 0) != 0
-        else:
-            # Without tl.gather (triton 3.2.x) the window is re-read per lane.
-            # The caller re-applies `valid` before storing, so out-of-tile lanes
-            # carrying a flag here is harmless.
-            block = (cols - start) // BLOCK_SIZE
-            if TILE_IN_WIDTH:
-                valid = (cols >= start) & (cols < end)
+        # take the gather path.
+        #
+        # NOTE (triton 3.2): `and`/`or` in jit code is lowered as a *dynamic*
+        # condition, i.e. both arms are traced, so the divisibility test has
+        # to be a standalone `tl.constexpr` `if`. With a dynamic condition the
+        # non-dividing shapes would still build the mismatching reshape above
+        # and fail to compile.
+        if tl.constexpr(TILE % BLOCK_SIZE == 0):
+            if (start % BLOCK_SIZE == 0) & (base >= 0):
+                NB: tl.constexpr = TILE // BLOCK_SIZE
+                keep = tl.load(flags + flag_off + base + tl.arange(0, NB)) != 0
+                keep = tl.reshape(
+                    tl.broadcast_to(keep[:, None], (NB, BLOCK_SIZE)), (TILE,)
+                )
             else:
-                valid = (cols >= start) & (cols < end) & (cols < width)
-            keep = tl.load(flags + flag_off + block, valid, other=0) != 0
-    else:
-        block = (cols - start) // BLOCK_SIZE
-        if TILE_IN_WIDTH:
-            valid = (cols >= start) & (cols < end)
+                keep = _mask_flag_lookup(
+                    flags, flag_off, cols, start, end, width, nblocks, base,
+                    TILE, BLOCK_SIZE, GATHER, TILE_IN_WIDTH,
+                )
         else:
-            valid = (cols >= start) & (cols < end) & (cols < width)
-        keep = tl.load(flags + flag_off + block, valid, other=0) != 0
+            keep = _mask_flag_lookup(
+                flags, flag_off, cols, start, end, width, nblocks, base,
+                TILE, BLOCK_SIZE, GATHER, TILE_IN_WIDTH,
+            )
+    else:
+        keep = _mask_flag_lookup(
+            flags, flag_off, cols, start, end, width, nblocks, base,
+            TILE, BLOCK_SIZE, GATHER, TILE_IN_WIDTH,
+        )
     # R2/MK-new-1: the boundary column only exists in the tile that contains
     # column `width - 1`, but the per-lane `cols == width - 1` compare ran in
     # every tile — the simulator attributes 16.8% of the mask kernel to it
@@ -725,13 +770,19 @@ def _mask_candidates_kernel(
         edge = tl.load(flags + flag_off + nblocks)
         # Same static guard as _mask_1d_tile: the broadcast needs BLOCK_SIZE to
         # divide TILE, otherwise the window's block count is floor(TILE/BS) + 1.
-        if (TILE % BLOCK_SIZE == 0) and (start % BLOCK_SIZE == 0) & (wbase >= 0):
-            NB2: tl.constexpr = TILE // BLOCK_SIZE
-            flagw = tl.load(flags + flag_off + wbase + tl.arange(0, NB2))
-            keep2 = tl.reshape(
-                tl.broadcast_to(flagw[:, None], (NB2, 2 * BLOCK_SIZE)),
-                (2 * TILE,),
-            ) != 0
+        # NOTE (triton 3.2): `and` is a dynamic condition (both arms traced),
+        # so the divisibility test must be its own constexpr `if`.
+        if tl.constexpr(TILE % BLOCK_SIZE == 0):
+            if (start % BLOCK_SIZE == 0) & (wbase >= 0):
+                NB2: tl.constexpr = TILE // BLOCK_SIZE
+                flagw = tl.load(flags + flag_off + wbase + tl.arange(0, NB2))
+                keep2 = tl.reshape(
+                    tl.broadcast_to(flagw[:, None], (NB2, 2 * BLOCK_SIZE)),
+                    (2 * TILE,),
+                ) != 0
+            else:
+                blk = (lc - start) // BLOCK_SIZE
+                keep2 = tl.load(flags + flag_off + blk, valid2, other=0) != 0
         else:
             blk = (lc - start) // BLOCK_SIZE
             keep2 = tl.load(flags + flag_off + blk, valid2, other=0) != 0
@@ -779,7 +830,9 @@ def _mask_candidates_kernel(
         # redundant `keep != 0` another 7.9%; both are on the hot prefill path.
         full = (tail >= start) & (tail + TILE <= end)
         dead = ((tile_id >= end_tile) | (tile_id < start_tile)) & DEAD_SKIP
-        if DEAD_STORE and TILE_IN_WIDTH and dead:
+        # NOTE: triton 3.2 rejects 3+ term boolean chains in jit code, so the
+        # two constexpr flags are folded into one nested pair first.
+        if (DEAD_STORE and TILE_IN_WIDTH) and dead:
             # R16/M11 (dead-tile hoist): a dead tile writes -inf to every lane
             # and needs none of the flag machinery — yet the flag window DMA,
             # its `broadcast_to + reshape`, the `keep != 0` compare and the
