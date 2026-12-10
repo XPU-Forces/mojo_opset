@@ -8,6 +8,13 @@ from tests._checks import assert_repeatable
 
 from .._checks import assert_close
 
+# pack_seq lives in its own PR, so roundtrip tests only run once both are merged.
+pack_seq = getattr(F, "pack_seq", None)
+requires_pack_seq = pytest.mark.skipif(
+    pack_seq is None,
+    reason="pack_seq is not available in this branch",
+)
+
 # (B, lengths, D)
 UNPACK_CASES = [
     (2, [3, 3], 4),
@@ -82,12 +89,13 @@ ZERO_LENGTH_PATTERNS = [
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16, torch.float16])
 @pytest.mark.parametrize("lengths_list", LENGTH_PATTERNS)
 @pytest.mark.accuracy
+@requires_pack_seq
 def test_pack_unpack_roundtrip(accuracy_backend, dtype, lengths_list):
     implementation, _, device = accuracy_backend
     x = torch.randn(sum(lengths_list), 4, 16, device=device, dtype=dtype)
     lengths = torch.tensor(lengths_list, device=device)
 
-    packed = F.pack_seq(x, lengths, implementation=implementation)
+    packed = pack_seq(x, lengths, implementation=implementation)
     out = F.unpack_seq(packed, lengths, implementation=implementation)
 
     assert out.shape == x.shape
@@ -97,12 +105,13 @@ def test_pack_unpack_roundtrip(accuracy_backend, dtype, lengths_list):
 @pytest.mark.api("functions.unpack_seq")
 @pytest.mark.parametrize("lengths_list", LENGTH_PATTERNS)
 @pytest.mark.accuracy
+@requires_pack_seq
 def test_pack_unpack_roundtrip_2d(accuracy_backend, lengths_list):
     implementation, _, device = accuracy_backend
     x = torch.randn(sum(lengths_list), 16, device=device, dtype=torch.float16)
     lengths = torch.tensor(lengths_list, device=device)
 
-    packed = F.pack_seq(x, lengths, implementation=implementation)
+    packed = pack_seq(x, lengths, implementation=implementation)
     out = F.unpack_seq(packed, lengths, implementation=implementation)
 
     assert out.shape == x.shape
@@ -112,6 +121,7 @@ def test_pack_unpack_roundtrip_2d(accuracy_backend, lengths_list):
 @pytest.mark.api("functions.unpack_seq")
 @pytest.mark.parametrize("lengths_list", LENGTH_PATTERNS)
 @pytest.mark.accuracy
+@requires_pack_seq
 def test_pack_unpack_roundtrip_index_encoded(accuracy_backend, lengths_list):
     implementation, _, device = accuracy_backend
     N, D = sum(lengths_list), 8
@@ -119,7 +129,7 @@ def test_pack_unpack_roundtrip_index_encoded(accuracy_backend, lengths_list):
     x = torch.arange(N, device=device, dtype=torch.float32)[:, None].expand(N, D).contiguous()
     lengths = torch.tensor(lengths_list, device=device)
 
-    packed = F.pack_seq(x, lengths, implementation=implementation)
+    packed = pack_seq(x, lengths, implementation=implementation)
     out = F.unpack_seq(packed, lengths, implementation=implementation)
 
     assert torch.equal(out, x)
@@ -127,6 +137,7 @@ def test_pack_unpack_roundtrip_index_encoded(accuracy_backend, lengths_list):
 
 @pytest.mark.api("functions.unpack_seq")
 @pytest.mark.accuracy
+@requires_pack_seq
 def test_pack_unpack_roundtrip_index_encoded_zero_length(accuracy_backend):
     implementation, _, device = accuracy_backend
     lengths_list = [3, 0, 4, 0, 2]
@@ -136,7 +147,7 @@ def test_pack_unpack_roundtrip_index_encoded_zero_length(accuracy_backend):
     x = torch.arange(N, device=device, dtype=torch.float32)[:, None].expand(N, D).contiguous()
     lengths = torch.tensor(lengths_list, device=device)
 
-    packed = F.pack_seq(x, lengths, implementation=implementation)
+    packed = pack_seq(x, lengths, implementation=implementation)
     out = F.unpack_seq(packed, lengths, implementation=implementation)
 
     assert torch.equal(out, x)
@@ -145,6 +156,7 @@ def test_pack_unpack_roundtrip_index_encoded_zero_length(accuracy_backend):
 @pytest.mark.api("functions.unpack_seq")
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16, torch.float16])
 @pytest.mark.accuracy
+@requires_pack_seq
 def test_unpack_pack_roundtrip(accuracy_backend, dtype):
     implementation, _, device = accuracy_backend
     lengths_list = [7, 5, 3, 9]
@@ -152,7 +164,7 @@ def test_unpack_pack_roundtrip(accuracy_backend, dtype):
     packed = torch.randn(B, Lmax, D, device=device, dtype=dtype)
     lengths = torch.tensor(lengths_list, device=device)
 
-    out = F.pack_seq(
+    out = pack_seq(
         F.unpack_seq(packed, lengths, implementation=implementation),
         lengths,
         pad_value=0,
@@ -168,6 +180,7 @@ def test_unpack_pack_roundtrip(accuracy_backend, dtype):
 
 @pytest.mark.api("functions.unpack_seq")
 @pytest.mark.accuracy
+@requires_pack_seq
 def test_pack_unpack_roundtrip_uint8(accuracy_backend):
     implementation, _, device = accuracy_backend
     lengths_list = [7, 5, 3, 9]
@@ -175,7 +188,7 @@ def test_pack_unpack_roundtrip_uint8(accuracy_backend):
     x = torch.randint(1, 256, (sum(lengths_list), 16), device=device, dtype=torch.uint8)
     lengths = torch.tensor(lengths_list, device=device)
 
-    packed = F.pack_seq(x, lengths, pad_value=0, implementation=implementation)
+    packed = pack_seq(x, lengths, pad_value=0, implementation=implementation)
     out = F.unpack_seq(packed, lengths, implementation=implementation)
 
     assert torch.equal(out, x)
@@ -183,6 +196,7 @@ def test_pack_unpack_roundtrip_uint8(accuracy_backend):
 
 @pytest.mark.api("functions.unpack_seq")
 @pytest.mark.accuracy
+@requires_pack_seq
 def test_pack_unpack_roundtrip_strided(accuracy_backend):
     implementation, _, device = accuracy_backend
     lengths_list = [7, 5, 3, 9]
@@ -191,7 +205,7 @@ def test_pack_unpack_roundtrip_strided(accuracy_backend):
     assert not x.is_contiguous()
     lengths = torch.tensor(lengths_list, device=device)
 
-    packed = F.pack_seq(x, lengths, implementation=implementation)
+    packed = pack_seq(x, lengths, implementation=implementation)
     out = F.unpack_seq(packed, lengths, implementation=implementation)
 
     assert_close(out, x, rtol=0, atol=0)
@@ -234,12 +248,13 @@ def test_unpack_seq_skips_zero_length_sequences(accuracy_backend):
 @pytest.mark.api("functions.unpack_seq")
 @pytest.mark.parametrize("lengths_list", ZERO_LENGTH_PATTERNS)
 @pytest.mark.accuracy
+@requires_pack_seq
 def test_pack_unpack_roundtrip_zero_length(accuracy_backend, lengths_list):
     implementation, _, device = accuracy_backend
     x = torch.randn(sum(lengths_list), 16, device=device, dtype=torch.float16)
     lengths = torch.tensor(lengths_list, device=device)
 
-    packed = F.pack_seq(x, lengths, implementation=implementation)
+    packed = pack_seq(x, lengths, implementation=implementation)
     out = F.unpack_seq(packed, lengths, implementation=implementation)
 
     assert out.shape == x.shape
