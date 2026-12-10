@@ -43,16 +43,25 @@ def write_hash_cache(
         raise ValueError("input_ids must be int32 or int64")
     if token_map.ndim != 1 or token_map.dtype != torch.int32:
         raise ValueError("token_map must be 1-D int32")
+    if token_map.numel() == 0:
+        raise ValueError("token_map must be non-empty")
+    if not token_map.is_contiguous():
+        raise ValueError("token_map must be contiguous")
     if dead_mask.ndim != 1 or dead_mask.shape[0] != num_tokens:
         raise ValueError("dead_mask must be 1-D with length num_tokens")
     if dead_mask.dtype != torch.bool:
         raise ValueError("dead_mask must be bool")
+    if slot_mapping.ndim != 1:
+        raise ValueError("slot_mapping must be 1-D")
     if slot_mapping.dtype not in (torch.int32, torch.int64):
         raise ValueError("slot_mapping must be int32 or int64")
     if slot_mapping.numel() < num_tokens:
         raise ValueError("slot_mapping must have at least num_tokens elements")
     if cache.dtype != torch.int32 or cache.ndim != 1 or not cache.is_contiguous():
         raise ValueError("cache must be a contiguous 1-D int32 tensor")
+    device = input_ids.device
+    if any(t.device != device for t in (token_map, dead_mask, slot_mapping, cache)):
+        raise ValueError("all tensors must be on the same device")
     _require_inference("write_hash_cache", input_ids, token_map, dead_mask, slot_mapping, cache)
     forward, _ = load_impl("write_hash_cache", implementation)
     forward(input_ids, token_map, dead_mask, slot_mapping, cache, dead_id)
