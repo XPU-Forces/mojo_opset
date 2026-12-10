@@ -190,8 +190,8 @@ _library.define(
     "triton_convert_req_index_to_global_index" + torch.library.infer_schema(_conversion_impl, mutates_args=())
 )
 _library.impl("triton_convert_req_index_to_global_index", _conversion_impl, "PrivateUse1")
-triton_convert_req_index_to_global_index_fwd = (
-    torch.ops.mojo_npu_triton_a2.triton_convert_req_index_to_global_index.default
+triton_convert_req_index_to_global_index_fwd = getattr(
+    torch.ops.mojo_npu_triton_a2.triton_convert_req_index_to_global_index, "default"
 )
 
 
