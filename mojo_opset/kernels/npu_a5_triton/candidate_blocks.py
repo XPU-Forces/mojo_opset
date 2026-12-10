@@ -5,6 +5,8 @@ Both entry points are inference-only and write in place:
 ``apply_candidate_mask_fwd`` masks ``logits`` to -inf outside the candidates.
 """
 
+import inspect
+
 from typing import Optional
 
 import torch
@@ -18,6 +20,9 @@ from mojo_opset.kernels._npu_triton_utils import libentry
 # per-lane load when it is missing. It has to be a tl.constexpr for the @jit
 # bodies to see it.
 _TL_GATHER = tl.constexpr(hasattr(tl, "gather"))
+
+# triton 3.4 added the histogram mask; 3.2.x only accepts (input, num_bins).
+_HIST_MASK = tl.constexpr("mask" in inspect.signature(tl.histogram).parameters)
 
 
 @triton.jit
@@ -287,22 +292,29 @@ def _candidate_flags_kernel(
         # bucket space, so bins == buckets and no index shift is needed.
         buckets = nblocks + 1
         o = tl.arange(0, BINS)
-        # triton 3.4 added the histogram mask and 3.2.2 only accepts
-        # (input, num_bins): fold the excluded lanes into bin 0 and subtract
-        # their count from that bin again. Exact, and it assumes nothing about
-        # how out-of-range inputs are handled.
+        # triton 3.4 added the histogram mask; 3.2.x only accepts (input,
+        # num_bins), so there the excluded lanes fold into bin 0 and their
+        # count is subtracted from that bin again.
         if NCHUNK == 1:
-            excluded = tl.sum((keep == 0).to(tl.int32))
-            h = tl.histogram(tl.where(keep, block, 0).to(tl.int32), BINS)
-            h = h - tl.where(o == 0, excluded, 0)
+            if _HIST_MASK:
+                h = tl.histogram(tl.where(keep, block, 0).to(tl.int32), BINS, keep)
+            else:
+                excluded = tl.sum((keep == 0).to(tl.int32))
+                h = tl.histogram(tl.where(keep, block, 0).to(tl.int32), BINS)
+                h = h - tl.where(o == 0, excluded, 0)
             tl.store(flags + row * buckets + o, (h != 0).to(tl.uint8), o < buckets)
         else:
             for c in tl.static_range(0, NCHUNK):
                 lo = c * BINS
                 m = keep & (block >= lo) & (block < lo + BINS)
-                excluded = tl.sum((m == 0).to(tl.int32))
-                h = tl.histogram(tl.where(m, block - lo, 0).to(tl.int32), BINS)
-                h = h - tl.where(o == 0, excluded, 0)
+                if _HIST_MASK:
+                    h = tl.histogram(
+                        tl.where(m, block - lo, 0).to(tl.int32), BINS, m
+                    )
+                else:
+                    excluded = tl.sum((m == 0).to(tl.int32))
+                    h = tl.histogram(tl.where(m, block - lo, 0).to(tl.int32), BINS)
+                    h = h - tl.where(o == 0, excluded, 0)
                 tl.store(
                     flags + row * buckets + lo + o,
                     (h != 0).to(tl.uint8),
