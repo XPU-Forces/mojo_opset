@@ -2969,7 +2969,6 @@ operators:
   rms_norm_indexed_scale_shift:
     rules:
       - paths:
-          - mojo_opset/functions/__init__.py
           - mojo_opset/functions/rms_norm_indexed_scale_shift.py
           - mojo_opset/kernels/_npu_triton_utils.py
           - mojo_opset/kernels/torch/__init__.py
