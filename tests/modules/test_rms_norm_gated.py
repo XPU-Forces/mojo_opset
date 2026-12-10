@@ -191,40 +191,63 @@ def test_rms_norm_gated_dual_reference(accuracy_backend, activation, dtype):
         (x, g, weight, bias, residual),
         implementation=implementation,
         tier=1,
-        backward=False,
+        backward=True,
     )
 
-    xd, gd, wd, bd, rd = (
-        t.detach().cpu().double().requires_grad_() for t in (x, g, weight, bias, residual)
-    )
-    values = xd + rd
-    rstd = torch.rsqrt(values.pow(2).mean(dim=-1, keepdim=True) + eps)
-    normalized = values * rstd
-    pre_gate = normalized * wd + bd
-    sigmoid = torch.sigmoid(gd)
-    if activation in ("swish", "silu"):
-        gate = gd * sigmoid
-    else:
-        gate = sigmoid
-    expected = pre_gate * gate
-    expected_grads = torch.autograd.grad(expected.sum(), (xd, gd, wd, bd, rd))
 
-    # The torch reference's own backward must also match the fp64 oracle.
-    actual = functions.rms_norm_gated(
-        x,
-        g,
-        weight=weight,
-        bias=bias,
-        activation=activation,
-        eps=eps,
-        residual=residual,
-        implementation="torch",
-    )
-    actual_grads = torch.autograd.grad(actual.sum(), (x, g, weight, bias, residual))
-    rtol, atol = _tolerances(dtype)
-    assert_close(actual, expected.to(actual), dtype, rtol=rtol, atol=atol)
-    for index, (a, e) in enumerate(zip(actual_grads, expected_grads)):
-        assert_close(a, e.to(a), dtype, rtol=rtol, atol=atol, name=f"grad[{index}]")
+@pytest.mark.api("functions.rms_norm_gated", ops=["rms_norm_gated"])
+@pytest.mark.accuracy
+@pytest.mark.parametrize(
+    "dtype,mean_val,std_val",
+    [
+        (torch.float32, 256.0, 0.1),
+        (torch.float16, 256.0, 0.5),
+        (torch.bfloat16, 128.0, 2.0),
+    ],
+    ids=["fp32", "fp16", "bf16"],
+)
+def test_rms_norm_gated_large_mean_low_variance(accuracy_backend, dtype, mean_val, std_val):
+    # A large common-mode value makes the variance a small difference of large
+    # numbers, which is where the rstd reduction loses precision first.
+    implementation, _, device = accuracy_backend
+    T, D, eps = 64, 256, 1e-6
+    x = (torch.randn(T, D, device=device, dtype=torch.float32) * std_val + mean_val).to(dtype)
+    g = torch.randn(T, D, device=device, dtype=torch.float32).to(dtype)
+    weight = torch.randn(D, device=device, dtype=torch.float32).to(dtype)
+
+    def run(x, g, weight, implementation):
+        return functions.rms_norm_gated(
+            x, g, weight=weight, activation="silu", eps=eps, implementation=implementation
+        )
+
+    check_dual_reference(run, (x, g, weight), implementation=implementation, tier=1, backward=True)
+
+
+@pytest.mark.api("functions.rms_norm_gated", ops=["rms_norm_gated"])
+@pytest.mark.accuracy
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+def test_rms_norm_gated_residual_magnitude_disparity(accuracy_backend, dtype):
+    # The residual is an order of magnitude smaller than x; adding it must still
+    # move the pre-norm value and the residual gradient.
+    implementation, _, device = accuracy_backend
+    T, D, eps = 64, 256, 1e-6
+    x = (torch.randn(T, D, device=device, dtype=torch.float32) * 2.0 + 16.0).to(dtype)
+    residual = (torch.randn(T, D, device=device, dtype=torch.float32) * 0.08 + 0.15).to(dtype)
+    g = torch.randn(T, D, device=device, dtype=torch.float32).to(dtype)
+    weight = torch.randn(D, device=device, dtype=torch.float32).to(dtype)
+
+    def run(x, g, weight, residual, implementation):
+        return functions.rms_norm_gated(
+            x,
+            g,
+            weight=weight,
+            residual=residual,
+            activation="silu",
+            eps=eps,
+            implementation=implementation,
+        )
+
+    check_dual_reference(run, (x, g, weight, residual), implementation=implementation, tier=1, backward=True)
 
 
 # ---------------------------------------------------------------------------
