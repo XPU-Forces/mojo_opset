@@ -13,6 +13,12 @@ import triton.language as tl
 
 from mojo_opset.kernels._npu_triton_utils import libentry
 
+# triton 3.3 added tl.gather; 3.2.x (the version the 910B CI pins) has no
+# such helper, so the flag window lookup is gated and falls back to a masked
+# per-lane load when it is missing. It has to be a tl.constexpr for the @jit
+# bodies to see it.
+_TL_GATHER = tl.constexpr(hasattr(tl, "gather"))
+
 
 @triton.jit
 def _max_with_nan(a, b):
@@ -281,16 +287,22 @@ def _candidate_flags_kernel(
         # bucket space, so bins == buckets and no index shift is needed.
         buckets = nblocks + 1
         o = tl.arange(0, BINS)
+        # triton 3.4 added the histogram mask and 3.2.2 only accepts
+        # (input, num_bins): fold the excluded lanes into bin 0 and subtract
+        # their count from that bin again. Exact, and it assumes nothing about
+        # how out-of-range inputs are handled.
         if NCHUNK == 1:
-            h = tl.histogram(tl.where(keep, block, 0).to(tl.int32), BINS, keep)
+            excluded = tl.sum((keep == 0).to(tl.int32))
+            h = tl.histogram(tl.where(keep, block, 0).to(tl.int32), BINS)
+            h = h - tl.where(o == 0, excluded, 0)
             tl.store(flags + row * buckets + o, (h != 0).to(tl.uint8), o < buckets)
         else:
             for c in tl.static_range(0, NCHUNK):
                 lo = c * BINS
                 m = keep & (block >= lo) & (block < lo + BINS)
-                h = tl.histogram(
-                    tl.where(m, block - lo, 0).to(tl.int32), BINS, m
-                )
+                excluded = tl.sum((m == 0).to(tl.int32))
+                h = tl.histogram(tl.where(m, block - lo, 0).to(tl.int32), BINS)
+                h = h - tl.where(o == 0, excluded, 0)
                 tl.store(
                     flags + row * buckets + lo + o,
                     (h != 0).to(tl.uint8),
@@ -353,13 +365,18 @@ def _mask_candidates_kernel(
     # covered (the window carries +2 blocks of slack). Out-of-window lanes
     # only occur where valid is already false, so clamping is harmless.
     b_lo = tl.maximum((tl.program_id(1) * TILE - start) // BLOCK_SIZE, 0)
-    offs = tl.arange(0, BPT)
-    window = tl.load(
-        flags + row * (nblocks + 1) + b_lo + offs,
-        b_lo + offs <= nblocks,
-        other=0,
-    ).to(tl.float32)
-    keep = tl.gather(window, tl.minimum(tl.maximum(block - b_lo, 0), BPT - 1), 0)
+    if _TL_GATHER:
+        offs = tl.arange(0, BPT)
+        window = tl.load(
+            flags + row * (nblocks + 1) + b_lo + offs,
+            b_lo + offs <= nblocks,
+            other=0,
+        ).to(tl.float32)
+        keep = tl.gather(window, tl.minimum(tl.maximum(block - b_lo, 0), BPT - 1), 0)
+    else:
+        keep = tl.load(
+            flags + row * (nblocks + 1) + block, valid, other=0
+        ).to(tl.float32)
     edge = tl.load(flags + row * (nblocks + 1) + nblocks)
     keep = (keep != 0) | ((cols == width - 1) & (edge != 0))
     if EXACT_TILES:

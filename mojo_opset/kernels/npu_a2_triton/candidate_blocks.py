@@ -17,6 +17,12 @@ import triton.language as tl
 
 from mojo_opset.kernels._npu_triton_utils import libentry
 
+# triton 3.3 added tl.gather, while the 910B CI pins triton-ascend 3.2.2.
+# The window lookup in `_mask_1d_tile` is gated on it and falls back to a
+# masked per-lane load when it is missing. It has to be a tl.constexpr for
+# the @jit bodies to see it.
+_TL_GATHER = tl.constexpr(hasattr(tl, "gather"))
+
 
 @triton.jit
 def _max_with_nan(a, b):
@@ -471,7 +477,13 @@ def _candidate_flags_kernel(
     for lo in range(0, HIST_BINS, CHUNK_BINS):
         part = block - lo
         inb = (part >= 0) & (part < CHUNK_BINS) & (block < nblocks)
-        dense = (tl.histogram(part, CHUNK_BINS, inb) != 0).to(tl.uint8)
+        # triton 3.4 added the histogram mask and 3.2.2 only accepts
+        # (input, num_bins): fold the excluded lanes into bin 0 and subtract
+        # their count from that bin again. Exact, and it assumes nothing about
+        # how out-of-range inputs are handled.
+        excluded = tl.sum((inb == 0).to(tl.int32))
+        h = tl.histogram(tl.where(inb, part, 0), CHUNK_BINS)
+        dense = ((h - tl.where(lap == 0, excluded, 0)) != 0).to(tl.uint8)
         dense = tl.where(lap + lo == nblocks, edge, dense)
         dense = tl.where(lap + lo == nblocks + 1, trash, dense)
         tl.store(base + lo + lap, dense)
@@ -542,7 +554,7 @@ def _mask_1d_tile(
             keep = tl.reshape(
                 tl.broadcast_to(keep[:, None], (NB, BLOCK_SIZE)), (TILE,)
             )
-        else:
+        elif _TL_GATHER:
             win = tl.load(
                 flags
                 + row * flags_pitch
@@ -551,6 +563,16 @@ def _mask_1d_tile(
             block = (cols - start) // BLOCK_SIZE
             idx = tl.minimum(tl.maximum(block - base, 0), WIN - 1)
             keep = tl.gather(win.to(tl.float32), idx, 0) != 0
+        else:
+            # Without tl.gather (triton 3.2.x) the window is re-read per lane.
+            # The caller re-applies `valid` before storing, so out-of-tile lanes
+            # carrying a flag here is harmless.
+            block = (cols - start) // BLOCK_SIZE
+            if TILE_IN_WIDTH:
+                valid = (cols >= start) & (cols < end)
+            else:
+                valid = (cols >= start) & (cols < end) & (cols < width)
+            keep = tl.load(flags + flag_off + block, valid, other=0) != 0
     else:
         block = (cols - start) // BLOCK_SIZE
         if TILE_IN_WIDTH:
