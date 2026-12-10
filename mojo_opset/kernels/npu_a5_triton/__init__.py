@@ -53,6 +53,7 @@ OPS = {
     "rms_norm": "rmsnorm",
     "swa": "swa",
     "rope": "rope",
+    "expand_pools_and_append_tail": "expand_pools_and_append_tail",
 }
 
 # Add only differences once specialized wrappers exist, for example:

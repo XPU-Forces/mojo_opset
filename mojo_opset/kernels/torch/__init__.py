@@ -67,6 +67,7 @@ OPS = {
     "swa_infer": "attention",
     "native_swa_infer": "attention",
     "rope": "rope",
+    "expand_pools_and_append_tail": "expand_pools_and_append_tail",
 }
 
 
