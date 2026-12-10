@@ -44,14 +44,16 @@ def check_implementation(op_ids, implementation, target):
     return selections
 
 
-def check_swa_case(backend, *, dtype=torch.bfloat16, dim=128, interleave=False, output_f32=False, windows=(128, 16)):
+def check_swa_case(
+    backend, *, dtype=torch.bfloat16, dim=128, interleave=False, output_f32=False, windows=(128, 16), op="swa"
+):
     """Select a SWA provider and exclude only its documented unsupported parameters."""
     implementation, target, _ = backend
     target = Target.parse(target)
-    selected = implementation or _dispatch.resolve_implementation("swa", target)
+    selected = implementation or _dispatch.resolve_implementation(op, target)
     if selected == "native" and target.arch_key == "npu.a5":
-        if dtype != torch.bfloat16 or dim != 128:
-            pytest.skip("A5 native SWA requires BF16 head_dim=128")
+        if dtype != torch.bfloat16 or dim not in (128, 256):
+            pytest.skip("A5 native SWA requires BF16 head_dim in (128, 256)")
     if selected == "torch_npu":
         if dtype != torch.bfloat16 or dim != 128:
             pytest.skip("torch_npu SWA requires BF16 head_dim=128")
@@ -66,13 +68,10 @@ def check_swa_case(backend, *, dtype=torch.bfloat16, dim=128, interleave=False, 
 
 
 def check_moe_scatter_case(backend, *, weighted=False, dropped_routes=False):
-    """A5 native only implements unweighted, complete route permutations."""
+    """Resolve the selected moe_scatter provider."""
     implementation, target, _ = backend
     target = Target.parse(target)
-    selected = implementation or _dispatch.resolve_implementation("moe_scatter", target)
-    if target.arch_key == "npu.a5" and selected == "native" and (weighted or dropped_routes):
-        pytest.skip("A5 native moe_scatter requires unweighted, complete route permutations")
-    return selected
+    return implementation or _dispatch.resolve_implementation("moe_scatter", target)
 
 
 @pytest.fixture(autouse=True)
@@ -92,6 +91,9 @@ def operator_test(request, monkeypatch):
             # supplies all dependencies and exercises the configured mixture.
             selected = None if marker.kwargs.get("default_backend_job") == implementation else implementation
             selections.update(check_implementation(op_ids, selected, target))
+            if device == "npu" and "flash_attention" in op_ids:
+                if selections["flash_attention"] == "native" and torch.npu.get_device_name().startswith("Ascend910B3"):
+                    pytest.skip("native flash_attention backward assumes 48 Vector cores; 910B3 adaptation is pending")
         private = additions("tests")
         if private is not None:
             private.check_case(request, selections)

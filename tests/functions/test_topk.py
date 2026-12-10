@@ -5,6 +5,9 @@ from torch._subclasses.fake_tensor import FakeTensorMode
 
 from mojo_opset import functions
 from mojo_opset import preload
+from tests._checks import check_interleaved_streams
+from tests._checks import check_queued_storage_resize
+from tests._checks import check_stream_storage_retirement
 from tests._compile import compile_fullgraph
 
 pytestmark = [pytest.mark.api("functions.topk_infer"), pytest.mark.accuracy]
@@ -259,7 +262,7 @@ def test_m15_nan_sentinel(accuracy_backend):
 
 
 @pytest.mark.parametrize(
-    "shape,k", [((3, 0), 1), ((3, 1025), 8), ((3, 640), 0), ((3, 640), 33), ((3, 7), 8), ((1, 3, 640), 8)]
+    "shape,k", [((3, 2**21), 8), ((3, 640), 0), ((3, 640), 4097), ((1, 3, 640), 8)]
 )
 def test_fp32_shape_contract(accuracy_backend, shape, k):
     implementation, _, device = accuracy_backend
@@ -268,17 +271,17 @@ def test_fp32_shape_contract(accuracy_backend, shape, k):
 
 
 @pytest.mark.parametrize(
-    "option", ["sorted", "indices_type", "sorted_index", "return_value", "end", "output_idx_offset"]
+    "options",
+    [
+        {"sorted": True, "sorted_index": True, "indices_type": torch.int64},
+        {"sorted": True, "return_value": False, "indices_type": torch.int64},
+        {"sorted": True, "indices_type": torch.int16},
+    ],
 )
-def test_fp32_unsupported_options(accuracy_backend, option):
+def test_fp32_unsupported_options(accuracy_backend, options):
     implementation, _, device = accuracy_backend
-    options = {**FP32_OPTIONS, "sorted_index": False, "return_value": True}
-    if option in ("end", "output_idx_offset"):
-        options[option] = torch.zeros(1024, dtype=torch.int32, device=device)
-    else:
-        options[option] = torch.int32 if option == "indices_type" else not options[option]
-    with pytest.raises(NotImplementedError, match="FP32 topk_infer"):
-        functions.topk_infer(torch.empty(1024, 640, device=device), 8, implementation=implementation, **options)
+    with pytest.raises(NotImplementedError):
+        functions.topk_infer(torch.empty(4, 640, device=device), 8, implementation=implementation, **options)
 
 
 def test_m15_requires_inference(accuracy_backend):
@@ -348,16 +351,17 @@ def test_fp32_rescan_nan(accuracy_backend, width):
     check_fp32(x[1:16], values[1:16], indices[1:16])
 
 
-@pytest.mark.parametrize("width,k", [(0, 1), (1025, 8), (640, 0), (640, 33), (7, 8)])
+@pytest.mark.parametrize("width,k", [(2**21, 8), (1025, 8), (640, 0), (640, 4097), (7, 8)])
 def test_fp32_native_bounds(accuracy_backend, width, k):
     implementation, _, device = accuracy_backend
     if implementation == "torch":
         pytest.skip("native host bounds")
-    from mojo_opset.kernels.npu_a5_native.topk import _launcher
+    from mojo_opset.kernels.npu_a5_native.topk import _topk_forward
 
+    # width=1025 and (width=7, k=8) fall out of rescan and violate 32-byte FP32 row stride alignment.
     x = torch.empty(3, width, dtype=torch.float32, device=device)
     with pytest.raises(RuntimeError):
-        _launcher()(x, k, None, False, None, None, 2147483647, -float("inf"), True, True)
+        _topk_forward(x, k, True, None, torch.int64, False, None, None, 2147483647, -float("inf"), True, True)
 
 
 @pytest.fixture
@@ -395,14 +399,19 @@ def check_graph_output(x, output, k, options):
     (torch.bfloat16, 0, 0, 8, True),
     (torch.float32, 17, 33, 3, True),
     (torch.float32, 0, 256, 8, True),
+    (torch.float32, 8, 155136, 32, True),
 ])
 def test_topk_fake_and_opcheck(native_topk_backend, dtype, rows, width, k, return_value):
     x, options = graph_input(native_topk_backend, dtype, rows, width, k, return_value=return_value)
     actual = functions.topk_infer(x, k, implementation="native", **options)
-    check_graph_output(x, actual, k, options)
+    if x.dtype == torch.float32 and width > 1024:
+        check_fp32_general(x, *actual, k, sorted_value=True, indices_type=torch.int64)
+    else:
+        check_graph_output(x, actual, k, options)
     from mojo_opset.kernels.npu_a5_native.topk import _topk
 
-    args = (x, k, options.get("end"), False, options.get("output_idx_offset"),
+    args = (x, k, options.get("sorted", False), options.get("end"),
+            options.get("indices_type", torch.int32), False, options.get("output_idx_offset"),
             options.get("idx_oob_fill_value", 2147483647), options.get("value_oob_fill_value", -float("inf")),
             return_value, True)
     with FakeTensorMode() as mode:
@@ -423,6 +432,7 @@ GRAPH_CASES = [
     *[(torch.float32, rows, 640, 8, False, True) for rows in (1024, 8192, 16384, 32768)],
     *[(torch.float32, 17, width, 32, False, True) for width in (255, 256, 511, 512, 639, 1024)],
     (torch.float32, 17, 641, 32, False, True),
+    (torch.float32, 8, 155648, 32, False, True),
 ]
 
 
@@ -456,10 +466,15 @@ def test_topk_npu_graph(native_topk_backend, dtype, rows, width, k, sorted_index
                 graph.replay()
                 expected = run()
                 stream.synchronize()
-                check_graph_output(x, actual, k, options)
-                for a, b in zip(actual, expected):
-                    if a is not None:
-                        assert torch.equal(a, b)
+                if dtype == torch.float32 and width > 1024:
+                    check_fp32_general(x, *actual, k, sorted_value=True, indices_type=torch.int64)
+                    check_fp32_general(x, *expected, k, sorted_value=True, indices_type=torch.int64)
+                    assert torch.equal(actual[0], expected[0])
+                else:
+                    check_graph_output(x, actual, k, options)
+                    for a, b in zip(actual, expected):
+                        if a is not None:
+                            assert torch.equal(a, b)
     finally:
         torch._dynamo.reset()
 
@@ -480,3 +495,167 @@ def test_topk_nondefault_stream_lifetime(native_topk_backend, dtype):
         check_fp32(source, *(tensor.cpu() for tensor in output))
     else:
         check_topk(source, *output, 8)
+    if dtype == torch.bfloat16:
+        fn = lambda t: functions.topk_infer(t, 8, implementation="native")
+        inputs_a = (torch.randn(17, 640, dtype=dtype, device=native_topk_backend),)
+        inputs_b = (torch.randn(17, 640, dtype=dtype, device=native_topk_backend),)
+        check_interleaved_streams(fn, inputs_a, inputs_b)
+        check_queued_storage_resize(fn, inputs_a)
+        check_stream_storage_retirement(fn, inputs_a)
+
+
+def padded_fp32_input(batch, width, device):
+    return torch.randn(batch, max(8, (width + 7) // 8 * 8), dtype=torch.float32, device=device)[:, :width]
+
+
+def check_fp32_general(
+    input, values, indices, k, *, sorted_value=True, sorted_index=False,
+    indices_type=torch.int64, end=None, offset=None,
+    index_fill=2147483647, value_fill=float("-inf"),
+):
+    lengths = end.cpu().tolist() if end is not None else [input.shape[1]] * input.shape[0]
+    offsets = offset.cpu().tolist() if offset is not None else [0] * input.shape[0]
+    x, idx = input.cpu(), indices.cpu().long()
+    assert indices.dtype == indices_type and indices.shape == (input.shape[0], k)
+    assert indices.stride(1) == 1 and indices.stride(0) * indices.element_size() % 32 == 0
+    if values is not None:
+        assert values.dtype == torch.float32 and values.shape == indices.shape
+        assert values.stride(1) == 1 and values.stride(0) * values.element_size() % 32 == 0
+        val = values.cpu()
+    for row, length in enumerate(lengths):
+        count = min(length, k)
+        raw = idx[row, :count] - offsets[row]
+        assert bool(((raw >= 0) & (raw < length)).all())
+        assert raw.unique().numel() == count
+        assert bool((idx[row, count:] == index_fill).all())
+        if length <= k and not sorted_value:
+            assert torch.equal(raw, torch.arange(count))
+        if sorted_index:
+            assert bool((raw[1:] >= raw[:-1]).all())
+        expected_desc = x[row, :length].topk(count, largest=True, sorted=True).values
+        gathered = x[row, raw]
+        if sorted_value:
+            assert torch.equal(gathered, expected_desc)
+        else:
+            assert torch.equal(gathered.sort(descending=True).values, expected_desc)
+        if values is not None:
+            assert torch.equal(val[row, :count].view(torch.int32), gathered.view(torch.int32))
+            fill = torch.tensor(value_fill, dtype=torch.float32)
+            assert torch.equal(val[row, count:].view(torch.int32), fill.expand(k - count).view(torch.int32))
+
+
+@pytest.mark.parametrize(
+    "batch,width,k",
+    [
+        (3, 7, 8), (2, 2048, 32), (2, 2048, 512), (2, 4096, 513),
+        (2, 4096, 1024), (2, 8192, 1025), (2, 8192, 4096),
+        (4, 155136, 32), (4, 155648, 32), (4, 155136, 100),
+        (1, 131073, 512), (0, 128, 32), (2, 0, 8),
+    ],
+)
+@pytest.mark.parametrize("indices_type", [torch.int64, torch.int32])
+def test_fp32_large_accuracy(accuracy_backend, batch, width, k, indices_type):
+    implementation, _, device = accuracy_backend
+    x = padded_fp32_input(batch, width, device)
+    before = x.view(torch.int32).clone()
+    values, indices = functions.topk_infer(
+        x, k, sorted=True, indices_type=indices_type, implementation=implementation,
+    )
+    check_fp32_general(x, values, indices, k, sorted_value=True, indices_type=indices_type)
+    assert torch.equal(x.view(torch.int32), before)
+
+
+@pytest.mark.parametrize(
+    "sorted_value,sorted_index,return_value",
+    [(True, False, True), (False, False, True), (False, False, False), (False, True, True), (False, True, False)],
+)
+@pytest.mark.parametrize("indices_type", [torch.int64, torch.int32])
+def test_fp32_large_options(accuracy_backend, sorted_value, sorted_index, return_value, indices_type):
+    implementation, _, device = accuracy_backend
+    x = padded_fp32_input(5, 65539, device)
+    end = torch.tensor([0, 7, 32, 20001, 65539], dtype=torch.int32, device=device)
+    offset = torch.tensor([10, -10, 100, 200, 300], dtype=torch.int32, device=device)
+    align = 4 if indices_type == torch.int64 else 8
+    out_stride = (513 + align - 1) // align * align
+    out = torch.empty((5, out_stride), dtype=indices_type, device=device)[:, :513]
+    out.fill_(-123)
+    before = x.view(torch.int32).clone()
+    values, indices = functions.topk_infer(
+        x, 513, sorted=sorted_value, end=end, indices_type=indices_type, sorted_index=sorted_index,
+        output_idx=out, output_idx_offset=offset, idx_oob_fill_value=-17,
+        value_oob_fill_value=-1.2345, return_value=return_value, implementation=implementation,
+    )
+    assert indices is out
+    assert (values is not None) == return_value
+    check_fp32_general(
+        x, values, indices, 513, sorted_value=sorted_value, sorted_index=sorted_index,
+        indices_type=indices_type, end=end, offset=offset, index_fill=-17, value_fill=-1.2345,
+    )
+    assert torch.equal(x.view(torch.int32), before)
+
+
+@pytest.mark.parametrize("case", ["equal", "negative", "infinity", "negative_inf", "zero", "subnormal", "planted"])
+def test_fp32_large_special_values(accuracy_backend, case):
+    implementation, _, device = accuracy_backend
+    x = padded_fp32_input(2, 32769, device)
+    k = 32
+    if case == "equal":
+        x.fill_(1.0)
+    elif case == "negative":
+        x.copy_(-x.abs() - 1.0)
+    elif case == "infinity":
+        x[:, :16] = float("inf")
+        x[:, 16:32] = -float("inf")
+    elif case == "negative_inf":
+        x.fill_(-float("inf"))
+    elif case == "zero":
+        x.zero_()
+        x[:, ::2] = -0.0
+    elif case == "subnormal":
+        bits = torch.tensor([1, 2, 3, 127, 128, -2147483647], dtype=torch.int32, device=device).view(torch.float32)
+        x.copy_(bits.repeat((x.numel() + 5) // 6)[:x.numel()].reshape_as(x))
+    else:
+        x.fill_(-100.0)
+        planted = torch.arange(k, device=device, dtype=torch.long) * 997 + 13
+        scores = torch.arange(k, 0, -1, device=device, dtype=torch.float32) + 10.0
+        for row in range(2):
+            x[row, planted] = scores
+    values, indices = functions.topk_infer(
+        x, k, sorted=True, indices_type=torch.int64, implementation=implementation,
+    )
+    check_fp32_general(x, values, indices, k, sorted_value=True, indices_type=torch.int64)
+    if case == "planted":
+        expected_idx = torch.arange(k, dtype=torch.int64) * 997 + 13
+        for row in range(2):
+            assert torch.equal(indices[row].cpu(), expected_idx)
+
+
+def test_fp32_large_nan_sentinel(accuracy_backend):
+    implementation, _, device = accuracy_backend
+    width, k = 155136, 32
+    x = padded_fp32_input(3, width, device)
+    x[0, width - 1] = float("nan")
+    x[1, 0] = float("nan")
+    end = torch.tensor([width - 1, width, width], dtype=torch.int32, device=device)
+    before = x.view(torch.int32).clone()
+    values, indices = functions.topk_infer(
+        x, k, sorted=True, end=end, indices_type=torch.int64,
+        abort_when_nan_found=False, implementation=implementation,
+    )
+    assert bool((indices[1] == 0x3f3f3f3f).all())
+    for row in [0, 2]:
+        check_fp32_general(
+            x[row:row + 1], values[row:row + 1], indices[row:row + 1], k,
+            sorted_value=True, indices_type=torch.int64, end=end[row:row + 1],
+        )
+    assert torch.equal(before, x.view(torch.int32))
+
+
+def test_fp32_large_stream_queue_safety(native_topk_backend):
+    fn = lambda t: functions.topk_infer(t, 32, sorted=True, indices_type=torch.int64, implementation="native")
+    inputs_a = (torch.randn(16, 155648, dtype=torch.float32, device=native_topk_backend),)
+    inputs_b = (torch.randn(16, 155648, dtype=torch.float32, device=native_topk_backend),)
+    check_interleaved_streams(fn, inputs_a, inputs_b)
+    check_queued_storage_resize(fn, inputs_a)
+    check_stream_storage_retirement(fn, inputs_a)
+

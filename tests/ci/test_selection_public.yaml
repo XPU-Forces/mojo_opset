@@ -1,14 +1,37 @@
 # CI test selection rules, initially based on master e5e233ad6b950088af8beaeb71c5290c196803be.
 # rules match repository-relative paths; * matches one component, ** matches directories.
-# jobs select complete test files; an empty performance list records missing benchmarks.
+# jobs select complete non-empty test file lists (or full).
 # Jobs marked full override selected files for the same job.
+
 common:
+  - paths:
+      - native/cmake/npu.cmake
+    jobs:
+      910b/native: full
+      950/native: full
   - paths:
       - native/src/npu_a2/common/torch_utils.h
     jobs:
       910b/native: full
       910b/performance: full
-
+  - paths:
+      - .github/scripts/npu_pytest.py
+      - .github/workflows/npu-910b.yml
+      - build.sh
+      - native/CMakeLists.txt
+      - pyproject.toml
+      - pytest.ini
+      - setup.py
+      - tests/_checks.py
+      - tests/_dual_cache.py
+      - tests/_fixtures.py
+      - tests/_runner.py
+      - tests/conftest.py
+      - tests/functions/conftest.py
+      - tests/modules/conftest.py
+    jobs:
+      910b/*: full
+      950/*: full
 operators:
   apply_penalties_temperature:
     rules:
@@ -17,35 +40,41 @@ operators:
           - mojo_opset/kernels/_npu_triton_utils.py
           - mojo_opset/kernels/torch/sampling.py
         jobs:
-          910b/performance: []
+          910b/performance:
+            - tests/performance/modules/test_sampling.py
           910b/triton:
             - tests/functions/test_sampling.py
             - tests/modules/test_sampling.py
-          950/performance: []
+          950/performance:
+            - tests/performance/modules/test_sampling.py
           950/triton:
             - tests/functions/test_sampling.py
             - tests/modules/test_sampling.py
       - paths:
           - mojo_opset/kernels/npu_a2_triton/sample.py
         jobs:
-          910b/performance: []
+          910b/performance:
+            - tests/performance/modules/test_sampling.py
           910b/triton:
             - tests/functions/test_sampling.py
             - tests/modules/test_sampling.py
       - paths:
           - mojo_opset/kernels/npu_a5_triton/sample.py
         jobs:
-          950/performance: []
+          950/performance:
+            - tests/performance/modules/test_sampling.py
           950/triton:
             - tests/functions/test_sampling.py
             - tests/modules/test_sampling.py
       - paths:
           - mojo_opset/modules/sampling.py
         jobs:
-          910b/performance: []
+          910b/performance:
+            - tests/performance/modules/test_sampling.py
           910b/triton:
             - tests/modules/test_sampling.py
-          950/performance: []
+          950/performance:
+            - tests/performance/modules/test_sampling.py
           950/triton:
             - tests/modules/test_sampling.py
       - paths:
@@ -62,6 +91,13 @@ operators:
             - tests/modules/test_sampling.py
           950/triton:
             - tests/modules/test_sampling.py
+      - paths:
+          - tests/performance/modules/test_sampling.py
+        jobs:
+          910b/performance:
+            - tests/performance/modules/test_sampling.py
+          950/performance:
+            - tests/performance/modules/test_sampling.py
   causal_conv1d:
     rules:
       - paths:
@@ -185,35 +221,38 @@ operators:
           - mojo_opset/kernels/_npu_triton_utils.py
           - mojo_opset/kernels/torch/quantization.py
         jobs:
-          910b/performance: []
+          910b/performance:
+            - tests/performance/functions/test_quantization.py
           910b/triton:
             - tests/functions/test_quantization.py
             - tests/modules/test_quantization.py
-          950/performance: []
+          950/performance:
+            - tests/performance/functions/test_quantization.py
           950/triton:
             - tests/functions/test_quantization.py
             - tests/modules/test_quantization.py
       - paths:
           - mojo_opset/kernels/npu_a2_triton/quant.py
         jobs:
-          910b/performance: []
+          910b/performance:
+            - tests/performance/functions/test_quantization.py
           910b/triton:
             - tests/functions/test_quantization.py
             - tests/modules/test_quantization.py
       - paths:
           - mojo_opset/kernels/npu_a5_triton/quant.py
         jobs:
-          950/performance: []
+          950/performance:
+            - tests/performance/functions/test_quantization.py
           950/triton:
             - tests/functions/test_quantization.py
             - tests/modules/test_quantization.py
       - paths:
           - mojo_opset/modules/quantization.py
+          - tests/modules/test_quantization.py
         jobs:
-          910b/performance: []
           910b/triton:
             - tests/modules/test_quantization.py
-          950/performance: []
           950/triton:
             - tests/modules/test_quantization.py
       - paths:
@@ -224,12 +263,12 @@ operators:
           950/triton:
             - tests/functions/test_quantization.py
       - paths:
-          - tests/modules/test_quantization.py
+          - tests/performance/functions/test_quantization.py
         jobs:
-          910b/triton:
-            - tests/modules/test_quantization.py
-          950/triton:
-            - tests/modules/test_quantization.py
+          910b/performance:
+            - tests/performance/functions/test_quantization.py
+          950/performance:
+            - tests/performance/functions/test_quantization.py
   dequant_swiglu_quant:
     rules:
       - paths:
@@ -238,21 +277,22 @@ operators:
           - mojo_opset/kernels/npu_torch_npu/normalization.py
           - mojo_opset/kernels/torch/fused_quantization.py
         jobs:
-          910b/performance: []
+          910b/performance:
+            - tests/performance/functions/test_quantization.py
           910b/torch_npu:
             - tests/functions/test_fused_quantization.py
             - tests/modules/test_fused_quantization.py
-          950/performance: []
+          950/performance:
+            - tests/performance/functions/test_quantization.py
           950/torch_npu:
             - tests/functions/test_fused_quantization.py
             - tests/modules/test_fused_quantization.py
       - paths:
           - mojo_opset/modules/fused_quantization.py
+          - tests/modules/test_fused_quantization.py
         jobs:
-          910b/performance: []
           910b/torch_npu:
             - tests/modules/test_fused_quantization.py
-          950/performance: []
           950/torch_npu:
             - tests/modules/test_fused_quantization.py
       - paths:
@@ -263,12 +303,12 @@ operators:
           950/torch_npu:
             - tests/functions/test_fused_quantization.py
       - paths:
-          - tests/modules/test_fused_quantization.py
+          - tests/performance/functions/test_quantization.py
         jobs:
-          910b/torch_npu:
-            - tests/modules/test_fused_quantization.py
-          950/torch_npu:
-            - tests/modules/test_fused_quantization.py
+          910b/performance:
+            - tests/performance/functions/test_quantization.py
+          950/performance:
+            - tests/performance/functions/test_quantization.py
   diffusion_attention:
     rules:
       - paths:
@@ -309,16 +349,6 @@ operators:
     rules:
       - paths:
           - mojo_opset/functions/indexer.py
-        jobs:
-          910b/performance: []
-          910b/triton:
-            - tests/functions/test_composite_indexer.py
-            - tests/modules/test_composite_indexer.py
-          950/performance: []
-          950/triton:
-            - tests/functions/test_composite_indexer.py
-            - tests/modules/test_composite_indexer.py
-      - paths:
           - mojo_opset/functions/normalization.py
           - mojo_opset/functions/position_embedding.py
           - mojo_opset/functions/rotate_activation.py
@@ -333,7 +363,8 @@ operators:
           - mojo_opset/functions/quantization.py
           - mojo_opset/kernels/torch/quantization.py
         jobs:
-          910b/performance: []
+          910b/performance:
+            - tests/performance/functions/test_quantization.py
           910b/torch_npu:
             - tests/functions/test_quantization.py
             - tests/modules/test_quantization.py
@@ -342,7 +373,8 @@ operators:
             - tests/functions/test_quantization.py
             - tests/modules/test_composite_indexer.py
             - tests/modules/test_quantization.py
-          950/performance: []
+          950/performance:
+            - tests/performance/functions/test_quantization.py
           950/torch_npu:
             - tests/functions/test_quantization.py
             - tests/modules/test_quantization.py
@@ -354,13 +386,15 @@ operators:
       - paths:
           - mojo_opset/kernels/_npu_triton_utils.py
         jobs:
-          910b/performance: []
+          910b/performance:
+            - tests/performance/functions/test_quantization.py
           910b/triton:
             - tests/functions/test_composite_indexer.py
             - tests/functions/test_quantization.py
             - tests/modules/test_composite_indexer.py
             - tests/modules/test_quantization.py
-          950/performance: []
+          950/performance:
+            - tests/performance/functions/test_quantization.py
           950/triton:
             - tests/functions/test_composite_indexer.py
             - tests/functions/test_quantization.py
@@ -369,7 +403,8 @@ operators:
       - paths:
           - mojo_opset/kernels/npu_a2_triton/quant.py
         jobs:
-          910b/performance: []
+          910b/performance:
+            - tests/performance/functions/test_quantization.py
           910b/triton:
             - tests/functions/test_composite_indexer.py
             - tests/functions/test_quantization.py
@@ -378,7 +413,8 @@ operators:
       - paths:
           - mojo_opset/kernels/npu_a5_triton/quant.py
         jobs:
-          950/performance: []
+          950/performance:
+            - tests/performance/functions/test_quantization.py
           950/triton:
             - tests/functions/test_composite_indexer.py
             - tests/functions/test_quantization.py
@@ -387,22 +423,18 @@ operators:
       - paths:
           - mojo_opset/kernels/npu_torch_npu/quantization.py
         jobs:
+          910b/performance:
+            - tests/performance/functions/test_quantization.py
           910b/torch_npu:
             - tests/functions/test_quantization.py
             - tests/modules/test_quantization.py
+          950/performance:
+            - tests/performance/functions/test_quantization.py
           950/torch_npu:
             - tests/functions/test_quantization.py
             - tests/modules/test_quantization.py
       - paths:
           - mojo_opset/modules/indexer.py
-        jobs:
-          910b/performance: []
-          910b/triton:
-            - tests/modules/test_composite_indexer.py
-          950/performance: []
-          950/triton:
-            - tests/modules/test_composite_indexer.py
-      - paths:
           - mojo_opset/modules/normalization.py
           - tests/modules/test_composite_indexer.py
         jobs:
@@ -412,13 +444,12 @@ operators:
             - tests/modules/test_composite_indexer.py
       - paths:
           - mojo_opset/modules/quantization.py
+          - tests/modules/test_quantization.py
         jobs:
-          910b/performance: []
           910b/torch_npu:
             - tests/modules/test_quantization.py
           910b/triton:
             - tests/modules/test_quantization.py
-          950/performance: []
           950/torch_npu:
             - tests/modules/test_quantization.py
           950/triton:
@@ -442,16 +473,12 @@ operators:
           950/triton:
             - tests/functions/test_quantization.py
       - paths:
-          - tests/modules/test_quantization.py
+          - tests/performance/functions/test_quantization.py
         jobs:
-          910b/torch_npu:
-            - tests/modules/test_quantization.py
-          910b/triton:
-            - tests/modules/test_quantization.py
-          950/torch_npu:
-            - tests/modules/test_quantization.py
-          950/triton:
-            - tests/modules/test_quantization.py
+          910b/performance:
+            - tests/performance/functions/test_quantization.py
+          950/performance:
+            - tests/performance/functions/test_quantization.py
   embedding_nf4_dequant:
     rules:
       - paths:
@@ -459,35 +486,41 @@ operators:
           - mojo_opset/kernels/_nf4.py
           - mojo_opset/kernels/torch/over_encoding.py
         jobs:
-          910b/performance: []
+          910b/performance:
+            - tests/performance/modules/test_over_encoding.py
           910b/triton:
             - tests/functions/test_nf4_embedding.py
             - tests/modules/test_nf4_embedding.py
-          950/performance: []
+          950/performance:
+            - tests/performance/modules/test_over_encoding.py
           950/triton:
             - tests/functions/test_nf4_embedding.py
             - tests/modules/test_nf4_embedding.py
       - paths:
           - mojo_opset/kernels/npu_a2_triton/over_encoding/embedding.py
         jobs:
-          910b/performance: []
+          910b/performance:
+            - tests/performance/modules/test_over_encoding.py
           910b/triton:
             - tests/functions/test_nf4_embedding.py
             - tests/modules/test_nf4_embedding.py
       - paths:
           - mojo_opset/kernels/npu_a5_triton/over_encoding/embedding.py
         jobs:
-          950/performance: []
+          950/performance:
+            - tests/performance/modules/test_over_encoding.py
           950/triton:
             - tests/functions/test_nf4_embedding.py
             - tests/modules/test_nf4_embedding.py
       - paths:
           - mojo_opset/modules/over_encoding.py
         jobs:
-          910b/performance: []
+          910b/performance:
+            - tests/performance/modules/test_over_encoding.py
           910b/triton:
             - tests/modules/test_nf4_embedding.py
-          950/performance: []
+          950/performance:
+            - tests/performance/modules/test_over_encoding.py
           950/triton:
             - tests/modules/test_nf4_embedding.py
       - paths:
@@ -504,6 +537,13 @@ operators:
             - tests/modules/test_nf4_embedding.py
           950/triton:
             - tests/modules/test_nf4_embedding.py
+      - paths:
+          - tests/performance/modules/test_over_encoding.py
+        jobs:
+          910b/performance:
+            - tests/performance/modules/test_over_encoding.py
+          950/performance:
+            - tests/performance/modules/test_over_encoding.py
   flash_attention:
     rules:
       - paths:
@@ -544,7 +584,6 @@ operators:
           - native/src/npu_a2/common/fa_dropmask.h
           - native/src/npu_a2/common/fa_host.h
           - native/src/npu_a2/common/fa_util.h
-          - native/src/npu_a2/common/kernel_types.cmake
           - native/src/npu_a2/fa_bwd/**
           - native/src/npu_a2/fa_fwd/**
         jobs:
@@ -560,6 +599,7 @@ operators:
           910b/triton:
             - tests/functions/test_attention.py
       - paths:
+          - mojo_opset/kernels/_philox.py
           - mojo_opset/kernels/npu_a5_triton/_attention_dropout.py
           - mojo_opset/kernels/npu_a5_triton/swa.py
           - mojo_opset/utils/attention_dropout.py
@@ -615,24 +655,29 @@ operators:
           - mojo_opset/kernels/_npu_triton_utils.py
           - mojo_opset/kernels/torch/attention.py
         jobs:
-          910b/performance: []
+          910b/performance:
+            - tests/performance/functions/test_attention.py
           910b/triton:
             - tests/functions/test_attention.py
-          950/performance: []
+          950/performance:
+            - tests/performance/functions/test_attention.py
           950/triton:
             - tests/functions/test_attention.py
       - paths:
           - mojo_opset/kernels/npu_a2_triton/swa.py
         jobs:
-          910b/performance: []
+          910b/performance:
+            - tests/performance/functions/test_attention.py
           910b/triton:
             - tests/functions/test_attention.py
       - paths:
+          - mojo_opset/kernels/_philox.py
           - mojo_opset/kernels/npu_a5_triton/_attention_dropout.py
           - mojo_opset/kernels/npu_a5_triton/swa.py
           - mojo_opset/utils/attention_dropout.py
         jobs:
-          950/performance: []
+          950/performance:
+            - tests/performance/functions/test_attention.py
           950/triton:
             - tests/functions/test_attention.py
       - paths:
@@ -642,6 +687,13 @@ operators:
             - tests/functions/test_attention.py
           950/triton:
             - tests/functions/test_attention.py
+      - paths:
+          - tests/performance/functions/test_attention.py
+        jobs:
+          910b/performance:
+            - tests/performance/functions/test_attention.py
+          950/performance:
+            - tests/performance/functions/test_attention.py
   flex_attention:
     rules:
       - paths:
@@ -649,6 +701,7 @@ operators:
           - mojo_opset/functions/flex_attention.py
           - mojo_opset/kernels/_npu_triton_utils.py
           - mojo_opset/kernels/torch/flex_attention.py
+          - mojo_opset/utils/attention_dropout.py
           - mojo_opset/utils/flex_attention_mask.py
           - tests/functions/test_flex_attention.py
         jobs:
@@ -699,6 +752,7 @@ operators:
           950/performance:
             - tests/performance/functions/test_flex_attention_v2.py
           950/triton:
+            - tests/functions/test_attention_dropout.py
             - tests/functions/test_flex_attention_v2.py
       - paths:
           - mojo_opset/kernels/npu_a2_triton/flex_attention_v2.py
@@ -708,13 +762,20 @@ operators:
           910b/triton:
             - tests/functions/test_flex_attention_v2.py
       - paths:
-          - mojo_opset/kernels/npu_a5_triton/flex_attention_v2.py
+          - mojo_opset/kernels/_philox.py
           - mojo_opset/kernels/npu_a5_triton/_attention_dropout.py
+          - mojo_opset/kernels/npu_a5_triton/flex_attention_v2.py
         jobs:
           950/performance:
             - tests/performance/functions/test_flex_attention_v2.py
           950/triton:
+            - tests/functions/test_attention_dropout.py
             - tests/functions/test_flex_attention_v2.py
+      - paths:
+          - tests/functions/test_attention_dropout.py
+        jobs:
+          950/triton:
+            - tests/functions/test_attention_dropout.py
       - paths:
           - tests/functions/test_flex_attention_v2.py
         jobs:
@@ -859,18 +920,26 @@ operators:
       - paths:
           - mojo_opset/functions/gemm.py
           - mojo_opset/kernels/_dense_gemm.py
+          - mojo_opset/kernels/npu_a5_native/_extension.py
           - mojo_opset/kernels/npu_a5_native/dense_gemm.py
           - mojo_opset/kernels/torch/dense_gemm.py
+          - native/src/common/npu.h
           - native/src/npu_a5/dense_gemm/**
         jobs:
           950/native:
             - tests/functions/test_dense_gemm.py
-          950/performance: []
+          950/performance:
+            - tests/performance/functions/test_dense_gemm.py
       - paths:
           - tests/functions/test_dense_gemm.py
         jobs:
           950/native:
             - tests/functions/test_dense_gemm.py
+      - paths:
+          - tests/performance/functions/test_dense_gemm.py
+        jobs:
+          950/performance:
+            - tests/performance/functions/test_dense_gemm.py
   group_gemm:
     rules:
       - paths:
@@ -922,7 +991,6 @@ operators:
           - native/src/npu_a2/common/group_gemm_training_main_loop.h
           - native/src/npu_a2/common/group_gemm_training_utils.h
           - native/src/npu_a2/common/group_tiling.h
-          - native/src/npu_a2/common/kernel_types.cmake
           - native/src/npu_a2/common/math_utils.h
           - native/src/npu_a2/group_gemm_bwd/**
           - native/src/npu_a2/group_gemm_fwd/**
@@ -1123,6 +1191,49 @@ operators:
             - tests/performance/modules/test_normalization.py
           950/performance:
             - tests/performance/modules/test_normalization.py
+  hc_collapse:
+    rules:
+      - paths:
+          - mojo_opset/functions/hc_collapse.py
+          - mojo_opset/kernels/_npu_triton_utils.py
+          - mojo_opset/kernels/torch/hc_collapse.py
+        jobs:
+          910b/performance:
+            - tests/performance/functions/test_hc_collapse.py
+          910b/triton:
+            - tests/functions/test_hc_collapse.py
+          950/performance:
+            - tests/performance/functions/test_hc_collapse.py
+          950/triton:
+            - tests/functions/test_hc_collapse.py
+      - paths:
+          - mojo_opset/kernels/npu_a2_triton/hc_collapse.py
+        jobs:
+          910b/performance:
+            - tests/performance/functions/test_hc_collapse.py
+          910b/triton:
+            - tests/functions/test_hc_collapse.py
+      - paths:
+          - mojo_opset/kernels/npu_a5_triton/hc_collapse.py
+        jobs:
+          950/performance:
+            - tests/performance/functions/test_hc_collapse.py
+          950/triton:
+            - tests/functions/test_hc_collapse.py
+      - paths:
+          - tests/functions/test_hc_collapse.py
+        jobs:
+          910b/triton:
+            - tests/functions/test_hc_collapse.py
+          950/triton:
+            - tests/functions/test_hc_collapse.py
+      - paths:
+          - tests/performance/functions/test_hc_collapse.py
+        jobs:
+          910b/performance:
+            - tests/performance/functions/test_hc_collapse.py
+          950/performance:
+            - tests/performance/functions/test_hc_collapse.py
   join_prob_reject_sampling:
     rules:
       - paths:
@@ -1300,21 +1411,22 @@ operators:
           - mojo_opset/kernels/npu_torch_npu/normalization.py
           - mojo_opset/kernels/torch/fused_quantization.py
         jobs:
-          910b/performance: []
+          910b/performance:
+            - tests/performance/functions/test_quantization.py
           910b/torch_npu:
             - tests/functions/test_norm_quantization.py
             - tests/modules/test_norm_quantization.py
-          950/performance: []
+          950/performance:
+            - tests/performance/functions/test_quantization.py
           950/torch_npu:
             - tests/functions/test_norm_quantization.py
             - tests/modules/test_norm_quantization.py
       - paths:
           - mojo_opset/modules/fused_quantization.py
+          - tests/modules/test_norm_quantization.py
         jobs:
-          910b/performance: []
           910b/torch_npu:
             - tests/modules/test_norm_quantization.py
-          950/performance: []
           950/torch_npu:
             - tests/modules/test_norm_quantization.py
       - paths:
@@ -1325,12 +1437,12 @@ operators:
           950/torch_npu:
             - tests/functions/test_norm_quantization.py
       - paths:
-          - tests/modules/test_norm_quantization.py
+          - tests/performance/functions/test_quantization.py
         jobs:
-          910b/torch_npu:
-            - tests/modules/test_norm_quantization.py
-          950/torch_npu:
-            - tests/modules/test_norm_quantization.py
+          910b/performance:
+            - tests/performance/functions/test_quantization.py
+          950/performance:
+            - tests/performance/functions/test_quantization.py
   lightning_indexer:
     rules:
       - paths:
@@ -1431,14 +1543,16 @@ operators:
           - mojo_opset/functions/fused_quantization.py
           - mojo_opset/kernels/torch/fused_quantization.py
         jobs:
-          910b/performance: []
+          910b/performance:
+            - tests/performance/functions/test_quantization.py
           910b/torch_npu:
             - tests/functions/test_moe_quantization.py
             - tests/modules/test_moe_quantization.py
           910b/triton:
             - tests/functions/test_moe_quantization.py
             - tests/modules/test_moe_quantization.py
-          950/performance: []
+          950/performance:
+            - tests/performance/functions/test_quantization.py
           950/torch_npu:
             - tests/functions/test_moe_quantization.py
             - tests/modules/test_moe_quantization.py
@@ -1448,25 +1562,29 @@ operators:
       - paths:
           - mojo_opset/kernels/_npu_triton_utils.py
         jobs:
-          910b/performance: []
+          910b/performance:
+            - tests/performance/functions/test_quantization.py
           910b/triton:
             - tests/functions/test_moe_quantization.py
             - tests/modules/test_moe_quantization.py
-          950/performance: []
+          950/performance:
+            - tests/performance/functions/test_quantization.py
           950/triton:
             - tests/functions/test_moe_quantization.py
             - tests/modules/test_moe_quantization.py
       - paths:
           - mojo_opset/kernels/npu_a2_triton/quant.py
         jobs:
-          910b/performance: []
+          910b/performance:
+            - tests/performance/functions/test_quantization.py
           910b/triton:
             - tests/functions/test_moe_quantization.py
             - tests/modules/test_moe_quantization.py
       - paths:
           - mojo_opset/kernels/npu_a5_triton/quant.py
         jobs:
-          950/performance: []
+          950/performance:
+            - tests/performance/functions/test_quantization.py
           950/triton:
             - tests/functions/test_moe_quantization.py
             - tests/modules/test_moe_quantization.py
@@ -1474,21 +1592,24 @@ operators:
           - mojo_opset/kernels/npu_torch_npu/fused_quantization.py
           - mojo_opset/kernels/npu_torch_npu/normalization.py
         jobs:
+          910b/performance:
+            - tests/performance/functions/test_quantization.py
           910b/torch_npu:
             - tests/functions/test_moe_quantization.py
             - tests/modules/test_moe_quantization.py
+          950/performance:
+            - tests/performance/functions/test_quantization.py
           950/torch_npu:
             - tests/functions/test_moe_quantization.py
             - tests/modules/test_moe_quantization.py
       - paths:
           - mojo_opset/modules/fused_quantization.py
+          - tests/modules/test_moe_quantization.py
         jobs:
-          910b/performance: []
           910b/torch_npu:
             - tests/modules/test_moe_quantization.py
           910b/triton:
             - tests/modules/test_moe_quantization.py
-          950/performance: []
           950/torch_npu:
             - tests/modules/test_moe_quantization.py
           950/triton:
@@ -1505,51 +1626,53 @@ operators:
           950/triton:
             - tests/functions/test_moe_quantization.py
       - paths:
-          - tests/modules/test_moe_quantization.py
+          - tests/performance/functions/test_quantization.py
         jobs:
-          910b/torch_npu:
-            - tests/modules/test_moe_quantization.py
-          910b/triton:
-            - tests/modules/test_moe_quantization.py
-          950/torch_npu:
-            - tests/modules/test_moe_quantization.py
-          950/triton:
-            - tests/modules/test_moe_quantization.py
+          910b/performance:
+            - tests/performance/functions/test_quantization.py
+          950/performance:
+            - tests/performance/functions/test_quantization.py
   multimodal_rope_infer:
     rules:
       - paths:
           - mojo_opset/functions/multimodal_rope_infer.py
           - mojo_opset/kernels/torch/multimodal_rope_infer.py
         jobs:
-          910b/performance: []
+          910b/performance:
+            - tests/performance/modules/test_position_embedding.py
           910b/triton:
             - tests/functions/test_mrope.py
             - tests/modules/test_mrope.py
-          950/performance: []
+          950/performance:
+            - tests/performance/modules/test_position_embedding.py
           950/triton:
             - tests/functions/test_mrope.py
             - tests/modules/test_mrope.py
       - paths:
           - mojo_opset/kernels/npu_a2_triton/multimodal_rope_infer.py
         jobs:
-          910b/performance: []
+          910b/performance:
+            - tests/performance/modules/test_position_embedding.py
           910b/triton:
             - tests/functions/test_mrope.py
             - tests/modules/test_mrope.py
       - paths:
           - mojo_opset/kernels/npu_a5_triton/multimodal_rope_infer.py
         jobs:
-          950/performance: []
+          950/performance:
+            - tests/performance/modules/test_position_embedding.py
           950/triton:
             - tests/functions/test_mrope.py
             - tests/modules/test_mrope.py
       - paths:
           - mojo_opset/modules/multimodal_rope_infer.py
         jobs:
-          910b/performance: []
+          910b/performance:
+            - tests/performance/modules/test_position_embedding.py
           910b/triton:
             - tests/modules/test_mrope.py
-          950/performance: []
+          950/performance:
+            - tests/performance/modules/test_position_embedding.py
           950/triton:
             - tests/modules/test_mrope.py
       - paths:
@@ -1566,40 +1689,63 @@ operators:
             - tests/modules/test_mrope.py
           950/triton:
             - tests/modules/test_mrope.py
+      - paths:
+          - tests/performance/modules/test_position_embedding.py
+        jobs:
+          910b/performance:
+            - tests/performance/modules/test_position_embedding.py
+          950/performance:
+            - tests/performance/modules/test_position_embedding.py
   mxfp4_gemm:
     rules:
       - paths:
           - mojo_opset/functions/gemm.py
           - mojo_opset/kernels/_dense_gemm.py
+          - mojo_opset/kernels/npu_a5_native/_extension.py
           - mojo_opset/kernels/npu_a5_native/dense_gemm.py
           - mojo_opset/kernels/torch/dense_gemm.py
+          - native/src/common/npu.h
           - native/src/npu_a5/dense_gemm/**
         jobs:
           950/native:
             - tests/functions/test_dense_gemm.py
-          950/performance: []
+          950/performance:
+            - tests/performance/functions/test_dense_gemm.py
       - paths:
           - tests/functions/test_dense_gemm.py
         jobs:
           950/native:
             - tests/functions/test_dense_gemm.py
+      - paths:
+          - tests/performance/functions/test_dense_gemm.py
+        jobs:
+          950/performance:
+            - tests/performance/functions/test_dense_gemm.py
   mxfp8_dequant_gemm:
     rules:
       - paths:
           - mojo_opset/functions/gemm.py
           - mojo_opset/kernels/_dense_gemm.py
+          - mojo_opset/kernels/npu_a5_native/_extension.py
           - mojo_opset/kernels/npu_a5_native/dense_gemm.py
           - mojo_opset/kernels/torch/dense_gemm.py
+          - native/src/common/npu.h
           - native/src/npu_a5/dense_gemm/**
         jobs:
           950/native:
             - tests/functions/test_dense_gemm.py
-          950/performance: []
+          950/performance:
+            - tests/performance/functions/test_dense_gemm.py
       - paths:
           - tests/functions/test_dense_gemm.py
         jobs:
           950/native:
             - tests/functions/test_dense_gemm.py
+      - paths:
+          - tests/performance/functions/test_dense_gemm.py
+        jobs:
+          950/performance:
+            - tests/performance/functions/test_dense_gemm.py
   n_gram_decode:
     rules:
       - paths:
@@ -1747,12 +1893,18 @@ operators:
         jobs:
           950/native:
             - tests/functions/test_attention.py
-          950/performance: []
+          950/performance:
+            - tests/performance/functions/test_attention.py
       - paths:
           - tests/functions/test_attention.py
         jobs:
           950/native:
             - tests/functions/test_attention.py
+      - paths:
+          - tests/performance/functions/test_attention.py
+        jobs:
+          950/performance:
+            - tests/performance/functions/test_attention.py
   over_encoding_decode:
     rules:
       - paths:
@@ -1760,12 +1912,14 @@ operators:
           - mojo_opset/kernels/_nf4.py
           - mojo_opset/kernels/torch/over_encoding.py
         jobs:
-          910b/performance: []
+          910b/performance:
+            - tests/performance/modules/test_over_encoding.py
           910b/triton:
             - tests/functions/test_nf4_embedding.py
             - tests/modules/test_nf4_embedding.py
             - tests/modules/test_over_encoding.py
-          950/performance: []
+          950/performance:
+            - tests/performance/modules/test_over_encoding.py
           950/triton:
             - tests/functions/test_nf4_embedding.py
             - tests/modules/test_nf4_embedding.py
@@ -1774,7 +1928,8 @@ operators:
           - mojo_opset/kernels/npu_a2_triton/over_encoding/embedding.py
           - mojo_opset/kernels/npu_a2_triton/over_encoding/fused_over_encoding.py
         jobs:
-          910b/performance: []
+          910b/performance:
+            - tests/performance/modules/test_over_encoding.py
           910b/triton:
             - tests/functions/test_nf4_embedding.py
             - tests/modules/test_nf4_embedding.py
@@ -1783,7 +1938,8 @@ operators:
           - mojo_opset/kernels/npu_a5_triton/over_encoding/embedding.py
           - mojo_opset/kernels/npu_a5_triton/over_encoding/fused_over_encoding.py
         jobs:
-          950/performance: []
+          950/performance:
+            - tests/performance/modules/test_over_encoding.py
           950/triton:
             - tests/functions/test_nf4_embedding.py
             - tests/modules/test_nf4_embedding.py
@@ -1791,11 +1947,13 @@ operators:
       - paths:
           - mojo_opset/modules/over_encoding.py
         jobs:
-          910b/performance: []
+          910b/performance:
+            - tests/performance/modules/test_over_encoding.py
           910b/triton:
             - tests/modules/test_nf4_embedding.py
             - tests/modules/test_over_encoding.py
-          950/performance: []
+          950/performance:
+            - tests/performance/modules/test_over_encoding.py
           950/triton:
             - tests/modules/test_nf4_embedding.py
             - tests/modules/test_over_encoding.py
@@ -1820,6 +1978,13 @@ operators:
             - tests/modules/test_over_encoding.py
           950/triton:
             - tests/modules/test_over_encoding.py
+      - paths:
+          - tests/performance/modules/test_over_encoding.py
+        jobs:
+          910b/performance:
+            - tests/performance/modules/test_over_encoding.py
+          950/performance:
+            - tests/performance/modules/test_over_encoding.py
   paged_decode_gqa_infer:
     rules:
       - paths:
@@ -1974,6 +2139,7 @@ operators:
             - tests/functions/test_paged_attention.py
             - tests/modules/test_paged_attention.py
       - paths:
+          - mojo_opset/kernels/_philox.py
           - mojo_opset/kernels/npu_a5_triton/_attention_dropout.py
           - mojo_opset/kernels/npu_a5_triton/swa.py
           - mojo_opset/utils/attention_dropout.py
@@ -2194,6 +2360,7 @@ operators:
             - tests/functions/test_paged_attention.py
             - tests/modules/test_paged_attention.py
       - paths:
+          - mojo_opset/kernels/_philox.py
           - mojo_opset/kernels/npu_a5_triton/_attention_dropout.py
           - mojo_opset/kernels/npu_a5_triton/swa.py
           - mojo_opset/utils/attention_dropout.py
@@ -2267,21 +2434,25 @@ operators:
           - mojo_opset/kernels/npu_torch_npu/paged_attention.py
           - mojo_opset/kernels/torch/paged_attention.py
         jobs:
-          910b/performance: []
+          910b/performance:
+            - tests/performance/modules/test_paged_attention.py
           910b/torch_npu:
             - tests/functions/test_paged_attention.py
             - tests/modules/test_paged_attention.py
-          950/performance: []
+          950/performance:
+            - tests/performance/modules/test_paged_attention.py
           950/torch_npu:
             - tests/functions/test_paged_attention.py
             - tests/modules/test_paged_attention.py
       - paths:
           - mojo_opset/modules/paged_attention.py
         jobs:
-          910b/performance: []
+          910b/performance:
+            - tests/performance/modules/test_paged_attention.py
           910b/torch_npu:
             - tests/modules/test_paged_attention.py
-          950/performance: []
+          950/performance:
+            - tests/performance/modules/test_paged_attention.py
           950/torch_npu:
             - tests/modules/test_paged_attention.py
       - paths:
@@ -2298,6 +2469,13 @@ operators:
             - tests/modules/test_paged_attention.py
           950/torch_npu:
             - tests/modules/test_paged_attention.py
+      - paths:
+          - tests/performance/modules/test_paged_attention.py
+        jobs:
+          910b/performance:
+            - tests/performance/modules/test_paged_attention.py
+          950/performance:
+            - tests/performance/modules/test_paged_attention.py
   quant_batch_gemm_reduce_sum:
     rules:
       - paths:
@@ -2598,21 +2776,22 @@ operators:
           - mojo_opset/kernels/npu_torch_npu/normalization.py
           - mojo_opset/kernels/torch/fused_quantization.py
         jobs:
-          910b/performance: []
+          910b/performance:
+            - tests/performance/functions/test_quantization.py
           910b/torch_npu:
             - tests/functions/test_norm_quantization.py
             - tests/modules/test_norm_quantization.py
-          950/performance: []
+          950/performance:
+            - tests/performance/functions/test_quantization.py
           950/torch_npu:
             - tests/functions/test_norm_quantization.py
             - tests/modules/test_norm_quantization.py
       - paths:
           - mojo_opset/modules/fused_quantization.py
+          - tests/modules/test_norm_quantization.py
         jobs:
-          910b/performance: []
           910b/torch_npu:
             - tests/modules/test_norm_quantization.py
-          950/performance: []
           950/torch_npu:
             - tests/modules/test_norm_quantization.py
       - paths:
@@ -2623,12 +2802,12 @@ operators:
           950/torch_npu:
             - tests/functions/test_norm_quantization.py
       - paths:
-          - tests/modules/test_norm_quantization.py
+          - tests/performance/functions/test_quantization.py
         jobs:
-          910b/torch_npu:
-            - tests/modules/test_norm_quantization.py
-          950/torch_npu:
-            - tests/modules/test_norm_quantization.py
+          910b/performance:
+            - tests/performance/functions/test_quantization.py
+          950/performance:
+            - tests/performance/functions/test_quantization.py
   residual_add_rms_norm_infer:
     rules:
       - paths:
@@ -2747,21 +2926,22 @@ operators:
           - mojo_opset/kernels/npu_torch_npu/normalization.py
           - mojo_opset/kernels/torch/fused_quantization.py
         jobs:
-          910b/performance: []
+          910b/performance:
+            - tests/performance/functions/test_quantization.py
           910b/torch_npu:
             - tests/functions/test_norm_quantization.py
             - tests/modules/test_norm_quantization.py
-          950/performance: []
+          950/performance:
+            - tests/performance/functions/test_quantization.py
           950/torch_npu:
             - tests/functions/test_norm_quantization.py
             - tests/modules/test_norm_quantization.py
       - paths:
           - mojo_opset/modules/fused_quantization.py
+          - tests/modules/test_norm_quantization.py
         jobs:
-          910b/performance: []
           910b/torch_npu:
             - tests/modules/test_norm_quantization.py
-          950/performance: []
           950/torch_npu:
             - tests/modules/test_norm_quantization.py
       - paths:
@@ -2772,12 +2952,12 @@ operators:
           950/torch_npu:
             - tests/functions/test_norm_quantization.py
       - paths:
-          - tests/modules/test_norm_quantization.py
+          - tests/performance/functions/test_quantization.py
         jobs:
-          910b/torch_npu:
-            - tests/modules/test_norm_quantization.py
-          950/torch_npu:
-            - tests/modules/test_norm_quantization.py
+          910b/performance:
+            - tests/performance/functions/test_quantization.py
+          950/performance:
+            - tests/performance/functions/test_quantization.py
   rms_norm:
     rules:
       - paths:
@@ -2863,31 +3043,37 @@ operators:
           - mojo_opset/kernels/_ascend_ub_manager.py
           - mojo_opset/kernels/torch/rms_norm_gated.py
         jobs:
-          910b/performance: []
+          910b/performance:
+            - tests/performance/modules/test_normalization.py
           910b/triton:
             - tests/modules/test_rms_norm_gated.py
-          950/performance: []
+          950/performance:
+            - tests/performance/modules/test_normalization.py
           950/triton:
             - tests/modules/test_rms_norm_gated.py
       - paths:
           - mojo_opset/kernels/npu_a2_triton/rms_norm_gated.py
         jobs:
-          910b/performance: []
+          910b/performance:
+            - tests/performance/modules/test_normalization.py
           910b/triton:
             - tests/modules/test_rms_norm_gated.py
       - paths:
           - mojo_opset/kernels/npu_a5_triton/rms_norm_gated.py
         jobs:
-          950/performance: []
+          950/performance:
+            - tests/performance/modules/test_normalization.py
           950/triton:
             - tests/modules/test_rms_norm_gated.py
       - paths:
           - mojo_opset/modules/normalization.py
         jobs:
-          910b/performance: []
+          910b/performance:
+            - tests/performance/modules/test_normalization.py
           910b/triton:
             - tests/modules/test_rms_norm_gated.py
-          950/performance: []
+          950/performance:
+            - tests/performance/modules/test_normalization.py
           950/triton:
             - tests/modules/test_rms_norm_gated.py
       - paths:
@@ -3015,21 +3201,22 @@ operators:
           - mojo_opset/kernels/npu_torch_npu/normalization.py
           - mojo_opset/kernels/torch/fused_quantization.py
         jobs:
-          910b/performance: []
+          910b/performance:
+            - tests/performance/functions/test_quantization.py
           910b/torch_npu:
             - tests/functions/test_norm_quantization.py
             - tests/modules/test_norm_quantization.py
-          950/performance: []
+          950/performance:
+            - tests/performance/functions/test_quantization.py
           950/torch_npu:
             - tests/functions/test_norm_quantization.py
             - tests/modules/test_norm_quantization.py
       - paths:
           - mojo_opset/modules/fused_quantization.py
+          - tests/modules/test_norm_quantization.py
         jobs:
-          910b/performance: []
           910b/torch_npu:
             - tests/modules/test_norm_quantization.py
-          950/performance: []
           950/torch_npu:
             - tests/modules/test_norm_quantization.py
       - paths:
@@ -3040,12 +3227,12 @@ operators:
           950/torch_npu:
             - tests/functions/test_norm_quantization.py
       - paths:
-          - tests/modules/test_norm_quantization.py
+          - tests/performance/functions/test_quantization.py
         jobs:
-          910b/torch_npu:
-            - tests/modules/test_norm_quantization.py
-          950/torch_npu:
-            - tests/modules/test_norm_quantization.py
+          910b/performance:
+            - tests/performance/functions/test_quantization.py
+          950/performance:
+            - tests/performance/functions/test_quantization.py
   rope:
     rules:
       - paths:
@@ -3086,7 +3273,6 @@ operators:
           - native/src/common/npu.h
           - native/src/npu_a2/common/common.h
           - native/src/npu_a2/common/data_copy_utils.h
-          - native/src/npu_a2/common/kernel_types.cmake
           - native/src/npu_a2/common/math_utils.h
           - native/src/npu_a2/common/rope_host.h
           - native/src/npu_a2/common/rope_tiling.h
@@ -3548,6 +3734,96 @@ operators:
             - tests/performance/modules/test_activation.py
           950/performance:
             - tests/performance/modules/test_activation.py
+  situ_and_mul:
+    rules:
+      - paths:
+          - mojo_opset/functions/situ_and_mul.py
+          - mojo_opset/kernels/torch/situ_and_mul.py
+        jobs:
+          910b/performance:
+            - tests/performance/functions/test_activation.py
+            - tests/performance/modules/test_activation.py
+          910b/triton:
+            - tests/functions/test_situ_and_mul.py
+            - tests/modules/test_activation.py
+          950/performance:
+            - tests/performance/functions/test_activation.py
+            - tests/performance/modules/test_activation.py
+          950/triton:
+            - tests/functions/test_situ_and_mul.py
+            - tests/modules/test_activation.py
+      - paths:
+          - mojo_opset/kernels/_npu_triton_utils.py
+        jobs:
+          910b/performance:
+            - tests/performance/functions/test_activation.py
+            - tests/performance/modules/test_activation.py
+          910b/triton:
+            - tests/functions/test_situ_and_mul.py
+            - tests/modules/test_activation.py
+          950/performance:
+            - tests/performance/functions/test_activation.py
+            - tests/performance/modules/test_activation.py
+          950/triton:
+            - tests/functions/test_situ_and_mul.py
+            - tests/modules/test_activation.py
+      - paths:
+          - mojo_opset/kernels/npu_a2_triton/situ_and_mul.py
+        jobs:
+          910b/performance:
+            - tests/performance/functions/test_activation.py
+            - tests/performance/modules/test_activation.py
+          910b/triton:
+            - tests/functions/test_situ_and_mul.py
+            - tests/modules/test_activation.py
+      - paths:
+          - mojo_opset/kernels/npu_a5_triton/situ_and_mul.py
+        jobs:
+          950/performance:
+            - tests/performance/functions/test_activation.py
+            - tests/performance/modules/test_activation.py
+          950/triton:
+            - tests/functions/test_situ_and_mul.py
+            - tests/modules/test_activation.py
+      - paths:
+          - mojo_opset/modules/activation.py
+        jobs:
+          910b/performance:
+            - tests/performance/modules/test_activation.py
+          910b/triton:
+            - tests/modules/test_activation.py
+          950/performance:
+            - tests/performance/modules/test_activation.py
+          950/triton:
+            - tests/modules/test_activation.py
+      - paths:
+          - tests/functions/test_situ_and_mul.py
+        jobs:
+          910b/triton:
+            - tests/functions/test_situ_and_mul.py
+          950/triton:
+            - tests/functions/test_situ_and_mul.py
+      - paths:
+          - tests/modules/test_activation.py
+        jobs:
+          910b/triton:
+            - tests/modules/test_activation.py
+          950/triton:
+            - tests/modules/test_activation.py
+      - paths:
+          - tests/performance/functions/test_activation.py
+        jobs:
+          910b/performance:
+            - tests/performance/functions/test_activation.py
+          950/performance:
+            - tests/performance/functions/test_activation.py
+      - paths:
+          - tests/performance/modules/test_activation.py
+        jobs:
+          910b/performance:
+            - tests/performance/modules/test_activation.py
+          950/performance:
+            - tests/performance/modules/test_activation.py
   static_quant:
     rules:
       - paths:
@@ -3555,35 +3831,38 @@ operators:
           - mojo_opset/kernels/_npu_triton_utils.py
           - mojo_opset/kernels/torch/quantization.py
         jobs:
-          910b/performance: []
+          910b/performance:
+            - tests/performance/functions/test_quantization.py
           910b/triton:
             - tests/functions/test_quantization.py
             - tests/modules/test_quantization.py
-          950/performance: []
+          950/performance:
+            - tests/performance/functions/test_quantization.py
           950/triton:
             - tests/functions/test_quantization.py
             - tests/modules/test_quantization.py
       - paths:
           - mojo_opset/kernels/npu_a2_triton/quant.py
         jobs:
-          910b/performance: []
+          910b/performance:
+            - tests/performance/functions/test_quantization.py
           910b/triton:
             - tests/functions/test_quantization.py
             - tests/modules/test_quantization.py
       - paths:
           - mojo_opset/kernels/npu_a5_triton/quant.py
         jobs:
-          950/performance: []
+          950/performance:
+            - tests/performance/functions/test_quantization.py
           950/triton:
             - tests/functions/test_quantization.py
             - tests/modules/test_quantization.py
       - paths:
           - mojo_opset/modules/quantization.py
+          - tests/modules/test_quantization.py
         jobs:
-          910b/performance: []
           910b/triton:
             - tests/modules/test_quantization.py
-          950/performance: []
           950/triton:
             - tests/modules/test_quantization.py
       - paths:
@@ -3594,12 +3873,12 @@ operators:
           950/triton:
             - tests/functions/test_quantization.py
       - paths:
-          - tests/modules/test_quantization.py
+          - tests/performance/functions/test_quantization.py
         jobs:
-          910b/triton:
-            - tests/modules/test_quantization.py
-          950/triton:
-            - tests/modules/test_quantization.py
+          910b/performance:
+            - tests/performance/functions/test_quantization.py
+          950/performance:
+            - tests/performance/functions/test_quantization.py
   store_lowrank:
     rules:
       - paths:
@@ -3787,6 +4066,7 @@ operators:
             - tests/functions/test_attention.py
           950/native:
             - tests/functions/test_attention.py
+            - tests/functions/test_swa_extensions.py
           950/performance:
             - tests/performance/functions/test_attention.py
           950/torch_npu:
@@ -3794,6 +4074,7 @@ operators:
           950/triton:
             - tests/functions/test_attention.py
             - tests/functions/test_attention_dropout.py
+            - tests/functions/test_swa_extensions.py
       - paths:
           - mojo_opset/kernels/_npu_triton_utils.py
         jobs:
@@ -3806,6 +4087,7 @@ operators:
           950/triton:
             - tests/functions/test_attention.py
             - tests/functions/test_attention_dropout.py
+            - tests/functions/test_swa_extensions.py
       - paths:
           - mojo_opset/kernels/npu_a2_triton/swa.py
         jobs:
@@ -3824,9 +4106,11 @@ operators:
         jobs:
           950/native:
             - tests/functions/test_attention.py
+            - tests/functions/test_swa_extensions.py
           950/performance:
             - tests/performance/functions/test_attention.py
       - paths:
+          - mojo_opset/kernels/_philox.py
           - mojo_opset/kernels/npu_a5_triton/_attention_dropout.py
           - mojo_opset/kernels/npu_a5_triton/swa.py
           - mojo_opset/utils/attention_dropout.py
@@ -3836,6 +4120,7 @@ operators:
           950/triton:
             - tests/functions/test_attention.py
             - tests/functions/test_attention_dropout.py
+            - tests/functions/test_swa_extensions.py
       - paths:
           - mojo_opset/kernels/npu_torch_npu/swa.py
         jobs:
@@ -3866,6 +4151,13 @@ operators:
           950/triton:
             - tests/functions/test_attention_dropout.py
       - paths:
+          - tests/functions/test_swa_extensions.py
+        jobs:
+          950/native:
+            - tests/functions/test_swa_extensions.py
+          950/triton:
+            - tests/functions/test_swa_extensions.py
+      - paths:
           - tests/performance/functions/test_attention.py
         jobs:
           910b/performance:
@@ -3876,8 +4168,25 @@ operators:
     rules:
       - paths:
           - mojo_opset/functions/attention.py
-          - mojo_opset/kernels/_npu_triton_utils.py
           - mojo_opset/kernels/torch/attention.py
+        jobs:
+          910b/performance:
+            - tests/performance/modules/test_attention.py
+          910b/triton:
+            - tests/functions/test_attention.py
+            - tests/modules/test_attention.py
+          950/native:
+            - tests/functions/test_attention.py
+            - tests/functions/test_swa_extensions.py
+            - tests/modules/test_attention.py
+          950/performance:
+            - tests/performance/modules/test_attention.py
+          950/triton:
+            - tests/functions/test_attention.py
+            - tests/functions/test_swa_extensions.py
+            - tests/modules/test_attention.py
+      - paths:
+          - mojo_opset/kernels/_npu_triton_utils.py
         jobs:
           910b/performance:
             - tests/performance/modules/test_attention.py
@@ -3888,6 +4197,7 @@ operators:
             - tests/performance/modules/test_attention.py
           950/triton:
             - tests/functions/test_attention.py
+            - tests/functions/test_swa_extensions.py
             - tests/modules/test_attention.py
       - paths:
           - mojo_opset/kernels/npu_a2_triton/swa.py
@@ -3898,6 +4208,20 @@ operators:
             - tests/functions/test_attention.py
             - tests/modules/test_attention.py
       - paths:
+          - mojo_opset/kernels/npu_a5_native/_extension.py
+          - mojo_opset/kernels/npu_a5_native/swa.py
+          - native/src/common/npu.h
+          - native/src/npu_a5/sku_950pr/swa/**
+          - native/src/npu_a5/swa/**
+        jobs:
+          950/native:
+            - tests/functions/test_attention.py
+            - tests/functions/test_swa_extensions.py
+            - tests/modules/test_attention.py
+          950/performance:
+            - tests/performance/modules/test_attention.py
+      - paths:
+          - mojo_opset/kernels/_philox.py
           - mojo_opset/kernels/npu_a5_triton/_attention_dropout.py
           - mojo_opset/kernels/npu_a5_triton/swa.py
           - mojo_opset/utils/attention_dropout.py
@@ -3906,6 +4230,7 @@ operators:
             - tests/performance/modules/test_attention.py
           950/triton:
             - tests/functions/test_attention.py
+            - tests/functions/test_swa_extensions.py
             - tests/modules/test_attention.py
       - paths:
           - mojo_opset/modules/attention.py
@@ -3913,6 +4238,8 @@ operators:
           910b/performance:
             - tests/performance/modules/test_attention.py
           910b/triton:
+            - tests/modules/test_attention.py
+          950/native:
             - tests/modules/test_attention.py
           950/performance:
             - tests/performance/modules/test_attention.py
@@ -3923,12 +4250,23 @@ operators:
         jobs:
           910b/triton:
             - tests/functions/test_attention.py
+          950/native:
+            - tests/functions/test_attention.py
           950/triton:
             - tests/functions/test_attention.py
+      - paths:
+          - tests/functions/test_swa_extensions.py
+        jobs:
+          950/native:
+            - tests/functions/test_swa_extensions.py
+          950/triton:
+            - tests/functions/test_swa_extensions.py
       - paths:
           - tests/modules/test_attention.py
         jobs:
           910b/triton:
+            - tests/modules/test_attention.py
+          950/native:
             - tests/modules/test_attention.py
           950/triton:
             - tests/modules/test_attention.py
@@ -3987,7 +4325,6 @@ operators:
           - mojo_opset/kernels/npu_a2_native/_extension.py
           - mojo_opset/kernels/npu_a2_native/swiglu.py
           - native/src/common/npu.h
-          - native/src/npu_a2/common/kernel_types.cmake
           - native/src/npu_a2/common/swiglu_device.h
           - native/src/npu_a2/common/swiglu_host.h
           - native/src/npu_a2/swiglu_bwd/**
@@ -4226,35 +4563,41 @@ operators:
           - mojo_opset/kernels/_npu_triton_utils.py
           - mojo_opset/kernels/torch/sampling.py
         jobs:
-          910b/performance: []
+          910b/performance:
+            - tests/performance/modules/test_sampling.py
           910b/triton:
             - tests/functions/test_sampling.py
             - tests/modules/test_sampling.py
-          950/performance: []
+          950/performance:
+            - tests/performance/modules/test_sampling.py
           950/triton:
             - tests/functions/test_sampling.py
             - tests/modules/test_sampling.py
       - paths:
           - mojo_opset/kernels/npu_a2_triton/sample.py
         jobs:
-          910b/performance: []
+          910b/performance:
+            - tests/performance/modules/test_sampling.py
           910b/triton:
             - tests/functions/test_sampling.py
             - tests/modules/test_sampling.py
       - paths:
           - mojo_opset/kernels/npu_a5_triton/sample.py
         jobs:
-          950/performance: []
+          950/performance:
+            - tests/performance/modules/test_sampling.py
           950/triton:
             - tests/functions/test_sampling.py
             - tests/modules/test_sampling.py
       - paths:
           - mojo_opset/modules/sampling.py
         jobs:
-          910b/performance: []
+          910b/performance:
+            - tests/performance/modules/test_sampling.py
           910b/triton:
             - tests/modules/test_sampling.py
-          950/performance: []
+          950/performance:
+            - tests/performance/modules/test_sampling.py
           950/triton:
             - tests/modules/test_sampling.py
       - paths:
@@ -4271,6 +4614,13 @@ operators:
             - tests/modules/test_sampling.py
           950/triton:
             - tests/modules/test_sampling.py
+      - paths:
+          - tests/performance/modules/test_sampling.py
+        jobs:
+          910b/performance:
+            - tests/performance/modules/test_sampling.py
+          950/performance:
+            - tests/performance/modules/test_sampling.py
   topk_infer:
     rules:
       - paths:
@@ -4299,6 +4649,7 @@ operators:
     rules:
       - paths:
           - mojo_opset/functions/attention.py
+          - mojo_opset/kernels/npu_a2_native/_extension.py
           - mojo_opset/kernels/npu_a2_native/varlen_fa.py
           - mojo_opset/kernels/torch/varlen_fa.py
           - native/src/common/npu.h
@@ -4307,13 +4658,15 @@ operators:
           910b/native:
             - tests/functions/test_varlen_fa.py
             - tests/modules/test_attention.py
-          910b/performance: []
+          910b/performance:
+            - tests/performance/modules/test_attention.py
       - paths:
           - mojo_opset/modules/attention.py
         jobs:
           910b/native:
             - tests/modules/test_attention.py
-          910b/performance: []
+          910b/performance:
+            - tests/performance/modules/test_attention.py
       - paths:
           - tests/functions/test_varlen_fa.py
         jobs:
@@ -4324,6 +4677,11 @@ operators:
         jobs:
           910b/native:
             - tests/modules/test_attention.py
+      - paths:
+          - tests/performance/modules/test_attention.py
+        jobs:
+          910b/performance:
+            - tests/performance/modules/test_attention.py
   vision_rope_2d_infer:
     rules:
       - paths:

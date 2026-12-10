@@ -3,7 +3,7 @@ import torch
 
 from mojo_opset import modules
 from tests._checks import assert_repeatable
-from tests._checks import check_forward_backward
+from tests._checks import check_dual_reference
 
 
 @pytest.mark.api("modules.RoPE", ops=["rope"])
@@ -20,7 +20,7 @@ def test_rope_accuracy(accuracy_backend, dtype, head_first):
         module = modules.RoPE(unsqueeze_dim=1 if head_first else 2, **selection)
         return module(q, k, cos, sin)
 
-    check_forward_backward(
+    check_dual_reference(
         run,
         tuple(torch.randn(shape(h), device=device, dtype=dtype) for h in (4, 2)),
         implementation=accuracy_backend[0],

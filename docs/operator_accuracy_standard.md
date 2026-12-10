@@ -1,95 +1,74 @@
-# mojo_opset Community Ecosystem Delivery Operator Accuracy Acceptance Standard
+# mojo_opset Operator Accuracy Testing Specification
 
-## 0. Scope
-
-This standard applies to **floating-point compute operators**. Integer compute and data-movement operators require standards defined separately according to each operator's actual business scenario, and are outside the scope of this standard.
+This specification applies to inference and training operators in `mojo_opset`. Pure integer data-movement and routing operators require exact equality; sampling operators are validated separately via fixed-seed replay or statistical distribution checks.
 
 ---
 
-## 1. Test Case Generation Rules
+## 1. Dual-Reference Model
 
-Operator inputs consist mainly of two parts: tensors (Tensor) and attributes (Attr). Test cases must cover the operator's typical scenarios and boundary scenarios across all scenarios, ensuring the comprehensiveness of accuracy evaluation.
+Evaluate three outputs on the same input:
 
-### 1.1 Test Case Scale Requirements
+| Role | Device | Precision | Purpose |
+| :--- | :--- | :--- | :--- |
+| **`y` (candidate)** | Accelerator | Operator input/output dtypes | Forward outputs and backward gradients from the kernel under test |
+| **`b` (same-precision ref)** | CPU | Same as `y` | Runs the CPU reference to measure inherent rounding and reduction noise for the input |
+| **`g` (high-precision ref)** | CPU | `FP8 / BF16 / FP16` $\rightarrow$ `float32`<br>`float32 / float64` $\rightarrow$ `float64` | Higher-precision CPU reference serving as the shared ground truth for `y` and `b` |
 
-| Requirement | Description |
-|--------|------|
-| **Coverage goal** | Achieve **full combination coverage** of the **data types**, **data formats**, **data dimensions**, and **attribute value ranges** the operator supports (i.e. 100% coverage of all valid combinations) |
-| **Data type coverage** | Cover all data types the operator supports |
-
-> Note: There is no fixed lower bound on the number of test cases (e.g. ≥1,000); the emphasis is on **exhaustive coverage of input combinations**, rather than mechanically requiring a number of test cases.
-
-### 1.2 Tensor Generation Rules
-
-| Dimension | Generation rule |
-|------|----------|
-| **Data dimensions** | Cover the dimension range the operator supports (1–8 dimensions); dimension values are taken from $[1, 2^{20}]$ as (powers of 2) and (powers of 2 − 1). The total number of elements must not exceed 2^34 |
-| **Data formats** | Cover all data formats the operator supports (ND, NCHW, etc.) |
-
-**Stride and combination generation**: Orthogonal combination traversal should be performed among parameter types; the value range coverage strategy is as follows:
-
-| Distribution type | Proportion | Value range | Generation logic |
-|---------|------|----------|----------|
-| Uniform distribution | 50% | [-5, 5] | Random uniform sampling |
-| Normal distribution | 50% | μ ∈ [-5, 5], σ ∈ [0.1, 2] | Sample μ and σ randomly, then generate |
-
-### 1.3 Attr Generation Rules
-
-| Parameter type | Generation rule |
-|----------|----------|
-| Scalar parameters | Cover all equivalence class scenarios |
-| Boolean parameters | Cover True and False |
-| Enum parameters | Cover all supported enum values |
-
-Combination traversal should be performed among parameter types.
-
-### 1.4 Special Scenario Tests
-
-| Scenario | Description | Coverage requirement |
-|------|------|----------|
-| Empty Tensor | A Tensor with one dimension equal to 0 | At least once per dtype per tensor |
-| Scalar Tensor | A Tensor with shape [1] | Covered for every dtype |
-| Boundary test | Lower boundary: every dimension of the shape is 1; upper boundary: one dimension of the shape takes the maximum value | Fully covered |
-| INF/-INF/NAN | Input element values traverse nan, inf, -inf, [-inf, inf] | Generate test cases with different shapes for every dtype and every value |
-
-> Note: Special scenario test cases are not orthogonally combined with regular test cases.
+CPU references must match the operator's numerical definition:
+- **GEMM precision**: Low-precision matmuls in `b` quantize operands to the target low-precision dtype, accumulate in `float32`, and round back; TF32 / HF32 paths match operand pre-rounding (`RTZ` vs `RNE`).
+- **Fusion & reductions**: Match residual and multi-branch rounding boundaries; accumulate statistics (`mean / rstd`, online Softmax statistics) and cross-head/chunk gradients in `float32` (`float64` in `g` for `float32` ops) before casting.
+- **PRNG**: Fix PRNG algorithms and seed protocols for Dropout and stochastic rounding so identical seeds produce identical results.
 
 ---
 
-## 2. Error Metrics and Pass Criteria
+## 2. Error Metrics and Two-Tier Thresholds
 
-### 2.1 Error Metrics
+### 2.1 Single-End Errors and Relative Ratio Bounds
 
-This standard uses **Mixed Tolerance** for element-wise comparison, combining absolute tolerance (`atol`) and relative tolerance (`rtol`) to determine whether the operator's actual output matches the reference result.
+Let `N` be the number of finite elements and `tau = atol + rtol * abs(g)` be the per-element base tolerance (with differences evaluated in `float64`):
 
-For corresponding elements where both the actual output `actual` and the reference result `golden` are finite, the point passes if:
+- **Single-end errors**: `peak(u) = max(abs(u - g) / tau)`, `rmse(u) = sqrt(mean((u - g) ** 2))`, `bias(u) = abs(mean(u - g))`
+- **Relative ratios (all three must hold simultaneously)**:
+  - **Peak ratio**: `r_peak = peak(y) / max(peak(b), p0 / k_max) <= k_max`
+  - **RMSE ratio**: `r_rmse = rmse(y) / max(rmse(b), rmse_floor / k_rmse) <= k_rmse`
+  - **Bias ratio**: `r_bias = bias(y) / max(bias(b), bias_floor / k_bias) <= k_bias`
+  - With floors `rmse_floor = max(rms(tau) / sqrt(N), 0.20 * rms(tau))` and `bias_floor = max(rms(tau) / N, 4 * rmse_floor / sqrt(N), 0.05 * rms(tau))` (simplifying to `0.20 * rms(tau)` and `0.05 * rms(tau)` on standard tensor sizes).
 
-$$
-|actual - golden| \leq atol + rtol \times |golden|
-$$
+### 2.2 Base Tolerances and Tier Parameters
 
-Where:
+| Compute Dtype | **FLOAT64** | **FLOAT32** | **HiFLOAT32 / TF32** | **FLOAT16** | **BFLOAT16** | **FLOAT8 E4M3** | **FLOAT8 E5M2** |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **`rtol` / `atol`** | `1e-7` / `1e-9` | `1e-4` / `1e-4` | `1e-3` / `1e-3` | `1e-3` / `1e-3` | `1e-2` / `1e-2` | `1.25e-1` / `1.25e-1` | `2.5e-1` / `2.5e-1` |
 
-- **atol** (Absolute Tolerance): controls the absolute error, primarily when `golden` is close to zero, without dividing by the reference value.
-- **rtol** (Relative Tolerance): controls the allowed error that grows with the absolute value of `golden`, primarily for larger values.
+| Tier | `k_max` | `p0` | `k_rmse` | `k_bias` | Applicable Scope |
+| :--- | :---: | :---: | :---: | :---: | :--- |
+| **Tier 1** | `2.5` | `1.8` | `2.0` | `5.0` | Repository default |
+| **Tier 2** | `4.5` | `2.5` | `3.5` | `5.0` | Complex operators with inherent rescaling or chained error amplification |
 
-If either side is NaN or infinity, the formula above does not apply. Use the special-value rules in Section 2.3 instead.
+- **Tier selection**: Use `Tier 1` by default; `Tier 2` may be specified for complex operators once reference alignment is verified; failing `Tier 2` fails accuracy validation.
+- **Quantization & special values**: Deterministic quantized integers allow $\le 1\text{ LSB}$ ($\le 2\text{ LSB}$ for fused residual Norm quant), with `Tier 1` on `scale` and dequantized values; outputs must contain no unexpected `NaN` and match reference `±inf` signs.
 
-### 2.2 Mixed Tolerance Threshold Table
+---
 
-| Data type | **FLOAT16** | **BFLOAT16** | **FLOAT32** | **HiFLOAT32** | **FLOAT8 E4M3** | **FLOAT8 E5M2** |
-| --- | --- | --- | --- | --- | --- | --- |
-| **rtol** | 2<sup>-10</sup> (1e-3) | 2<sup>-7</sup> (7.8e-3) | 2<sup>-13</sup> (1.2e-4) | 2<sup>-10</sup> (1e-3) | 2<sup>-3</sup> (0.125) | 2<sup>-2</sup> (0.25) |
-| **atol** | 2<sup>-10</sup> (1e-3) | 2<sup>-7</sup> (7.8e-3) | 2<sup>-13</sup> (1.2e-4) | 2<sup>-10</sup> (1e-3) | 2<sup>-3</sup> (0.125) | 2<sup>-2</sup> (0.25) |
+## 3. Training Operator Requirements
 
-### 2.3 Pass Determination
+1. **Joint forward/backward checks**: Validate forward outputs, input gradients, and parameter gradients together; when saved statistics amplify backward drift, add isolated backward checks sharing identical saved states.
+2. **Deterministic execution**: Repeated forward/backward runs under identical inputs and seeds must produce identical outputs and gradients.
+3. **`autocast` and `torch.compile`**: Internal high-precision accumulations and explicit `output_dtype` must not downgrade under `torch.autocast`; compilable operators must match eager accuracy, `dtype`, and `stride` under `fullgraph=True`.
 
-**Comparison reference:** Use a single reference, comparing the operator's actual output `actual` directly against the reference result `golden` produced by the Torch reference implementation.
+---
 
-**Element-wise rules:**
+## 4. Test Coverage Requirements
 
-- **Finite values:** When both sides are finite, apply the mixed tolerance formula in Section 2.1.
-- **NaN:** If either side is NaN, the point fails, consistent with `equal_nan=False`.
-- **±inf:** If either side is infinity, the point passes only if both sides are `+inf` or both are `-inf`; all other cases fail.
+1. **Shapes, layouts, and options**: Cover representative model shapes, unaligned tile tails (`tile_size ± 1`), variable-length & empty groups, empty and minimal shapes, non-contiguous views, and key option boundaries without redundant combinations.
+2. **Input distributions**: Use normal or uniform inputs spanning non-zero means and varied scales rather than solely zero-mean unit-variance inputs; add large-mean low-variance cases for Norm / Softmax ops and magnitude-disparate cases for residual-add fusions.
 
-**Overall pass condition:** A test case passes accuracy validation only if every corresponding pair of elements included in the comparison passes the rules above. If any pair fails, the test case fails accuracy validation.
+---
+
+## 5. Implementation Notes
+
+1. **Test environment**: Enable deterministic algorithms, fix RNG seeds, and disable implicit reduced-precision flags (`allow_hf32 = False`, `allow_tf32 = False`).
+2. **Upcast before reference calls**: Upcast inputs before calling the reference when constructing `g`, rather than casting low-precision outputs afterward.
+3. **CPU GEMM execution**: After quantizing operands to the contract dtype, promote via `torch.promote_types(x.dtype, torch.float32)` for BLAS execution before rounding back, preserving both x86/ARM speed and `float64` high-precision reference accuracy.
+4. **Mixed-precision tolerances**: Select base tolerances from the narrowest floating-point precision in the compute path.
+5. **Chunked long-sequence references**: Compute Attention CPU references in query chunks to avoid materializing full sequence-by-sequence matrices.

@@ -1,8 +1,5 @@
-include("${CMAKE_CURRENT_LIST_DIR}/../common/kernel_types.cmake")
-foreach(dtype IN ITEMS bf16 fp16 fp32)
-    set(_target "mojo_a2_swiglu_backward_${dtype}")
-    mojo_native_kernel(${_target} kernel.cpp DEFINITIONS
-        DTYPE_INPUT=${_kernel_type_${dtype}} MOJO_SWIGLU_KERNEL=${_target})
-    list(APPEND _kernels ${_target})
-endforeach()
-mojo_native_operator(swiglu_bwd ${_kernels})
+if(NOT TARGET mojo_a2_swiglu_fwd)
+    add_subdirectory("${CMAKE_CURRENT_SOURCE_DIR}/../swiglu_fwd" "${CMAKE_CURRENT_BINARY_DIR}/swiglu_fwd")
+endif()
+mojo_native_asc_library(mojo_a2_swiglu_bwd kernel.asc)
+mojo_native_operator(swiglu_bwd mojo_a2_swiglu_bwd)

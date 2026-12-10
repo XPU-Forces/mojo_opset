@@ -26,16 +26,12 @@ def layer_norm_fwd_heuristics(args):
     x_dtype = args["x_dtype"] if "x_dtype" in args else args["X_ptr"].dtype
 
     if hidden_dim > 8192:
-        if x_dtype != torch.float32:
-            return 4
-        return 8
+        return 4
 
     if hidden_dim >= 8192:
         if n_rows <= 16:
             return 1
-        if x_dtype != torch.float32:
-            return 4
-        return 8
+        return 4
 
     if hidden_dim >= 4096:
         if n_rows <= 16:
@@ -101,7 +97,7 @@ def _layernorm_fwd_kernel(
             rows_mask = rows_off < n_rows
 
         mean_acc = tl.zeros((BLOCK_SIZE_M,), dtype=tl.float32)
-        var_acc = tl.zeros((BLOCK_SIZE_M,), dtype=tl.float32)
+        m2_acc = tl.zeros((BLOCK_SIZE_M,), dtype=tl.float32)
 
         X_ptr_row_block = X_ptr + rows_off[:, None] * stride_x_row
         Y_ptr_row_block = Y_ptr + rows_off[:, None] * stride_y_row
@@ -130,12 +126,20 @@ def _layernorm_fwd_kernel(
                 )
 
             x_chunk = x_chunk.to(tl.float32)
-            mean_acc += tl.sum(x_chunk, axis=1)
-            var_acc += tl.sum(x_chunk * x_chunk, axis=1)
+            prev_count = tl.full((), 0.0, tl.float32) + col_offset
+            new_count = tl.minimum(prev_count + BLOCK_SIZE_N, tl.full((), 0.0, tl.float32) + n_cols)
+            chunk_cols = new_count - prev_count
+            chunk_mean = tl.sum(x_chunk, axis=1) / chunk_cols
+            if DROP_COLS_MASK:
+                diff = x_chunk - chunk_mean[:, None]
+            else:
+                diff = tl.where(cols_mask[None, :], x_chunk - chunk_mean[:, None], 0.0)
+            delta = chunk_mean - mean_acc
+            mean_acc += delta * (chunk_cols / new_count)
+            m2_acc += tl.sum(diff * diff, axis=1) + delta * delta * (prev_count * chunk_cols / new_count)
 
-        mean = mean_acc / n_cols
-        var = var_acc / n_cols - mean * mean
-        var = tl.maximum(var, 0.0)
+        mean = mean_acc
+        var = m2_acc / n_cols
         rstd = rsqrt(var + eps)
 
         if STORE_STATS:

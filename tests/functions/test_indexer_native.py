@@ -12,9 +12,14 @@ from mojo_opset import Target
 from mojo_opset import functions
 from mojo_opset import preload
 from mojo_opset.functions._dispatch import resolve_implementation
+from tests._checks import assert_dual_close
 from tests._checks import assert_repeatable
+from tests._checks import check_interleaved_streams
+from tests._checks import check_nondefault_stream_lifetime
+from tests._checks import check_queued_storage_resize
+from tests._checks import check_stream_storage_retirement
 from tests._compile import compile_fullgraph
-from tests.functions.test_indexer import assert_lightning_scores
+from tests.functions.test_indexer import _lightning_fp64
 
 
 DTYPES = (torch.float32, torch.float16, torch.bfloat16, torch.int8)
@@ -60,12 +65,20 @@ def _inputs(device, dtype, heads, dim, queries, keys, *, batch=2, scale_dtype=to
     return query, weights, key, scale
 
 
+def _assert_scores_dual(actual, inputs):
+    cpu_inputs = tuple(t.detach().cpu() if t is not None else None for t in inputs)
+    baseline = functions.lightning_indexer(*cpu_inputs, implementation="torch")
+    golden = _lightning_fp64(*cpu_inputs)
+    q_dtype = inputs[0].dtype
+    budget_dtype = torch.float32 if q_dtype == torch.int8 else q_dtype
+    assert_dual_close(actual, baseline, golden, budget_dtype, name="index_score")
+
+
 def _check_scores(inputs):
     actual = functions.lightning_indexer(*inputs, implementation="native")
-    expected = functions.lightning_indexer(*inputs, implementation="torch")
     assert actual.shape == (inputs[0].shape[0], inputs[0].shape[1], inputs[2].shape[1])
     assert actual.dtype == torch.float32 and actual.is_contiguous()
-    assert_lightning_scores(actual, expected)
+    _assert_scores_dual(actual, inputs)
     return actual
 
 
@@ -111,8 +124,7 @@ def test_native_fake_and_strided_leaf(native_li_backend, dtype, heads, dim, quer
     device, forward = native_li_backend
     inputs = _inputs(device, dtype, heads, dim, queries, keys, scale_dtype=torch.bfloat16)
     actual = forward(*inputs)
-    expected = functions.lightning_indexer(*inputs, implementation="torch")
-    assert_lightning_scores(actual, expected)
+    _assert_scores_dual(actual, inputs)
     with FakeTensorMode() as mode:
         fake = forward(*(mode.from_tensor(t) for t in inputs))
     assert (actual.shape, actual.dtype, actual.device, actual.stride()) == (
@@ -141,8 +153,7 @@ def test_native_fullgraph(native_li_backend, dtype, heads, dim, queries, backend
             torch._dynamo.mark_dynamic(inputs[2], 1)
             torch._dynamo.mark_dynamic(inputs[3], 1)
             actual, stride, contiguous = compiled(*inputs)
-            expected = functions.lightning_indexer(*inputs, implementation="torch")
-            assert_lightning_scores(actual, expected)
+            _assert_scores_dual(actual, inputs)
             assert actual.dtype == torch.float32 and contiguous and actual.is_contiguous()
             assert tuple(stride) == actual.stride()
     finally:
@@ -163,10 +174,54 @@ def test_native_multiwave_bitwise(native_li_backend, dtype, heads, dim, queries,
 @pytest.mark.accuracy
 @pytest.mark.parametrize("dtype", DTYPES)
 def test_native_nondefault_stream(native_li_backend, dtype):
-    stream = torch.npu.Stream()
-    with torch.npu.stream(stream):
-        inputs = _inputs(native_li_backend[0], dtype, 64, 128, 5, 257, scale_dtype=torch.float16)
-        actual = functions.lightning_indexer(*inputs, implementation="native")
-        expected = functions.lightning_indexer(*inputs, implementation="torch")
-    stream.synchronize()
-    assert_lightning_scores(actual, expected)
+    device = native_li_backend[0]
+    inputs = _inputs(device, dtype, 64, 128, 5, 257, scale_dtype=torch.float16)
+    check_nondefault_stream_lifetime(partial(functions.lightning_indexer, implementation="native"), inputs)
+
+
+@pytest.mark.api("functions.lightning_indexer")
+@pytest.mark.bitwise
+def test_native_interleaved_streams(native_li_backend):
+    device = native_li_backend[0]
+    inputs_a = tuple(t.contiguous() for t in _inputs(device, torch.bfloat16, 64, 128, 5, 129))
+    inputs_b = tuple(t.contiguous() for t in _inputs(device, torch.float16, 128, 128, 17, 257))
+    check_interleaved_streams(partial(functions.lightning_indexer, implementation="native"), inputs_a, inputs_b)
+
+
+@pytest.mark.api("functions.lightning_indexer")
+@pytest.mark.bitwise
+@pytest.mark.parametrize("nondefault_stream", (False, True))
+def test_native_queued_input_storage_resize(native_li_backend, nondefault_stream):
+    """FSDP can resize a live input storage to zero immediately after an async op returns."""
+    device = native_li_backend[0]
+    inputs = tuple(t.contiguous() for t in _inputs(device, torch.bfloat16, 64, 128, 16, 512, batch=4))
+    check_queued_storage_resize(
+        partial(functions.lightning_indexer, implementation="native"),
+        inputs,
+        nondefault_stream=nondefault_stream,
+    )
+
+
+@pytest.mark.api("functions.lightning_indexer")
+@pytest.mark.accuracy
+@pytest.mark.parametrize("handoff", ("same", "wait"))
+@pytest.mark.parametrize("contiguous_inputs", (False, True))
+def test_native_stream_handoff_and_storage_retirement(native_li_backend, handoff, contiguous_inputs):
+    device = native_li_backend[0]
+    inputs = _inputs(
+        device,
+        torch.bfloat16,
+        128,
+        128,
+        16,
+        1024,
+        batch=4,
+        scale_dtype=torch.float32 if contiguous_inputs else torch.bfloat16,
+    )
+    if contiguous_inputs:
+        inputs = tuple(t.contiguous() for t in inputs)
+    check_stream_storage_retirement(
+        partial(functions.lightning_indexer, implementation="native"),
+        inputs,
+        handoff=handoff,
+    )

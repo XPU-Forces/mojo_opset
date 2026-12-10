@@ -1,8 +1,10 @@
 import pytest
 import torch
 
+from mojo_opset import functions
 from mojo_opset import modules
 from tests._checks import assert_close
+from tests._checks import assert_dual_close
 
 ROTARY_CASES = [
     (batch, dim, mode)
@@ -47,11 +49,23 @@ def _rotary(dim, device, implementation, cached=True):
 def test_rope_cos_sin_accuracy(accuracy_backend, case):
     implementation, _, device = accuracy_backend
     x, options = make_rotary_case(case, device)
-    actual = _rotary(case[1], device, implementation)(x, **options)
-    expected = _rotary(case[1], device, "torch")(x, **options)
-    dynamic = _rotary(case[1], device, "torch", cached=False)(x, **options)
-    assert_close(actual, expected, rtol=1e-5, atol=1e-5)
-    assert_close(expected, dynamic, rtol=1e-5, atol=1e-5)
+    dim = case[1]
+    inv_fp64 = 1.0 / (10000.0 ** (torch.arange(0, dim, 2, dtype=torch.float64) / dim))
+    freqs = torch.outer(torch.arange(32768, dtype=torch.float64), inv_fp64)
+    emb = torch.cat((freqs, freqs), dim=-1)
+    actual = _rotary(dim, device, implementation)(x, **options)
+    baseline = _rotary(dim, "cpu", "torch")(x.cpu(), **{k: v.cpu() for k, v in options.items()})
+    golden = functions.rope_cos_sin(
+        x.cpu().double(),
+        inv_freq=inv_fp64,
+        cos=emb.cos(),
+        sin=emb.sin(),
+        implementation="torch",
+        **{k: v.cpu() for k, v in options.items()},
+    )
+    dynamic_cpu = _rotary(dim, "cpu", "torch", cached=False)(x.cpu(), **{k: v.cpu() for k, v in options.items()})
+    assert_dual_close(actual, baseline, golden, torch.float32)
+    assert_close(baseline, dynamic_cpu, rtol=1e-5, atol=1e-5)
 
 
 @pytest.mark.api("modules.VisionRoPECosSin2D", ops=["vision_rope_cos_sin_2d"])
@@ -62,7 +76,9 @@ def test_vision_rope_cos_sin_2d_accuracy(accuracy_backend, grid):
     grid_hw = torch.tensor(grid, device=device, dtype=torch.int32)
     table = modules.VisionRoPECosSin2D(rope_dim=64, adapooling_factor=2, device=device, implementation=implementation)
     actual = table(grid_hw)
-    expected = modules.VisionRoPECosSin2D(rope_dim=64, adapooling_factor=2, device=device, implementation="torch")(
-        grid_hw
+    baseline = modules.VisionRoPECosSin2D(rope_dim=64, adapooling_factor=2, device="cpu", implementation="torch")(
+        grid_hw.cpu()
     )
-    assert_close(actual, expected, rtol=1e-5, atol=1e-5)
+    inv_fp64 = 1.0 / (10000.0 ** (torch.arange(0, 32, 2, dtype=torch.float64) / 32))
+    golden = functions.vision_rope_cos_sin_2d(inv_fp64, grid_hw.cpu(), 64, 2, implementation="torch")
+    assert_dual_close(actual, baseline, golden, torch.float32)

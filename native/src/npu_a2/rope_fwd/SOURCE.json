@@ -15,7 +15,7 @@
     {
       "source": "rotary_embedding_training/rope_forward.cpp",
       "sha256": "68e1cc2cc3ed3fb993ea3b7f3f29fa52db49e9f9e019dc496e991fd9d7a7e255",
-      "destination": "kernel.cpp"
+      "destination": "kernel.asc"
     },
     {
       "source": "rotary_embedding_training/rope_forward.h",

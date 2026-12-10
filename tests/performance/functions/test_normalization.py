@@ -39,3 +39,41 @@ def test_rms_norm(benchmark, perf_environment, shape, dtype, gradient, phase):
         weight_dtype="float32",
         phase=phase,
     )
+
+
+@pytest.mark.api("functions.rms_norm")
+@pytest.mark.parametrize(
+    "parent_shape,head_slice,dtype",
+    [
+        ((1, 1024, 38, 256), (2, 38), torch.bfloat16),
+        ((1, 1024, 38, 256), (0, 2), torch.bfloat16),
+        ((1, 1024, 2, 3072), (0, 1), torch.bfloat16),
+    ],
+)
+@pytest.mark.parametrize("phase", ["forward", "backward"])
+def test_rms_norm_outer_strided(benchmark, perf_environment, parent_shape, head_slice, dtype, phase):
+    _, device, _, implementation = perf_environment
+    start, end = head_slice
+    shape = (*parent_shape[:-2], end - start, parent_shape[-1])
+
+    def factory():
+        packed = torch.randn(parent_shape, dtype=dtype, device=device)
+        x = packed[:, :, start:end, :].requires_grad_(True)
+        weight = torch.randn(parent_shape[-1], dtype=torch.float32, device=device, requires_grad=True)
+        return training(
+            lambda: functions.rms_norm(x, weight, 1e-6, implementation=implementation),
+            (x, weight),
+            phase,
+            grad_factory=torch.randn_like,
+        )
+
+    benchmark(
+        factory=factory,
+        op="rms_norm",
+        shape=list(shape),
+        parent_shape=list(parent_shape),
+        dtype=str(dtype),
+        layout="outer_strided",
+        weight_dtype="float32",
+        phase=phase,
+    )

@@ -12,24 +12,62 @@ from torch.nn.attention.flex_attention import create_mask as _torch_create_mask
 
 from mojo_opset.kernels._npu_triton_utils import get_ascend_compiler_version
 from mojo_opset.kernels._npu_triton_utils import get_num_cores
+from mojo_opset.kernels._npu_triton_utils import libentry
 from mojo_opset.utils.flex_attention_mask import _create_sparse_block_from_block_mask
 from mojo_opset.utils.target import get_torch_device as _get_torch_device
 
 TILE_BLOCK_SIZE = 128
 
 
-def _dq_cache_config():
-    kind, version = get_ascend_compiler_version()
-    minimum = Version("3.6.0.post1" if kind == "internal" else "3.6.0")
+def _use_default_cv_cache():
+    _, version = get_ascend_compiler_version()
     # Older/unknown compilers can corrupt dQ and dropout forward double buffering.
-    return (3, 2) if version is not None and version >= minimum else (1, 1)
+    return version is not None and version >= Version("3.6.0")
 
 
-_DQ_INTRA_CACHE_NUM, _DQ_INTER_CACHE_NUM = _dq_cache_config()
+_USE_DEFAULT_CV_CACHE = _use_default_cv_cache()
+_DQ_INTRA_CACHE_NUM, _DQ_INTER_CACHE_NUM = (3, 2) if _USE_DEFAULT_CV_CACHE else (1, 1)
+
+
+def _fwd_tile_config(head_dim, value_dim):
+    """Return Q/KV tile sizes that stay within A5 UB for large head dimensions."""
+    if max(head_dim, value_dim) > 128:
+        return 64, TILE_BLOCK_SIZE
+    return TILE_BLOCK_SIZE, TILE_BLOCK_SIZE
+
+
+def _dq_tile_config(head_dim, value_dim):
+    """Return Q/KV tile sizes for the dQ backward kernel."""
+    if max(head_dim, value_dim) > 128:
+        return 64, TILE_BLOCK_SIZE
+    return TILE_BLOCK_SIZE, TILE_BLOCK_SIZE
+
+
+def _ensure_last_dim_contiguous(tensor: torch.Tensor) -> torch.Tensor:
+    if tensor.stride(-1) != 1:
+        return tensor.contiguous()
+    if tensor.ndim == 4 and tensor.numel() > 0:
+        # Keep per-head row offsets within signed int32 for Triton kernel indexing.
+        max_head_offset = (tensor.shape[2] - 1) * tensor.stride(2) + (tensor.shape[3] - 1)
+        if max_head_offset >= (1 << 31) - 1:
+            return tensor.contiguous()
+    return tensor
+
+
+def _is_bthd_transposed(x: torch.Tensor, z: int, h: int, m: int, d: int) -> bool:
+    if x.stride(3) != 1 or x.stride(1) != d:
+        return False
+    if m > 1 and x.stride(2) != h * d:
+        return False
+    if z > 1 and x.stride(0) != m * h * d:
+        return False
+    return True
 
 
 def _dkdv_config(head_dim, value_dim, has_dropout):
     """Return Q tile, KV tile, and local buffer count together."""
+    if max(head_dim, value_dim) > 128:
+        return 64, 64, 1 if has_dropout else 2
     # A wider KV tile reuses Q/dO loads across more keys. Keep the measured
     # 950PR configuration scoped to D=128; 128x128 overflows UB with dropout.
     if has_dropout and head_dim == value_dim == 128:
@@ -113,6 +151,7 @@ def _prepare_dropout_args(q, k, block_mask, dropout):
     return dropout.tiles, table, layout.num_active, dropout.threshold, dropout.scale, True, dropout.bitpacked
 
 
+@libentry()
 @triton.jit(
     do_not_specialize=[
         "stride_mask_m",
@@ -230,7 +269,8 @@ def flex_attention_kernel(
             tl.maximum(tl.cdiv(KV_LEN, BLOCK_N), 1, propagate_nan=True),
             propagate_nan=tl.PropagateNan.ALL,
         )
-        for start_n in range(0, block_n_end):
+        for step_n in range(0, block_n_end):
+            start_n = block_n_end - 1 - step_n
             blk_idx_in_list = start_n // SPARSE_KV_MULTIPLE
             kv_block = tl.load(kv_indices + blk_idx_in_list)
             kv_start = kv_block * SPARSE_KV_BLOCK_SIZE + (start_n % SPARSE_KV_MULTIPLE) * BLOCK_N
@@ -309,7 +349,8 @@ def flex_attention_kernel(
                 propagate_nan=tl.PropagateNan.ALL,
             )
 
-            for start_n in range(0, block_n_end):
+            for step_n in range(0, block_n_end):
+                start_n = block_n_end - 1 - step_n
                 blk_idx_in_list = start_n // SPARSE_KV_MULTIPLE
                 kv_block = tl.load(kv_indices + blk_idx_in_list)
                 kv_start = kv_block * SPARSE_KV_BLOCK_SIZE + (start_n % SPARSE_KV_MULTIPLE) * BLOCK_N
@@ -485,12 +526,12 @@ def bwd_dq_block_mn(
     p = tl.math.exp(qk - lse[:, None])
     dp = tl.dot(do, tl.trans(v), input_precision="ieee")
     ds = p * (dp - delta[:, None])
-    ds *= SM_SCALE
 
     dq = tl.dot(ds.to(MATMUL_PRECISION), k, input_precision="ieee")
-    return dq
+    return dq * SM_SCALE
 
 
+@libentry()
 @triton.jit(
     do_not_specialize=[
         "stride_mask_m",
@@ -688,7 +729,6 @@ def flex_attention_backward_dq_kernel(
                     )
                     dp = tl.where(keep, dp * DROPOUT_SCALE, 0.0)
                 ds = p * (dp - delta[:, None])
-                ds *= SM_SCALE
                 dq += tl.dot(ds.to(MATMUL_PRECISION), k, input_precision="ieee")
 
         if HAS_FULL_BLOCKS:
@@ -727,16 +767,16 @@ def flex_attention_backward_dq_kernel(
                         )
                         dp = tl.where(keep, dp * DROPOUT_SCALE, 0.0)
                     ds = p * (dp - delta[:, None])
-                    ds *= SM_SCALE
                     dq += tl.dot(ds.to(MATMUL_PRECISION), k, input_precision="ieee")
 
         tl.store(
             DQ_ptr + offs_m[:, None] * stride_dqm + offs_k[None, :] * stride_dqk,
-            dq,
+            dq * SM_SCALE,
             mask=(offs_m[:, None] < Q_LEN) & (offs_k[None, :] < QK_HEAD_DIM),
         )
 
 
+@libentry()
 @triton.jit(
     do_not_specialize=[
         "stride_mask_m",
@@ -812,6 +852,9 @@ def flex_attention_backward_dkdv_kernel(
     HAS_DROPOUT: tl.constexpr = False,
     DROPOUT_BITPACKED: tl.constexpr = False,
     DKV_SCHEDULE=None, NUM_SCHEDULES=0, SPLIT_DKV: tl.constexpr = False,
+    ZIGZAG: tl.constexpr = False,
+    SPLIT_GQA: tl.constexpr = False,
+    HOIST_GQA: tl.constexpr = False,
 ):
     pid = tl.program_id(0).to(tl.int32)
     num_core = tl.num_programs(0).to(tl.int32)
@@ -823,34 +866,55 @@ def flex_attention_backward_dkdv_kernel(
     offs_v = tl.arange(0, V_HEAD_DIM)
 
     for task_id in range(pid, NUM_TASKS, num_core):
+        if ZIGZAG:
+            wave = task_id // num_core
+            wave_base = wave * num_core
+            wave_len = tl.minimum(num_core, NUM_TASKS - wave_base)
+            pos = task_id - wave_base
+            eff_id = tl.where((wave & 1) == 1, wave_base + (wave_len - 1 - pos), task_id)
+        else:
+            eff_id = task_id
+
+        off_g_single = 0
         if SPLIT_DKV:
-            schedule_id = task_id % NUM_SCHEDULES
+            schedule_id = eff_id % NUM_SCHEDULES
             kv_start_block = tl.load(DKV_SCHEDULE + schedule_id * 5)
             partial_begin = tl.load(DKV_SCHEDULE + schedule_id * 5 + 1)
             partial_end = tl.load(DKV_SCHEDULE + schedule_id * 5 + 2)
             full_begin = tl.load(DKV_SCHEDULE + schedule_id * 5 + 3)
             full_end = tl.load(DKV_SCHEDULE + schedule_id * 5 + 4)
-            off_z = (task_id // NUM_SCHEDULES) // KV_HEAD
-            off_hkv = (task_id // NUM_SCHEDULES) % KV_HEAD
+            off_z = (eff_id // NUM_SCHEDULES) // KV_HEAD
+            off_hkv = (eff_id // NUM_SCHEDULES) % KV_HEAD
+        elif SPLIT_GQA:
+            kv_start_block = eff_id % NUM_KV_BLOCKS
+            rem = eff_id // NUM_KV_BLOCKS
+            off_g_single = rem % GQA_SHARED_HEADS
+            rem2 = rem // GQA_SHARED_HEADS
+            off_hkv = rem2 % KV_HEAD
+            off_z = rem2 // KV_HEAD
         else:
-            kv_start_block = task_id % NUM_KV_BLOCKS
-            off_z = (task_id // NUM_KV_BLOCKS) // KV_HEAD
-            off_hkv = (task_id // NUM_KV_BLOCKS) % KV_HEAD
+            kv_start_block = eff_id % NUM_KV_BLOCKS
+            off_z = (eff_id // NUM_KV_BLOCKS) // KV_HEAD
+            off_hkv = (eff_id // NUM_KV_BLOCKS) % KV_HEAD
 
         off_z = off_z.to(tl.int64)
         off_hkv = off_hkv.to(tl.int64)
 
         k_offset = off_z * stride_kz + off_hkv * stride_kh
         v_offset = off_z * stride_vz + off_hkv * stride_vh
-        dk_offset = off_z * stride_dkz + off_hkv * stride_dkh
-        dv_offset = off_z * stride_dvz + off_hkv * stride_dvh
+        if SPLIT_GQA:
+            out_h = (off_hkv * GQA_SHARED_HEADS + off_g_single).to(tl.int64)
+            dk_offset = off_z * stride_dkz + out_h * stride_dkh
+            dv_offset = off_z * stride_dvz + out_h * stride_dvh
+        else:
+            dk_offset = off_z * stride_dkz + off_hkv * stride_dkh
+            dv_offset = off_z * stride_dvz + off_hkv * stride_dvh
 
         K_ptr = K + k_offset
         V_ptr = V + v_offset
         DK_ptr = DK + dk_offset
         DV_ptr = DV + dv_offset
         if SPLIT_DKV:
-            # Each task exclusively owns its partial-result tile.
             shift = (schedule_id.to(tl.int64) - kv_start_block) * KV_BLOCK_SIZE
             DK_ptr += shift * stride_dkn
             DV_ptr += shift * stride_dvn
@@ -879,9 +943,16 @@ def flex_attention_backward_dkdv_kernel(
                 other=0.0,
             )
 
-            for off_g in range(0, GQA_SHARED_HEADS):
+            if HOIST_GQA or SPLIT_GQA:
                 dk_acc = tl.zeros([BLOCK_N, QK_HEAD_DIM], tl.float32)
                 dv_acc = tl.zeros([BLOCK_N, V_HEAD_DIM], tl.float32)
+            g_begin = off_g_single if SPLIT_GQA else 0
+            g_end = (off_g_single + 1) if SPLIT_GQA else GQA_SHARED_HEADS
+
+            for off_g in range(g_begin, g_end):
+                if not (HOIST_GQA or SPLIT_GQA):
+                    dk_acc = tl.zeros([BLOCK_N, QK_HEAD_DIM], tl.float32)
+                    dv_acc = tl.zeros([BLOCK_N, V_HEAD_DIM], tl.float32)
                 off_hq = off_hkv * GQA_SHARED_HEADS + off_g
                 off_hq = off_hq.to(tl.int64)
 
@@ -988,22 +1059,31 @@ def flex_attention_backward_dkdv_kernel(
                         dk_acc += dk_tile
                         dv_acc += dv_tile
 
-                # Scale the FP32 Q-shard sum once, before combining GQA heads,
-                # instead of scaling every Q tile's dV matmul result.
-                if HAS_DROPOUT:
-                    dv_acc *= DROPOUT_SCALE
-                # One program owns this tile for all GQA heads. Accumulate in
-                # ascending head order with ordinary loads/stores, never atomics.
+                if not (HOIST_GQA or SPLIT_GQA):
+                    if HAS_DROPOUT:
+                        dv_acc *= DROPOUT_SCALE
+                    dk_dst = DK_ptr + offs_n[:, None] * stride_dkn + offs_k[None, :] * stride_dkk
+                    dv_dst = DV_ptr + offs_n[:, None] * stride_dvn + offs_v[None, :] * stride_dvk
+                    dk_valid = (offs_n[:, None] < KV_LEN) & (offs_k[None, :] < QK_HEAD_DIM)
+                    dv_valid = (offs_n[:, None] < KV_LEN) & (offs_v[None, :] < V_HEAD_DIM)
+                    if off_g > 0:
+                        dk_acc += tl.load(dk_dst, mask=dk_valid, other=0.0)
+                    if not SPLIT_DKV and off_g == GQA_SHARED_HEADS - 1:
+                        dk_acc *= SM_SCALE
+                    tl.store(dk_dst, dk_acc, mask=dk_valid)
+                    if off_g > 0:
+                        dv_acc += tl.load(dv_dst, mask=dv_valid, other=0.0)
+                    tl.store(dv_dst, dv_acc, mask=dv_valid)
+
+            if HOIST_GQA or SPLIT_GQA:
                 dk_dst = DK_ptr + offs_n[:, None] * stride_dkn + offs_k[None, :] * stride_dkk
                 dv_dst = DV_ptr + offs_n[:, None] * stride_dvn + offs_v[None, :] * stride_dvk
                 dk_valid = (offs_n[:, None] < KV_LEN) & (offs_k[None, :] < QK_HEAD_DIM)
                 dv_valid = (offs_n[:, None] < KV_LEN) & (offs_v[None, :] < V_HEAD_DIM)
-                if off_g > 0:
-                    dk_acc += tl.load(dk_dst, mask=dk_valid, other=0.0)
-                tl.store(dk_dst, dk_acc, mask=dk_valid)
-                if off_g > 0:
-                    dv_acc += tl.load(dv_dst, mask=dv_valid, other=0.0)
-                tl.store(dv_dst, dv_acc, mask=dv_valid)
+                if HOIST_GQA:
+                    dk_acc *= SM_SCALE
+                tl.store(dk_dst, dk_acc.to(DK.dtype.element_ty), mask=dk_valid)
+                tl.store(dv_dst, dv_acc.to(DV.dtype.element_ty), mask=dv_valid)
 
 
 @triton.jit
@@ -1105,7 +1185,6 @@ def bwd_dkdv_block_mn(
     if HAS_DROPOUT:
         dp = tl.where(keep, dp * DROPOUT_SCALE, 0.0)
     ds = (p * (dp - Di[:, None]))
-    ds *= SM_SCALE
 
     dk = tl.dot(tl.trans(ds.to(MATMUL_PRECISION)), q, input_precision="ieee")
     return dk, dv
@@ -1114,6 +1193,25 @@ def bwd_dkdv_block_mn(
 def _resolve_has_full_blocks(block_mask) -> bool:
     has_full = getattr(block_mask, "has_full_blocks", None)
     return True if has_full is None else bool(has_full)
+
+
+def _is_short_kv_loop(block_mask, num_q_blocks: int, dropout=None) -> bool:
+    """Detect ultra-sparse BlockMasks where each Q block visits <=4 KV blocks on average."""
+    if num_q_blocks <= 0:
+        return False
+    active_blocks = None
+    layout = getattr(dropout, "layout", None)
+    if layout is not None:
+        active_blocks = int(layout.num_active)
+    else:
+        cached = getattr(block_mask, "active_kv_blocks", None)
+        if cached is not None:
+            active_blocks = int(cached)
+        elif not _resolve_has_full_blocks(block_mask):
+            packed = getattr(block_mask, "packed_partial_mask", None)
+            if packed is not None:
+                active_blocks = int(packed.shape[0])
+    return active_blocks is not None and active_blocks <= 4 * num_q_blocks
 
 
 def _prepare_block_mask_attrs(
@@ -1304,25 +1402,28 @@ def flex_attention_fwd_impl(
     if sm_scale is None:
         sm_scale = 1.0 / (D ** 0.5)
 
-    BLOCK_M = TILE_BLOCK_SIZE
-    BLOCK_N = TILE_BLOCK_SIZE
+    BLOCK_M, BLOCK_N = _fwd_tile_config(D, Dv)
     SPARSE_Q_BLOCK_SIZE = TILE_BLOCK_SIZE
     SPARSE_KV_BLOCK_SIZE = TILE_BLOCK_SIZE
 
     num_q_blocks = (M + SPARSE_Q_BLOCK_SIZE - 1) // SPARSE_Q_BLOCK_SIZE
 
-    output = torch.empty((Z, Hq, M, Dv), dtype=q.dtype if output_dtype is None else output_dtype, device=q.device)
+    q = _ensure_last_dim_contiguous(q)
+    k = _ensure_last_dim_contiguous(k)
+    v = _ensure_last_dim_contiguous(v)
+
+    out_dtype = q.dtype if output_dtype is None else output_dtype
+    if D == Dv:
+        output = torch.empty_like(q, dtype=out_dtype)
+    else:
+        output = torch.empty((Z, Hq, M, Dv), dtype=out_dtype, device=q.device)
     if aux_output is not None:
         if (
             aux_output.shape != output.shape or aux_output.device != q.device
-            or aux_output.dtype != q.dtype or not aux_output.is_contiguous()
+            or aux_output.dtype != q.dtype or aux_output.stride() != output.stride()
         ):
-            raise ValueError("Auxiliary output must match the contiguous Q-dtype attention output")
+            raise ValueError("Auxiliary output must match the layout and dtype of attention output")
     lse = torch.empty((Z, Hq, M), dtype=torch.float32, device=q.device)
-
-    q = q.contiguous()
-    k = k.contiguous()
-    v = v.contiguous()
 
     bm = _prepare_block_mask_attrs(
         block_mask, q, N, num_q_blocks, SPARSE_Q_BLOCK_SIZE, SPARSE_KV_BLOCK_SIZE
@@ -1331,6 +1432,7 @@ def flex_attention_fwd_impl(
     num_q_tiles = triton.cdiv(M, BLOCK_M)
     num_tasks = num_q_tiles * Z * Hq
     grid, num_tasks = _persistent_launch_config(num_tasks)
+    short_kv_loop = _is_short_kv_loop(block_mask, num_q_blocks, dropout)
 
     _flex_attention_v2_forward_leaf(
         [
@@ -1389,49 +1491,79 @@ def flex_attention_fwd_impl(
             drop_blocks, drop_threshold,
         ],
         [sm_scale, drop_scale],
-        [bm["use_packed_partial_mask"], bm["has_full_blocks"], has_dropout, drop_bitpacked, aux_output is not None],
+        [
+            bm["use_packed_partial_mask"],
+            bm["has_full_blocks"],
+            has_dropout,
+            drop_bitpacked,
+            aux_output is not None,
+            short_kv_loop,
+        ],
         list(grid),
     )
 
     return output, lse
 
 
+@libentry()
 @triton.jit
 def _flex_attention_delta_kernel(
     output_ptr, DO, DELTA, ROWS: tl.constexpr, M: tl.constexpr,
     H: tl.constexpr, D: tl.constexpr,
     O0: tl.constexpr, O1: tl.constexpr, O2: tl.constexpr, O3: tl.constexpr,
     DO0: tl.constexpr, DO1: tl.constexpr, DO2: tl.constexpr, DO3: tl.constexpr,
-    BLOCK_R: tl.constexpr, BLOCK_D: tl.constexpr, CONTIG: tl.constexpr,
+    BLOCK_R: tl.constexpr, BLOCK_D: tl.constexpr, FAST_LAYOUT: tl.constexpr,
 ):
     for tile in range(tl.program_id(0), tl.cdiv(ROWS, BLOCK_R), tl.num_programs(0)):
-        # Widen before multiplication so large tensor offsets cannot wrap in int32.
         r = tile.to(tl.int64) * BLOCK_R + tl.arange(0, BLOCK_R)
         d = tl.arange(0, BLOCK_D).to(tl.int64)
-        if CONTIG:
-            # Flatten contiguous rows to avoid integer division in vector address generation.
-            oo = r[:, None] * D + d[None, :]
-            doo = oo
-        else:
-            z, h, m = r // (H * M), r // M % H, r % M
-            oo = (z * O0 + h * O1 + m * O2)[:, None] + d[None, :] * O3
-            doo = (z * DO0 + h * DO1 + m * DO2)[:, None] + d[None, :] * DO3
         valid = (r[:, None] < ROWS) & (d[None, :] < D)
-        o = tl.load(output_ptr + oo, mask=valid, other=0).to(tl.float32)
-        do = tl.load(DO + doo, mask=valid, other=0).to(tl.float32)
-        delta = tl.sum(o * do, 1)
-        tl.store(DELTA + r, delta, mask=r < ROWS)
+        if FAST_LAYOUT == 1:
+            oo = r[:, None] * D + d[None, :]
+            o = tl.load(output_ptr + oo, mask=valid, other=0).to(tl.float32)
+            do = tl.load(DO + oo, mask=valid, other=0).to(tl.float32)
+            delta = tl.sum(o * do, 1)
+            tl.store(DELTA + r, delta, mask=r < ROWS)
+        elif FAST_LAYOUT == 2:
+            oo = r[:, None] * D + d[None, :]
+            o = tl.load(output_ptr + oo, mask=valid, other=0).to(tl.float32)
+            do = tl.load(DO + oo, mask=valid, other=0).to(tl.float32)
+            delta = tl.sum(o * do, 1)
+            h_idx = r % H
+            zm = r // H
+            z_idx = zm // M
+            m_idx = zm % M
+            dst = (z_idx * H + h_idx) * M + m_idx
+            tl.store(DELTA + dst, delta, mask=r < ROWS)
+        else:
+            z_idx, h_idx, m_idx = r // (H * M), r // M % H, r % M
+            oo = (z_idx * O0 + h_idx * O1 + m_idx * O2)[:, None] + d[None, :] * O3
+            doo = (z_idx * DO0 + h_idx * DO1 + m_idx * DO2)[:, None] + d[None, :] * DO3
+            o = tl.load(output_ptr + oo, mask=valid, other=0).to(tl.float32)
+            do = tl.load(DO + doo, mask=valid, other=0).to(tl.float32)
+            delta = tl.sum(o * do, 1)
+            tl.store(DELTA + r, delta, mask=r < ROWS)
 
 
 @torch.library.custom_op("mojo_npu_triton_a5::flex_attention_v2_delta", mutates_args=("delta",))
 def _flex_attention_delta_leaf(output: torch.Tensor, grad_output: torch.Tensor, delta: torch.Tensor) -> None:
     z, h, m, d = output.shape
-    grid = (min(get_num_cores("vector"), triton.cdiv(z * h * m, 16)),)
+    if z == 0 or h == 0 or m == 0:
+        return
+    block_d = triton.next_power_of_2(d)
+    if output.is_contiguous() and grad_output.is_contiguous():
+        fast_layout = 1
+    elif _is_bthd_transposed(output, z, h, m, d) and _is_bthd_transposed(grad_output, z, h, m, d):
+        fast_layout = 2
+    else:
+        fast_layout = 0
+    block_r = 16 if (block_d <= 128 and fast_layout == 1) else (64 if block_d <= 256 else 32)
+    grid = (min(get_num_cores("vector"), triton.cdiv(z * h * m, block_r)),)
     _flex_attention_delta_kernel[grid](
         output, grad_output, delta, z * h * m, m, h, d,
         *output.stride(), *grad_output.stride(),
-        BLOCK_R=16, BLOCK_D=triton.next_power_of_2(d),
-        CONTIG=output.is_contiguous() and grad_output.is_contiguous(),
+        BLOCK_R=block_r, BLOCK_D=block_d,
+        FAST_LAYOUT=fast_layout,
         enable_fp_fusion=False,
     )
 
@@ -1447,9 +1579,11 @@ def _compute_delta(output, grad_output):
     return delta
 
 
+@libentry()
 @triton.jit
 def _merge_dkv_partials(
     DK_PART, DV_PART, DK, DV, RANGES,
+    SM_SCALE: tl.constexpr,
     GROUPS: tl.constexpr, KV_LEN: tl.constexpr, PART_ROWS: tl.constexpr,
     D: tl.constexpr, DV_DIM: tl.constexpr, BLOCK_R: tl.constexpr,
 ):
@@ -1473,6 +1607,7 @@ def _merge_dkv_partials(
                               mask=valid[:, None] & (dk_cols[None, :] < D), other=0)
             dv_acc += tl.load(DV_PART + src[:, None] * DV_DIM + dv_cols[None, :],
                               mask=valid[:, None] & (dv_cols[None, :] < DV_DIM), other=0)
+        dk_acc *= SM_SCALE
         dst = group.to(tl.int64) * KV_LEN + kb * 128 + row
         tl.store(DK + dst[:, None] * D + dk_cols[None, :], dk_acc,
                  mask=valid[:, None] & (dk_cols[None, :] < D))
@@ -1482,18 +1617,77 @@ def _merge_dkv_partials(
 
 @torch.library.custom_op("mojo_npu_triton_a5::flex_attention_merge_dkv", mutates_args=("outputs",))
 def _flex_attention_merge_dkv_leaf(
-    partials: list[torch.Tensor], outputs: list[torch.Tensor], ranges: torch.Tensor,
+    partials: list[torch.Tensor], outputs: list[torch.Tensor], ranges: torch.Tensor, sm_scale: float,
 ) -> None:
     z, h, n, d = outputs[0].shape
     dv_dim = outputs[1].shape[-1]
     grid = (min(get_num_cores("vector"), z * h * triton.cdiv(n, 128) * 8),)
     _merge_dkv_partials[grid](
-        *partials, *outputs, ranges, z * h, n, partials[0].shape[2], d, dv_dim, BLOCK_R=16,
+        *partials, *outputs, ranges, sm_scale, z * h, n, partials[0].shape[2], d, dv_dim, BLOCK_R=16,
     )
 
 
 @_flex_attention_merge_dkv_leaf.register_fake
-def _flex_attention_merge_dkv_leaf_fake(partials, outputs, ranges):
+def _flex_attention_merge_dkv_leaf_fake(partials, outputs, ranges, sm_scale):
+    return None
+
+
+@libentry()
+@triton.jit(do_not_specialize=["Z", "Hkv", "N", "dk_sb", "dk_sh", "dk_sn", "dv_sb", "dv_sh", "dv_sn"])
+def _reduce_gqa_dkv_kernel(
+    DK_P, DV_P, DK, DV,
+    sm_scale, Z, Hkv, N,
+    dk_sb, dk_sh, dk_sn,
+    dv_sb, dv_sh, dv_sn,
+    GQA: tl.constexpr, D: tl.constexpr, DV_DIM: tl.constexpr, BLOCK_R: tl.constexpr,
+):
+    pid = tl.program_id(0).to(tl.int64)
+    num_progs = tl.num_programs(0).to(tl.int64)
+    total_rows = Z.to(tl.int64) * Hkv.to(tl.int64) * N.to(tl.int64)
+    num_tiles = tl.cdiv(total_rows, BLOCK_R)
+    dk_cols = tl.arange(0, D).to(tl.int64)
+    dv_cols = tl.arange(0, DV_DIM).to(tl.int64)
+    for tile in range(pid, num_tiles, num_progs):
+        r = tile * BLOCK_R + tl.arange(0, BLOCK_R)
+        valid = r < total_rows
+        n_idx = r % N
+        zh = r // N
+        z_idx = zh // Hkv
+        hkv_idx = zh % Hkv
+        dk_sum = tl.zeros((BLOCK_R, D), dtype=tl.float32)
+        dv_sum = tl.zeros((BLOCK_R, DV_DIM), dtype=tl.float32)
+        for g in range(GQA):
+            src_row = (zh * GQA + g) * N + n_idx
+            dk_sum += tl.load(DK_P + src_row[:, None] * D + dk_cols[None, :], mask=valid[:, None], other=0.0)
+            dv_sum += tl.load(DV_P + src_row[:, None] * DV_DIM + dv_cols[None, :], mask=valid[:, None], other=0.0)
+        dk_sum *= sm_scale
+        dk_base = z_idx * dk_sb + hkv_idx * dk_sh + n_idx * dk_sn
+        dv_base = z_idx * dv_sb + hkv_idx * dv_sh + n_idx * dv_sn
+        tl.store(DK + dk_base[:, None] + dk_cols[None, :], dk_sum.to(DK.dtype.element_ty), mask=valid[:, None])
+        tl.store(DV + dv_base[:, None] + dv_cols[None, :], dv_sum.to(DV.dtype.element_ty), mask=valid[:, None])
+
+
+@torch.library.custom_op("mojo_npu_triton_a5::flex_attention_reduce_gqa_dkv", mutates_args=("outputs",))
+def _flex_attention_reduce_gqa_dkv_leaf(
+    partials: list[torch.Tensor], outputs: list[torch.Tensor], gqa_shared_heads: int, sm_scale: float,
+) -> None:
+    z, hkv, n, d = outputs[0].shape
+    if z == 0 or hkv == 0 or n == 0:
+        return
+    dv_dim = outputs[1].shape[-1]
+    block_r = 32 if max(d, dv_dim) <= 256 else 16
+    grid = (min(get_num_cores("vector"), max(triton.cdiv(z * hkv * n, block_r), 1)),)
+    _reduce_gqa_dkv_kernel[grid](
+        partials[0], partials[1], outputs[0], outputs[1],
+        sm_scale, z, hkv, n,
+        outputs[0].stride(0), outputs[0].stride(1), outputs[0].stride(2),
+        outputs[1].stride(0), outputs[1].stride(1), outputs[1].stride(2),
+        GQA=gqa_shared_heads, D=d, DV_DIM=dv_dim, BLOCK_R=block_r,
+    )
+
+
+@_flex_attention_reduce_gqa_dkv_leaf.register_fake
+def _flex_attention_reduce_gqa_dkv_leaf_fake(partials, outputs, gqa_shared_heads, sm_scale):
     return None
 
 
@@ -1506,7 +1700,7 @@ def flex_attention_bwd_impl(
     lse: torch.Tensor,
     block_mask,
     sm_scale: Optional[float] = None,
-    *, dropout=None,
+    *, dropout=None, delta=None,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     _validate_attention_inputs(q, k, v)
     drop_values, drop_table, drop_blocks, drop_threshold, drop_scale, has_dropout, drop_bitpacked = (
@@ -1518,8 +1712,16 @@ def flex_attention_bwd_impl(
     if sm_scale is None:
         sm_scale = 1.0 / (D ** 0.5)
 
-    grad_output = grad_output.contiguous()
-    delta = _compute_delta(output, grad_output)
+    q = _ensure_last_dim_contiguous(q)
+    k = _ensure_last_dim_contiguous(k)
+    v = _ensure_last_dim_contiguous(v)
+    lse = _ensure_last_dim_contiguous(lse)
+    grad_output = _ensure_last_dim_contiguous(grad_output)
+    if delta is None:
+        output = _ensure_last_dim_contiguous(output)
+        delta = _compute_delta(output, grad_output)
+    else:
+        delta = _ensure_last_dim_contiguous(delta)
 
     SPARSE_Q_BLOCK_SIZE = TILE_BLOCK_SIZE
     SPARSE_KV_BLOCK_SIZE = TILE_BLOCK_SIZE
@@ -1535,15 +1737,12 @@ def flex_attention_bwd_impl(
     split_ranges = None if split_layout is None else split_layout.dkv_ranges
     split_count = 0 if split_layout is None else split_layout.dkv_num_tasks
     split_dkv = split_schedule is not None and split_count > 0
-    workspace_rows = split_count * TILE_BLOCK_SIZE if split_dkv else N
-    dk = torch.empty((Z, Hkv, workspace_rows, D), dtype=torch.float32, device=k.device)
-    dv = torch.empty((Z, Hkv, workspace_rows, Dv), dtype=torch.float32, device=v.device)
 
-    BLOCK_M_DQ = TILE_BLOCK_SIZE
-    BLOCK_N_DQ = TILE_BLOCK_SIZE
+    BLOCK_M_DQ, BLOCK_N_DQ = _dq_tile_config(D, Dv)
     NUM_KV_SUB_BLOCKS_VAL = SPARSE_KV_BLOCK_SIZE // BLOCK_N_DQ
     num_q_tiles_dq = triton.cdiv(M, BLOCK_M_DQ)
     grid_dq, num_tasks_dq = _persistent_launch_config(num_q_tiles_dq * Z * Hq)
+    short_kv_loop_dq = _is_short_kv_loop(block_mask, num_q_blocks, dropout)
     _flex_attention_v2_dq_leaf(
         [
             q,
@@ -1615,25 +1814,47 @@ def flex_attention_bwd_impl(
             drop_blocks, drop_threshold,
         ],
         [sm_scale, drop_scale],
-        [bm["use_packed_partial_mask"], bm["has_full_blocks"], has_dropout, drop_bitpacked],
+        [bm["use_packed_partial_mask"], bm["has_full_blocks"], has_dropout, drop_bitpacked, short_kv_loop_dq],
         list(grid_dq),
     )
 
     BLOCK_M_DKDV, BLOCK_N_DKDV, dkv_intra_cache = _dkdv_config(D, Dv, has_dropout)
     NUM_KV_SUB_BLOCKS_VAL = SPARSE_KV_BLOCK_SIZE // BLOCK_N_DKDV
     num_kv_blocks = triton.cdiv(N, SPARSE_KV_BLOCK_SIZE)
-    # Small no-dropout GQA workloads otherwise leave Cube cores idle after
-    # replacing atomic head accumulation with deterministic KV-tile ownership.
-    # Split KV ownership into independent 64-column tiles, without a workspace
-    # merge or any dropout work. Large/no-GQA workloads retain their old tile.
-    if (
+    zigzag_dkv = False
+    split_gqa = False
+    hoist_gqa = False
+
+    if not has_dropout and not split_dkv and max(D, Dv) > 128:
+        NUM_KV_SUB_BLOCKS_VAL = 1
+        num_kv_blocks = triton.cdiv(N, BLOCK_N_DKDV)
+        zigzag_dkv = True
+        if GQA_SHARED_HEADS > 1 and N < M and Z * Hq * N * max(D, Dv) <= 6 * 32768 * 256:
+            split_gqa = True
+        else:
+            hoist_gqa = True
+    elif (
         not has_dropout and not split_dkv and GQA_SHARED_HEADS > 1 and D == Dv == 128
         and N > 64 and num_kv_blocks * Z * Hkv < _get_num_aicore()
     ):
         BLOCK_N_DKDV = 64
         NUM_KV_SUB_BLOCKS_VAL = 1
         num_kv_blocks = triton.cdiv(N, BLOCK_N_DKDV)
-    grid_dkv, num_tasks_dkv = _persistent_launch_config((split_count if split_dkv else num_kv_blocks) * Z * Hkv)
+
+    if split_gqa:
+        dk_buf = torch.empty((Z, Hq, N, D), dtype=torch.float32, device=k.device)
+        dv_buf = torch.empty((Z, Hq, N, Dv), dtype=torch.float32, device=v.device)
+        grid_dkv, num_tasks_dkv = _persistent_launch_config(num_kv_blocks * Z * Hq)
+    elif hoist_gqa:
+        dk_buf = torch.empty_like(k)
+        dv_buf = torch.empty_like(v)
+        grid_dkv, num_tasks_dkv = _persistent_launch_config(num_kv_blocks * Z * Hkv)
+    else:
+        workspace_rows = split_count * TILE_BLOCK_SIZE if split_dkv else N
+        dk_buf = torch.empty((Z, Hkv, workspace_rows, D), dtype=torch.float32, device=k.device)
+        dv_buf = torch.empty((Z, Hkv, workspace_rows, Dv), dtype=torch.float32, device=v.device)
+        grid_dkv, num_tasks_dkv = _persistent_launch_config((split_count if split_dkv else num_kv_blocks) * Z * Hkv)
+
     _flex_attention_v2_dkdv_leaf(
         [
             q,
@@ -1653,7 +1874,7 @@ def flex_attention_bwd_impl(
             dq,
             drop_values, drop_table, split_schedule if split_dkv else q,
         ],
-        [dk, dv],
+        [dk_buf, dv_buf],
         [
             bm["dense_mask"].stride(2),
             bm["dense_mask"].stride(3),
@@ -1685,14 +1906,14 @@ def flex_attention_bwd_impl(
             delta.stride(0),
             delta.stride(1),
             delta.stride(2),
-            dk.stride(0),
-            dk.stride(1),
-            dk.stride(2),
-            dk.stride(3),
-            dv.stride(0),
-            dv.stride(1),
-            dv.stride(2),
-            dv.stride(3),
+            dk_buf.stride(0),
+            dk_buf.stride(1),
+            dk_buf.stride(2),
+            dk_buf.stride(3),
+            dv_buf.stride(0),
+            dv_buf.stride(1),
+            dv_buf.stride(2),
+            dv_buf.stride(3),
             bm["q_idx"].stride(2),
             D,
             Dv,
@@ -1710,16 +1931,26 @@ def flex_attention_bwd_impl(
             drop_blocks, drop_threshold, split_count, dkv_intra_cache,
         ],
         [sm_scale, drop_scale],
-        [bm["use_packed_partial_mask"], bm["has_full_blocks"], has_dropout, drop_bitpacked, split_dkv],
+        [
+            bm["use_packed_partial_mask"], bm["has_full_blocks"], has_dropout, drop_bitpacked, split_dkv,
+            zigzag_dkv, split_gqa, hoist_gqa,
+        ],
         list(grid_dkv),
     )
 
+    if split_gqa:
+        dk_result = torch.empty_like(k)
+        dv_result = torch.empty_like(v)
+        _flex_attention_reduce_gqa_dkv_leaf([dk_buf, dv_buf], [dk_result, dv_result], GQA_SHARED_HEADS, sm_scale)
+        return dq, dk_result, dv_result
+    if hoist_gqa:
+        return dq, dk_buf, dv_buf
     if split_dkv:
         dk_result = torch.empty(k.shape, dtype=k.dtype, device=k.device)
         dv_result = torch.empty(v.shape, dtype=v.dtype, device=v.device)
-        _flex_attention_merge_dkv_leaf([dk, dv], [dk_result, dv_result], split_ranges)
-        return dq.to(q.dtype), dk_result, dv_result
-    return dq.to(q.dtype), dk.to(k.dtype), dv.to(v.dtype)
+        _flex_attention_merge_dkv_leaf([dk_buf, dv_buf], [dk_result, dv_result], split_ranges, sm_scale)
+        return dq, dk_result, dv_result
+    return dq, dk_buf.to(k.dtype), dv_buf.to(v.dtype)
 
 
 # ============================================================================
@@ -1772,6 +2003,7 @@ def _get_num_vector_core():
 # ============================================================================
 # Kernel: create_mask_kernel
 # ============================================================================
+@libentry()
 @triton.jit
 def create_mask_kernel(
     OUT, stride_ob, stride_oh, stride_oq, stride_ok: tl.constexpr,
@@ -1958,6 +2190,7 @@ def _run_create_mask_stripe(
 # ============================================================================
 # Kernel: block_classify_kernel
 # ============================================================================
+@libentry()
 @triton.jit(
     do_not_specialize=["stride_mq", "Q_NUM_BLOCKS", "KV_NUM_BLOCKS", "NUM_TASKS"]
 )
@@ -2029,6 +2262,7 @@ def _classify_stripe_from_hbm(stripe_buffer, q_height, kv_len, flags_buf, Q_BLOC
 # ============================================================================
 # Kernel: pack_partial_blocks_kernel
 # ============================================================================
+@libentry()
 @triton.jit(
     do_not_specialize=[
         "stride_mq", "stride_mk", "stride_offset_q",
@@ -2573,9 +2807,17 @@ def _flex_attention_v2_forward_leaf(inputs: list[torch.Tensor], outputs: list[to
         AUX_OUT=outputs[2] if flags[4] else outputs[0], WRITE_AUX_OUT=flags[4],
         limit_auto_multi_buffer_buffer='no-limit',
         hfusion_enable_multiple_consumer_fusion=True,
-        intra_cache_num=3,
-        # Legacy compilers corrupt persistent dropout outputs with double buffering.
-        inter_cache_num=_DQ_INTER_CACHE_NUM if flags[2] else 2,
+        # Avoid multi-slot CV pipeline fill/drain overhead on ultra-sparse short KV loops,
+        # and keep legacy compiler single-slot fallback for persistent dropout outputs.
+        **(
+            {"intra_cache_num": 1, "inter_cache_num": 1}
+            if (len(flags) > 5 and flags[5])
+            else (
+                {}
+                if _USE_DEFAULT_CV_CACHE
+                else {"intra_cache_num": 3, "inter_cache_num": _DQ_INTER_CACHE_NUM if flags[2] else 2}
+            )
+        ),
         enable_cross_if_fusion=True,
         enable_buffer_insert_optimization=True,
         enable_ub_refine_opt=True
@@ -2665,8 +2907,25 @@ def _flex_attention_v2_dq_leaf(inputs: list[torch.Tensor], outputs: list[torch.T
         hfusion_enable_multiple_consumer_fusion=True,
         enable_select_analysis=False,
         limit_auto_multi_buffer_of_local_buffer='no-l0c',
-        intra_cache_num=1 if flags[2] else _DQ_INTRA_CACHE_NUM,
-        inter_cache_num=_DQ_INTER_CACHE_NUM
+        **(
+            {"intra_cache_num": 1, "inter_cache_num": 1}
+            if (len(flags) > 4 and flags[4])
+            else (
+                {
+                    "intra_cache_num": 1,
+                    "inter_cache_num": _DQ_INTER_CACHE_NUM,
+                }
+                if max(integers[35], integers[36]) > 128
+                else (
+                    {}
+                    if _USE_DEFAULT_CV_CACHE
+                    else {
+                        "intra_cache_num": 1 if flags[2] else _DQ_INTRA_CACHE_NUM,
+                        "inter_cache_num": _DQ_INTER_CACHE_NUM,
+                    }
+                )
+            )
+        ),
     )
 
 @_flex_attention_v2_dq_leaf.register_fake
@@ -2756,6 +3015,9 @@ def _flex_attention_v2_dkdv_leaf(inputs: list[torch.Tensor], outputs: list[torch
         NUM_DROPOUT_BLOCKS=integers[52], DROPOUT_THRESHOLD=integers[53],
         DROPOUT_SCALE=floats[1], HAS_DROPOUT=flags[2], DROPOUT_BITPACKED=flags[3],
         DKV_SCHEDULE=inputs[17], NUM_SCHEDULES=integers[54], SPLIT_DKV=flags[4],
+        ZIGZAG=flags[5] if len(flags) > 5 else False,
+        SPLIT_GQA=flags[6] if len(flags) > 6 else False,
+        HOIST_GQA=flags[7] if len(flags) > 7 else False,
         limit_auto_multi_buffer_buffer='no-limit',
         hfusion_enable_multiple_consumer_fusion=True,
         limit_auto_multi_buffer_of_local_buffer='no-l0c',
@@ -2775,16 +3037,21 @@ def flex_attention_v2_fwd(q, k, v, block_mask, scale=None, *, dropout=None):
         return flex_attention_fwd_impl(q, k, v, block_mask, scale)
     # Keep FP32 O for delta: BF16 rounding otherwise accumulates in shared dK.
     # The same forward kernel also writes the user-visible Q-dtype output.
+    q_in = _ensure_last_dim_contiguous(q)
     output = None
     if dropout.dropout_p:
-        output = torch.empty((*q.shape[:-1], v.shape[-1]), dtype=q.dtype, device=q.device)
+        if q_in.shape[-1] == v.shape[-1]:
+            output = torch.empty_like(q_in)
+        else:
+            output = torch.empty((*q_in.shape[:-1], v.shape[-1]), dtype=q_in.dtype, device=q_in.device)
     saved_output, lse = flex_attention_fwd_impl(
-        q, k, v, block_mask, scale, dropout=dropout,
-        output_dtype=torch.float32 if dropout.dropout_p else q.dtype, aux_output=output,
+        q_in, k, v, block_mask, scale, dropout=dropout,
+        output_dtype=torch.float32 if dropout.dropout_p else q_in.dtype, aux_output=output,
     )
     return saved_output if output is None else output, lse, saved_output
 
 
 flex_attention_v2_fwd.supports_dropout = True
 flex_attention_v2_bwd = flex_attention_bwd_impl
+flex_attention_v2_bwd.supports_delta = True
 flex_attention_v2_fwd.create_block_mask = create_block_mask_patched

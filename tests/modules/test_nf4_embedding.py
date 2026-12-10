@@ -1,8 +1,11 @@
+import copy
+
 import pytest
 import torch
 
 from mojo_opset import modules
-from tests._checks import assert_close
+from tests._checks import assert_dual_close
+from tests._checks import check_dual_reference
 
 ENCODING_CASES = [
     "nf4-prefill",
@@ -54,13 +57,17 @@ def make_nf4_case(dim, device):
 def test_embedding_nf4_dequant_accuracy(accuracy_backend, dim):
     implementation, _, device = accuracy_backend
     ids, *weights = make_nf4_case(dim, device)
-    actual = modules.NF4DequantEmbedding(
-        *weights, group_size=64, output_dtype=torch.float32, implementation=implementation
-    )(ids)
-    expected = modules.NF4DequantEmbedding(*weights, group_size=64, output_dtype=torch.float32, implementation="torch")(
-        ids
+    check_dual_reference(
+        lambda ids_in, *w_in, implementation: modules.NF4DequantEmbedding(
+            *w_in, group_size=64, output_dtype=torch.float32, implementation=implementation
+        )(ids_in),
+        (ids, *weights),
+        implementation=implementation,
+        backward=False,
+        golden_fn=lambda ids_in, *w_in: modules.NF4DequantEmbedding(
+            *w_in, group_size=64, output_dtype=torch.float64, implementation="torch"
+        )(ids_in),
     )
-    assert_close(actual, expected, rtol=0, atol=1e-5)
 
 
 def _encoding_modules(case, device, implementation):
@@ -92,5 +99,8 @@ def _encoding_modules(case, device, implementation):
 def test_over_encoding_decode_accuracy(accuracy_backend, case):
     implementation, _, device = accuracy_backend
     actual, reference, inputs = _encoding_modules(case, device, implementation)
+    cpu_ref = copy.deepcopy(reference).to("cpu")
+    gold_ref = copy.deepcopy(reference).to(device="cpu", dtype=torch.float64)
+    cpu_inputs = tuple(t.cpu() if isinstance(t, torch.Tensor) else t for t in inputs)
     with torch.no_grad():
-        assert_close(actual(*inputs), reference(*inputs), rtol=1e-5, atol=1e-5)
+        assert_dual_close(actual(*inputs), cpu_ref(*cpu_inputs), gold_ref(*cpu_inputs), torch.float32)

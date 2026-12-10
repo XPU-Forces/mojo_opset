@@ -1,14 +1,15 @@
 #pragma once
 
 #include "kernel_operator.h"
+#include "kernel/runtime.h"
 #include "kernel/task_scheduler.h"
 
-namespace SWA_v5::Backward {
+namespace SWA_v5::SWA_BWD_NS {
 
 static constexpr uint32_t FINALIZE_CHUNK_ELEMS = 16384U;
-static constexpr uint32_t FINALIZE_TILE_ROWS = 128U;
-static constexpr uint32_t FINALIZE_DIM = 128U;
-static constexpr uint32_t FINALIZE_FP32_ROWS = 64U;
+static constexpr uint32_t FINALIZE_TILE_ROWS = BWD_TILE_K;
+static constexpr uint32_t FINALIZE_DIM = BWD_DIM;
+static constexpr uint32_t FINALIZE_FP32_ROWS = BWD_LOCAL_ROWS;
 static constexpr float ATTENTION_SCALE = 0.08838834764831845F;
 
 class BackwardWorkspaceZero {
@@ -965,4 +966,4 @@ private:
     AscendC::TQue<AscendC::TPosition::VECIN, 2> bf16_input_queue_;
 };
 
-}  // namespace SWA_v5::Backward
+}  // namespace SWA_v5::SWA_BWD_NS

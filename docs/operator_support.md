@@ -18,10 +18,13 @@ supported shapes, dtypes and options.
 | `flash_attention_infer` | triton | triton |
 | `flex_attention` | triton | triton |
 | `flex_attention_v2` | triton | triton |
+| `flex_attention_v2_fwd` | triton | triton |
+| `flex_attention_v2_bwd` | triton | triton |
 | `gelu` | triton, torch_npu | triton, torch_npu |
 | `gemm`, `mxfp8_dequant_gemm`, `mxfp4_gemm` | — | native |
 | `group_gemm` | triton, torch_npu, native | triton, torch_npu |
 | `group_rms_norm_infer` | triton, torch_npu | triton, torch_npu |
+| `hc_collapse` | triton | triton |
 | `indexer` | triton components | triton components |
 | `join_prob_reject_sampling` | triton | triton |
 | `layer_norm_infer` | triton | triton |
@@ -54,11 +57,12 @@ supported shapes, dtypes and options.
 | `rotate_activation` | torch | torch |
 | `sdpa_infer` | triton | triton |
 | `silu` | triton, torch_npu | triton, torch_npu |
+| `situ_and_mul` | triton | triton |
 | `static_quant` | triton | triton |
 | `store_lowrank` | triton | triton |
 | `store_paged_kv_cache` | triton | triton |
-| `swa` | triton, torch_npu | triton, torch_npu |
-| `swa_infer` | triton | triton |
+| `swa` | triton, torch_npu | triton, torch_npu, native |
+| `swa_infer` | triton | triton, native |
 | `swiglu` | triton, torch_npu, native | triton, torch_npu |
 | `top_k_sampling` | triton | triton |
 | `topk_infer` | — | native |

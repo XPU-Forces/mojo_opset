@@ -12,7 +12,8 @@ from .convolution import causal_conv1d
 from .convolution import causal_conv1d_update_state_infer
 from .flex_attention import flex_attention
 from .flex_attention_v2 import flex_attention_v2
-from .rms_norm_gated import rms_norm_gated
+from .flex_attention_v2 import flex_attention_v2_bwd
+from .flex_attention_v2 import flex_attention_v2_fwd
 from .fused_quantization import dequant_swiglu_quant
 from .fused_quantization import layer_norm_quant
 from .fused_quantization import moe_dynamic_quant
@@ -26,6 +27,7 @@ from .gemm import mxfp4_gemm
 from .gemm import mxfp8_dequant_gemm
 from .gemm import quant_batch_gemm_reduce_sum
 from .gemm import quant_gemm
+from .hc_collapse import hc_collapse
 from .indexer import indexer
 from .indexer import lightning_indexer
 from .kv_cache import store_paged_kv_cache
@@ -50,6 +52,7 @@ from .quantization import dequant
 from .quantization import dynamic_quant
 from .quantization import static_quant
 from .rms_norm import rms_norm
+from .rms_norm_gated import rms_norm_gated
 from .rope import rope
 from .rope_cos_sin import rope_cos_sin
 from .rope_cos_sin import vision_rope_cos_sin_2d
@@ -63,6 +66,7 @@ from .sampling import top_p_sampling
 from .sdpa import diffusion_attention
 from .sdpa import sdpa_infer
 from .silu import silu
+from .situ_and_mul import situ_and_mul
 from .store_lowrank import store_lowrank
 from .swiglu import swiglu
 from .topk import topk_infer
@@ -84,9 +88,12 @@ __all__ = [
     "flash_attention_infer",
     "flex_attention",
     "flex_attention_v2",
+    "flex_attention_v2_bwd",
+    "flex_attention_v2_fwd",
     "gelu",
     "group_gemm",
     "group_rms_norm_infer",
+    "hc_collapse",
     "indexer",
     "join_prob_reject_sampling",
     "layer_norm_infer",
@@ -120,6 +127,7 @@ __all__ = [
     "rotate_activation",
     "sdpa_infer",
     "silu",
+    "situ_and_mul",
     "static_quant",
     "store_lowrank",
     "store_paged_kv_cache",

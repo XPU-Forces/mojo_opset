@@ -737,7 +737,8 @@ def _sdpa_infer_kernel(
                 block_shape=(BLOCK_M, BLOCK_D),
                 order=(1, 0),
             )
-            accumulator = acc / l_i[:, None]
+            safe_l = tl.maximum(l_i, 1e-30)
+            accumulator = acc / safe_l[:, None]
             tl.store(cur_o_block_ptr, accumulator.to(o_ptr.type.element_ty), boundary_check=(0, 1))
 
 
@@ -789,6 +790,9 @@ def swa_infer_impl(
     if q.dtype == torch.float32:
         BLOCK_M = 64
         BLOCK_N = 64
+    elif head_dim > 128:
+        BLOCK_M = 64
+        BLOCK_N = 128
     else:
         BLOCK_M = 128
         BLOCK_N = 128
@@ -1148,7 +1152,8 @@ def _swa_paged_prefill_kernel(
                 block_shape=(BLOCK_M, BLOCK_D),
                 order=(1, 0),
             )
-            accumulator = acc / l_i[:, None]
+            safe_l = tl.maximum(l_i, 1e-30)
+            accumulator = acc / safe_l[:, None]
             tl.store(cur_o_block_ptr, accumulator.to(o_ptr.type.element_ty), boundary_check=(0, 1))
 
 
@@ -1178,6 +1183,9 @@ def swa_paged_prefill_impl(
     if q.dtype == torch.float32:
         BLOCK_M = 64
         BLOCK_N = min(64, triton.next_power_of_2(page_size))
+    elif head_dim > 128:
+        BLOCK_M = 64
+        BLOCK_N = min(128, triton.next_power_of_2(page_size))
     else:
         BLOCK_M = 128
         BLOCK_N = min(128, triton.next_power_of_2(page_size))
@@ -1496,7 +1504,8 @@ def swa_paged_decode_impl(
     num_vectors = get_num_cores("vector")
     grid = (num_vectors, )
     BLOCK_SIZE_D = triton.next_power_of_2(head_dim)
-    BLOCK_SIZE_N = min(128, triton.next_power_of_2(page_size))
+    max_block_n = 64 if head_dim > 128 else 128
+    BLOCK_SIZE_N = min(max_block_n, triton.next_power_of_2(page_size))
 
     # Note(chenyifan): 
     #   under swa, the kv workload is rather evenly across diffrent queries,
@@ -1725,7 +1734,8 @@ def _swa_fwd_kernel(
                 block_shape=(BLOCK_M, BLOCK_D),
                 order=(1, 0),
             )
-            accumulator = acc / l_i[:, None]
+            safe_l = tl.maximum(l_i, 1e-30)
+            accumulator = acc / safe_l[:, None]
             tl.store(cur_o_block_ptr, accumulator.to(o_ptr.type.element_ty), boundary_check=(0, 1))
             if OUTPUT_F32:
                 # cur_o_f32_block_ptr = tl.advance(o_f32_block_ptr, (q_block_start.to(tl.int32), 0))
@@ -1787,6 +1797,12 @@ def swa_fwd_impl(
     cube_num = get_num_cores("cube")
     grid = (cube_num,)
 
+    fwd_options = (
+        triton.Config({"BLOCK_M": 64, "BLOCK_N": 128, "multibuffer": True}).all_kwargs()
+        if head_dim > 128
+        else SWA_FWD_OPTIONS
+    )
+
     _swa_fwd_kernel[grid](
         o,
         o_f32,
@@ -1833,7 +1849,7 @@ def swa_fwd_impl(
         inter_cache_num=2,
         enable_buffer_insert_optimization=True,
         enable_ub_refine_opt = True,
-        **SWA_FWD_OPTIONS,
+        **fwd_options,
     )
     if output_f32:
         return o, softmax_lse, o_f32
@@ -1843,11 +1859,12 @@ def swa_fwd_impl(
 
 # Both values are the packed token count for the [head, token] delta buffer.
 @libentry()
-@triton.jit(do_not_specialize=["num_tokens", "d_stride_h"])
+@triton.jit(do_not_specialize=["num_tokens", "d_stride_h", "dlse_stride_h"])
 def _swa_bwd_preprocess(
     d_ptr: torch.Tensor,
     o_ptr: torch.Tensor,
     do_ptr: torch.Tensor,
+    dlse_ptr: torch.Tensor,
     num_tokens: int,
     d_stride_h: int,
     d_stride_t: int,
@@ -1857,6 +1874,9 @@ def _swa_bwd_preprocess(
     do_stride_t: int,
     do_stride_h: int,
     do_stride_d: int,
+    dlse_stride_h: int,
+    dlse_stride_t: int,
+    HAS_DLSE: tl.constexpr,
     NUM_HEADS: tl.constexpr,
     HEAD_DIM: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
@@ -1885,6 +1905,13 @@ def _swa_bwd_preprocess(
             other=0.0,
         )
         delta = tl.sum(o.cast(tl.float32) * do.cast(tl.float32), axis=-1)
+        if HAS_DLSE:
+            dlse = tl.load(
+                dlse_ptr + head_id * dlse_stride_h + t_offs * dlse_stride_t,
+                mask=t_mask,
+                other=0.0,
+            ).to(tl.float32)
+            delta = delta - dlse
         tl.store(d_ptr + head_id * d_stride_h + t_offs * d_stride_t, delta, mask=t_mask)
 
 
@@ -2483,17 +2510,28 @@ def _swa_bwd_dq_kernel(
 
 
 @torch.library.custom_op("mojo_npu_triton_a2::swa_preprocess", mutates_args=())
-def swa_preprocess(do: torch.Tensor, o: torch.Tensor) -> torch.Tensor:
+def swa_preprocess(
+    do: torch.Tensor,
+    o: torch.Tensor,
+    dlse: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
     tot_q_toks, num_q_heads, head_dim = o.shape
     delta = torch.zeros((num_q_heads, tot_q_toks), dtype=torch.float32, device=o.device)
     o = o.contiguous()
     do = do.contiguous()
+    has_dlse = dlse is not None
+    if has_dlse:
+        dlse = dlse.contiguous()
+        dlse_stride_h, dlse_stride_t = dlse.stride(0), dlse.stride(1)
+    else:
+        dlse_stride_h, dlse_stride_t = 0, 0
 
     num_vecs = get_num_cores("vector")
     _swa_bwd_preprocess[(num_vecs,)](
         delta,
         o,
         do,
+        dlse,
         tot_q_toks,
         delta.stride(0),
         delta.stride(1),
@@ -2503,6 +2541,9 @@ def swa_preprocess(do: torch.Tensor, o: torch.Tensor) -> torch.Tensor:
         do.stride(0),
         do.stride(1),
         do.stride(2),
+        dlse_stride_h,
+        dlse_stride_t,
+        has_dlse,
         num_q_heads,
         head_dim,
         **SWA_PREPROCESS_OPTIONS,
@@ -2511,7 +2552,7 @@ def swa_preprocess(do: torch.Tensor, o: torch.Tensor) -> torch.Tensor:
 
 
 @swa_preprocess.register_fake
-def _swa_preprocess_fake(do, o):
+def _swa_preprocess_fake(do, o, dlse=None):
     return o.new_empty((o.shape[1], o.shape[0]), dtype=torch.float32)
 
 
@@ -2554,6 +2595,12 @@ def swa_dkdv(
 
     grid = (cube_num,)
     unit_flag = not is_910()
+
+    dkdv_options = (
+        triton.Config({"BLOCK_M": 128, "BLOCK_N": 32, "multibuffer": True}).all_kwargs()
+        if head_dim > 128
+        else SWA_DKDV_OPTIONS
+    )
 
     _swa_bwd_dkdv_kernel[grid](
         dk,
@@ -2605,8 +2652,7 @@ def swa_dkdv(
         hfusion_enable_multiple_consumer_fusion=True,
         unit_flag=unit_flag,
         limit_auto_multi_buffer_of_local_buffer="no-l0c",
-        intra_cache_num=1,
-        **SWA_DKDV_OPTIONS,
+        **dkdv_options,
     )
     return dk, dv
 
@@ -2673,6 +2719,12 @@ def swa_dq(
     grid = (cube_num,)
     unit_flag = not is_910()
 
+    dq_options = (
+        triton.Config({"BLOCK_M": 64, "BLOCK_N": 64, "multibuffer": True}).all_kwargs()
+        if head_dim > 128
+        else SWA_DQ_OPTIONS
+    )
+
     _swa_bwd_dq_kernel[grid](
         dq,
         do,
@@ -2721,7 +2773,7 @@ def swa_dq(
         limit_auto_multi_buffer_of_local_buffer="no-l0c",
         intra_cache_num=3,
         inter_cache_num=2,
-        **SWA_DQ_OPTIONS,
+        **dq_options,
     )
 
     return dq
@@ -2761,8 +2813,9 @@ def swa_bwd_impl(
     global_window_size: Optional[int],
     softmax_scale: Optional[float],
     gqa_interleave: bool,
+    dlse: Optional[torch.Tensor] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    delta = swa_preprocess(do, o)
+    delta = swa_preprocess(do, o, dlse)
     args = (
         do,
         delta,
@@ -2792,7 +2845,7 @@ def swa_bwd_impl(
            "bool is_causal, SymInt? local_window_size, SymInt? global_window_size, "
            "float softmax_scale, bool gqa_interleave, bool output_f32=False) -> (Tensor, Tensor, Tensor?)",
 )
-def swa_fwd(
+def _swa_fwd(
     q: torch.Tensor,
     k: torch.Tensor,
     v: torch.Tensor,
@@ -2824,7 +2877,7 @@ def swa_fwd(
     return result if output_f32 else (result[0], result[1], None)
 
 
-@swa_fwd.register_fake
+@_swa_fwd.register_fake
 def _swa_fwd_fake(
     q,
     k,
@@ -2847,6 +2900,36 @@ def _swa_fwd_fake(
     )
 
 
+def swa_fwd(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    cu_q_lens: torch.Tensor,
+    cu_k_lens: torch.Tensor,
+    is_causal: bool,
+    local_window_size: Optional[int],
+    global_window_size: Optional[int],
+    softmax_scale: float,
+    gqa_interleave: bool,
+    output_f32: bool = False,
+    return_lse: bool = False,
+) -> Tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor]]:
+    del return_lse
+    return _swa_fwd(
+        q,
+        k,
+        v,
+        cu_q_lens,
+        cu_k_lens,
+        is_causal,
+        local_window_size,
+        global_window_size,
+        softmax_scale,
+        gqa_interleave,
+        output_f32,
+    )
+
+
 def swa_bwd(
     grad_output: torch.Tensor,
     q: torch.Tensor,
@@ -2861,6 +2944,7 @@ def swa_bwd(
     global_window_size: Optional[int],
     softmax_scale: float,
     gqa_interleave: bool,
+    dlse: Optional[torch.Tensor] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     if is_causal and local_window_size is None and global_window_size is None:
         local_window_size = k.shape[0]
@@ -2878,6 +2962,7 @@ def swa_bwd(
         global_window_size,
         softmax_scale,
         gqa_interleave,
+        dlse,
     )
 
 

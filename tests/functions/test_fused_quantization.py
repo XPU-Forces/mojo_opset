@@ -5,6 +5,8 @@ import torch
 
 from mojo_opset import functions as F
 from tests._checks import assert_close
+from tests._checks import assert_dual_close
+from tests._checks import _relocate_callable
 
 SWIGLU_CASES = [(12, 64, [4, 3, 5]), (20, 128, [6, 4, 7, 3]), (24, 256, [5, 8, 4, 7]), (30, 512, [6, 3, 8, 5, 8])]
 
@@ -63,4 +65,26 @@ def swiglu_case(case, device, impl, *, activate_left=False, with_bias=False):
 def test_dequant_swiglu_quant_accuracy(accuracy_backend, case):
     impl, _, device = accuracy_backend
     call, reference, inputs = swiglu_case(case, device, impl)
-    check_grouped(call(*inputs), reference(*inputs), swiglu=True)
+    actual = call(*inputs)
+    ref_cpu = _relocate_callable(reference, golden_dtype=None)
+    cpu_inputs = tuple(t.cpu() for t in inputs)
+    baseline = ref_cpu(*cpu_inputs)
+    tokens, width, counts = case
+    params_cpu = {
+        k: v
+        for cell in (ref_cpu.func.__closure__ or ())
+        if isinstance(cell.cell_contents, dict) and "weight_scale" in cell.cell_contents
+        for k, v in cell.cell_contents.items()
+    }
+    w_scale = params_cpu["weight_scale"].double().repeat_interleave(
+        torch.tensor(counts, dtype=torch.int64), dim=0, output_size=tokens
+    )
+    q_scale = params_cpu["quant_scale"].double().repeat_interleave(
+        torch.tensor(counts, dtype=torch.int64), dim=0, output_size=tokens
+    )
+    val = cpu_inputs[0].double() * w_scale * cpu_inputs[1].double().unsqueeze(-1)
+    left, right = val.chunk(2, dim=-1)
+    swiglu_f64 = torch.nn.functional.silu(right) * left
+    golden_scale = (swiglu_f64 * q_scale).abs().amax(dim=-1, keepdim=True).clamp(min=1e-12) / 127
+    assert_close(actual[0], baseline[0].to(device), torch.float32, name="quantized", rtol=0, atol=0)
+    assert_dual_close(actual[1], baseline[1], golden_scale.squeeze(-1) if actual[1].ndim == 1 else golden_scale, torch.float32, name="scale")

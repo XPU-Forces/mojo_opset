@@ -1,5 +1,8 @@
 #pragma once
 #include <ATen/ATen.h>
+#include <tuple>
 namespace mojo::native::a2 {
-void RopeBackward(const at::Tensor &input, const at::Tensor &sin, const at::Tensor &cos, int64_t rotary_dim);
+std::tuple<at::Tensor, at::Tensor> RopeBackward(const at::Tensor &q, const at::Tensor &k,
+                                                const at::Tensor &cos, const at::Tensor &sin,
+                                                int64_t unsqueeze_dim);
 }

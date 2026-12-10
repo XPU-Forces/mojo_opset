@@ -9,6 +9,7 @@ from typing import Tuple
 import torch
 import triton
 import triton.language as tl
+from mojo_opset.kernels._npu_triton_utils import libentry
 
 
 @cache
@@ -169,6 +170,7 @@ def get_autotune_config():
     return configs
 
 
+@libentry()
 @triton.autotune(
     configs=[
         triton.Config({"BLOCK_M": 256, "BLOCK_N": 512}),
@@ -307,6 +309,7 @@ def _sdpa_infer_kernel(
         tl.store(O_block_ptr, accumulator.to(Out.type.element_ty))
 
 
+@libentry()
 @triton.autotune(
     configs=[
         triton.Config({"multibuffer": True, "BLOCK_R": 128, "BLOCK_C": 128}),
@@ -437,6 +440,7 @@ def kernel_sdpa_fwd(
         tl.store(ptr_lse, block_lse, mask=mask_lse)
 
 
+@libentry()
 @triton.autotune(
     configs=[
         triton.Config({"multibuffer": True, "BLOCK_R": 128}),
@@ -498,6 +502,7 @@ def kernel_sdpa_bwd_d(
         tl.store(ptr_d, block_d, mask=mask_d)
 
 
+@libentry()
 @triton.autotune(
     configs=[
         triton.Config({"multibuffer": True, "BLOCK_R": 128, "BLOCK_C": 64}),
@@ -629,6 +634,7 @@ def kernel_sdpa_bwd_q(
         tl.store(ptr_dq, block_dq.to(LOW_TYPE), mask=mask_q)
 
 
+@libentry()
 @triton.autotune(
     configs=[
         triton.Config({"multibuffer": True, "BLOCK_R": 128, "BLOCK_C": 64}),
@@ -958,6 +964,7 @@ def sdpa_fwd_impl(
 
 
 
+@libentry()
 @triton.autotune(
     configs=[
         triton.Config({"multibuffer": False, "BLOCK_R": r, "BLOCK_C": c})

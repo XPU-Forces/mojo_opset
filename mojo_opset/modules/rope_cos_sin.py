@@ -12,7 +12,9 @@ class RoPECosSin(torch.nn.Module):
         super().__init__()
         self.rope_theta, self.attention_scaling = rope_theta, attention_scaling
         self.init_max_length, self.implementation = init_max_length, implementation
-        inv_freq = 1.0 / (rope_theta ** (torch.arange(0, rope_dim, 2, dtype=torch.float32, device=device) / rope_dim))
+        inv_freq = (
+            1.0 / (rope_theta ** (torch.arange(0, rope_dim, 2, dtype=torch.float64) / rope_dim))
+        ).to(dtype=torch.float32, device=device)
         self.register_buffer("inv_freq", inv_freq, persistent=False)
         self.register_buffer("cos", None, persistent=False)
         self.register_buffer("sin", None, persistent=False)
@@ -46,9 +48,9 @@ class VisionRoPECosSin2D(torch.nn.Module):
             raise ValueError("adapooling_factor must be positive and rope_dim must be divisible by 4")
         self.rope_theta, self.rope_dim, self.adapooling_factor = rope_theta, rope_dim, adapooling_factor
         self.implementation = implementation
-        inv_freq = 1.0 / (
-            rope_theta ** (torch.arange(0, rope_dim // 2, 2, dtype=torch.float32, device=device) / (rope_dim // 2))
-        )
+        inv_freq = (
+            1.0 / (rope_theta ** (torch.arange(0, rope_dim // 2, 2, dtype=torch.float64) / (rope_dim // 2)))
+        ).to(dtype=torch.float32, device=device)
         self.register_buffer("inv_freq", inv_freq, persistent=False)
 
     def forward(self, grid_hw):

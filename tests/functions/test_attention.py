@@ -15,6 +15,11 @@ from mojo_opset import preload
 from mojo_opset.functions._dispatch import load_impl
 from tests._checks import assert_close
 from tests._checks import assert_repeatable
+from tests._checks import check_dual_reference
+from tests._checks import check_interleaved_streams
+from tests._checks import check_nondefault_stream_lifetime
+from tests._checks import check_queued_storage_resize
+from tests._checks import check_stream_storage_retirement
 from tests._checks import clone_with_grad
 from tests._compile import compile_fullgraph
 from tests._fixtures import check_swa_case
@@ -42,9 +47,14 @@ def test_flash_attention_infer_accuracy(accuracy_backend, causal):
     ck = torch.tensor([0, 193, 450], dtype=torch.int32, device=device)
     q = torch.randn(226, 4, 128, device=device, dtype=torch.bfloat16)
     k, v = [torch.randn(450, 2, 128, device=device, dtype=q.dtype) for _ in range(2)]
-    actual = F.flash_attention_infer(q, k, v, cq, ck, 129, 257, causal=causal, implementation=implementation)
-    expected = F.flash_attention_infer(q, k, v, cq, ck, 129, 257, causal=causal, implementation="torch")
-    assert_close(actual, expected, q.dtype)
+    check_dual_reference(
+        lambda q_in, k_in, v_in, *, implementation: F.flash_attention_infer(
+            q_in, k_in, v_in, cq, ck, 129, 257, causal=causal, implementation=implementation
+        ),
+        (q, k, v),
+        implementation=implementation,
+        backward=False,
+    )
 
 
 NATIVE_SWA_INFER_LAYOUTS = [(16, False, 1023), (16, True, 255), (8, False, 1023), (8, True, 255)]
@@ -257,33 +267,16 @@ def test_flash_attention_accuracy(accuracy_backend, dtype, tokens, q_heads, kv_h
             reference_inputs[0],
             *(torch.randn(tokens + 2, kv_heads, 128, device=device, dtype=dtype, requires_grad=True) for _ in range(2)),
         )
-    actual_inputs = clone_with_grad(reference_inputs)
     cq = torch.tensor([0, tokens // 2 - 1, tokens] if packed else [0, tokens], device=device, dtype=torch.int32)
     ck = torch.tensor([0, tokens // 2, tokens + 2] if packed else [0, tokens], device=device, dtype=torch.int32)
-    function = F.flash_attention
     kwargs = {"max_q_len": tokens, "max_k_len": tokens + 2 if packed else tokens, "causal": causal}
-
-    expected = function(
-        *reference_inputs,
-        cq,
-        ck,
-        implementation="torch",
-        **kwargs,
-    )
-    actual = function(
-        *actual_inputs,
-        cq,
-        ck,
+    check_dual_reference(
+        lambda q_in, k_in, v_in, *, implementation: F.flash_attention(
+            q_in, k_in, v_in, cq, ck, implementation=implementation, **kwargs
+        ),
+        reference_inputs,
         implementation=implementation,
-        **kwargs,
     )
-    grad_output = torch.randn_like(expected)
-    expected_grads = torch.autograd.grad(expected, reference_inputs, grad_output)
-    actual_grads = torch.autograd.grad(actual, actual_inputs, grad_output)
-
-    assert_close(actual, expected, dtype)
-    for actual_grad, expected_grad in zip(actual_grads, expected_grads):
-        assert_close(actual_grad, expected_grad, dtype)
 
 
 @pytest.mark.api("functions.native_swa_infer")
@@ -300,10 +293,10 @@ def test_flash_attention_accuracy(accuracy_backend, dtype, tokens, q_heads, kv_h
     ],
 )
 @pytest.mark.accuracy
-def test_native_swa_infer_accuracy(accuracy_backend, heads, interleave, window, lengths, case):
+def test_native_swa_infer_accuracy(accuracy_backend, operator_test, heads, interleave, window, lengths, case):
     implementation, _, device = accuracy_backend
     rejected_case = case != "default"
-    if rejected_case and implementation == "torch":
+    if rejected_case and operator_test["native_swa_infer"] == "torch":
         pytest.skip("native launch contract")
     torch.manual_seed(42)
     (q, k, v, cq, ck), kwargs = _make_native_swa_infer_case(device, heads, interleave, window, lengths)
@@ -325,10 +318,13 @@ def test_native_swa_infer_accuracy(accuracy_backend, heads, interleave, window, 
         with pytest.raises((RuntimeError, ValueError)):
             F.native_swa_infer(*inputs, implementation=implementation, **kwargs)
         return
-    actual = F.native_swa_infer(*inputs, implementation=implementation, **kwargs)
-    expected = F.native_swa_infer(*inputs, implementation="torch", **kwargs)
-    assert not actual.requires_grad
-    assert_close(actual, expected, inputs[0].dtype)
+    check_dual_reference(
+        partial(F.native_swa_infer, **kwargs),
+        inputs,
+        implementation=implementation,
+        tier=2,
+        backward=False,
+    )
 
 
 @pytest.mark.parametrize(
@@ -365,6 +361,7 @@ def test_swa_infer_accuracy(
     accuracy_backend, batch, q_heads, kv_heads, dim, max_q, max_cache, dtype, layout, global_window, local_window
 ):
     implementation, _, device = accuracy_backend
+    check_swa_case(accuracy_backend, dtype=dtype, dim=dim, interleave=layout == "ABAB", op="swa_infer")
     inputs = _make_swa_infer_case(batch, q_heads, kv_heads, dim, max_q, max_cache, dtype, device)
     options = dict(
         local_window_size=local_window,
@@ -372,10 +369,13 @@ def test_swa_infer_accuracy(
         gqa_interleave=layout == "ABAB",
         softmax_scale=dim**-0.5,
     )
-    actual = F.swa_infer(*inputs, implementation=implementation, **options)
-    expected = F.swa_infer(*inputs, implementation="torch", **options)
-    assert not actual.requires_grad
-    _assert_swa_infer_close(actual, expected)
+    check_dual_reference(
+        partial(F.swa_infer, **options),
+        inputs,
+        implementation=implementation,
+        tier=2,
+        backward=False,
+    )
 
 
 @pytest.mark.api("functions.swa")
@@ -434,10 +434,10 @@ def test_native_swa_infer_compile_matches_eager(accuracy_backend):
 
 
 @pytest.mark.api("functions.swa_infer")
-def test_swa_infer_compiles_as_single_leaf(accuracy_backend):
+def test_swa_infer_compiles_as_single_leaf(accuracy_backend, operator_test):
     implementation, target, device = accuracy_backend
-    if implementation not in (None, "triton") or not target.startswith("npu."):
-        pytest.skip("NPU Triton inference leaf contract")
+    if operator_test["swa_infer"] not in ("triton", "native") or not target.startswith("npu."):
+        pytest.skip("NPU inference leaf contract")
     preload("swa_infer", implementation=implementation, target=target)
     q = torch.randn(128, 8, 128, dtype=torch.bfloat16, device=device)
     k = torch.randn(256, 2, 128, dtype=q.dtype, device=device)
@@ -464,18 +464,30 @@ def test_swa_infer_compiles_as_single_leaf(accuracy_backend):
 
 
 @pytest.mark.parametrize(
-    "op,output_f32",
+    "op,output_f32,return_lse",
     [
-        pytest.param(op, f32, marks=pytest.mark.api("functions." + op))
-        for op, f32 in [("swa", False), ("swa", True), ("flash_attention", False)]
+        pytest.param(op, f32, ret_lse, marks=pytest.mark.api("functions." + op))
+        for op, f32, ret_lse in [
+            ("swa", False, False),
+            ("swa", True, False),
+            ("swa", True, True),
+            ("flash_attention", False, False),
+        ]
     ],
 )
-def test_attention_compiles_forward_backward_leaves(accuracy_backend, op, output_f32):
+def test_attention_compiles_forward_backward_leaves(accuracy_backend, operator_test, op, output_f32, return_lse):
     implementation, target, device = accuracy_backend
-    if implementation not in (None, "triton", "torch_npu") or not target.startswith("npu."):
+    allowed_impls = (
+        ("triton", "torch_npu", "native")
+        if (op == "swa" and target.startswith("npu.a5"))
+        else ("triton", "torch_npu")
+    )
+    if operator_test[op] not in allowed_impls or not target.startswith("npu."):
         pytest.skip("NPU leaf decomposition contract")
     if op == "swa":
         implementation = check_swa_case(accuracy_backend, output_f32=output_f32)
+        if return_lse and implementation in ("native", "torch_npu"):
+            pytest.skip(f"{implementation} SWA does not support return_lse=True")
     preload(op, implementation=implementation, target=target)
     nodes = {"forward": [], "backward": []}
 
@@ -495,7 +507,7 @@ def test_attention_compiles_forward_backward_leaves(accuracy_backend, op, output
         # A zero-copy view keeps Q/K offsets equal without duplicating storage.
         if op == "flash_attention":
             return F.flash_attention(q, k, v, cu, cu.view_as(cu), 128, 128, causal=True, implementation=implementation)
-        return F.swa(
+        res = F.swa(
             q,
             k,
             v,
@@ -504,12 +516,14 @@ def test_attention_compiles_forward_backward_leaves(accuracy_backend, op, output
             local_window_size=63,
             global_window_size=4,
             output_f32=output_f32,
+            return_lse=return_lse,
             implementation=implementation,
         )
+        return res[0] if return_lse else res
 
     expected_forward = {"swa_fwd"}
     expected_backward = {"swa_preprocess", "swa_dkdv", "swa_dq"}
-    if op == "swa" and implementation == "torch_npu":
+    if op == "swa" and implementation in ("torch_npu", "native"):
         expected_backward = {"swa_bwd"}
     if op == "flash_attention" and implementation == "torch_npu":
         expected_forward = {"flash_attention_fwd"}
@@ -612,15 +626,25 @@ def test_swa_accuracy(accuracy_backend, case, lengths, heads, interleave, local_
         gqa_interleave=interleave,
         output_f32=output_f32,
     )
-    reference_inputs = clone_with_grad(inputs)
-    actual = F.swa(*inputs, cq, ck, implementation=implementation, **options)
-    expected = F.swa(*reference_inputs, cq, ck, implementation="torch", **options)
-    upstream = torch.randn_like(actual)
-    actual_grads = torch.autograd.grad(actual, inputs, upstream)
-    expected_grads = torch.autograd.grad(expected, reference_inputs, upstream)
-    assert_close(actual, expected, rtol=output_tolerance[0], atol=output_tolerance[1])
-    for index, (a, b) in enumerate(zip(actual_grads, expected_grads)):
-        assert_close(a, b, rtol=grad_tolerance[0], atol=grad_tolerance[1], name=f"grad[{index}]")
+    if case is not None and case[4] >= 8192:
+        reference_inputs = clone_with_grad(inputs)
+        actual = F.swa(*inputs, cq, ck, implementation=implementation, **options)
+        expected = F.swa(*reference_inputs, cq, ck, implementation="torch", **options)
+        upstream = torch.randn_like(actual)
+        actual_grads = torch.autograd.grad(actual, inputs, upstream)
+        expected_grads = torch.autograd.grad(expected, reference_inputs, upstream)
+        assert_close(actual, expected, rtol=output_tolerance[0], atol=output_tolerance[1])
+        for index, (a, b) in enumerate(zip(actual_grads, expected_grads)):
+            assert_close(a, b, rtol=grad_tolerance[0], atol=grad_tolerance[1], name=f"grad[{index}]")
+        return
+    check_dual_reference(
+        lambda q_in, k_in, v_in, *, implementation: F.swa(
+            q_in, k_in, v_in, cq, ck, implementation=implementation, **options
+        ),
+        inputs,
+        implementation=implementation,
+        tier=2,
+    )
 
 
 @pytest.mark.api("functions.swa")
@@ -698,11 +722,11 @@ def test_swa_backward_varlen_matches_fp64(accuracy_backend, lengths, dtype, inte
         )
         actual.backward(grad_out)
         pairs = [(actual, expected)] + [(got.grad, ref.grad) for got, ref in zip(actual_inputs, refs)]
-        for got, ref in pairs:
+        for name, (got, ref) in zip(("output", "dQ", "dK", "dV"), pairs):
             got = got.detach().cpu().double()
             ref = ref.detach()
             tolerance = 0.02 if dtype == torch.bfloat16 else 0.006
-            assert_close(got, ref, atol=tolerance, rtol=tolerance)
+            assert_close(got, ref, atol=tolerance, rtol=tolerance, name=name)
             assert (got - ref).norm() / ref.norm() < 0.01
         for got in actual_inputs[1:]:
             assert torch.count_nonzero(got.grad.cpu()[unattended]).item() == 0
@@ -760,11 +784,11 @@ if triton is not None:
         (256, 64, 513, 129),
     ],
 )
-def test_swa_mask_template_tiles(accuracy_backend, block_m, block_n, window, global_window):
+def test_swa_mask_template_tiles(accuracy_backend, operator_test, block_m, block_n, window, global_window):
     if triton is None:
         pytest.skip("Triton is required for mask tile checks")
     _, target, device = accuracy_backend
-    if not (target.startswith("npu.a2") or target.startswith("npu.a5")):
+    if operator_test["swa"] != "triton" or not (target.startswith("npu.a2") or target.startswith("npu.a5")):
         pytest.skip("NPU Triton mask template")
     arch = "a2" if target.startswith("npu.a2") else "a5"
     if arch == "a5" and block_m > 128:
@@ -893,9 +917,9 @@ def test_external_context(accuracy_backend, op):
 @pytest.mark.parametrize("compiled", [False, True])
 @pytest.mark.parametrize("phase", ["forward", "backward"])
 @pytest.mark.parametrize("deterministic", [False, True])
-def test_flash_attention_runtime_policy(accuracy_backend, compiled, phase, deterministic):
+def test_flash_attention_runtime_policy(accuracy_backend, operator_test, compiled, phase, deterministic):
     implementation, target, device = accuracy_backend
-    if implementation != "torch_npu":
+    if operator_test["flash_attention"] != "torch_npu":
         pytest.skip("torch_npu runtime determinism contract")
     preload("flash_attention", implementation=implementation, target=target)
     inputs = _make_attention_inputs(device, torch.bfloat16, 128)
@@ -927,3 +951,183 @@ def test_flash_attention_runtime_policy(accuracy_backend, compiled, phase, deter
     finally:
         torch.use_deterministic_algorithms(enabled, warn_only=warn_only)
         torch._dynamo.reset()
+
+
+@pytest.mark.api("functions.flash_attention")
+def test_flash_attention_native_queue_and_guard(accuracy_backend, operator_test):
+    _, target, device = accuracy_backend
+    if operator_test["flash_attention"] != "native" or not target.startswith("npu.a2"):
+        pytest.skip("A2 native flash_attention queue/guard regression")
+    cu = torch.tensor([0, 64, 128], device=device, dtype=torch.int32)
+    fn = lambda q, k, v: F.flash_attention(
+        q, k, v, cu, cu, max_q_len=64, max_k_len=64, causal=True, implementation="native"
+    )
+    contiguous_inputs = _make_attention_inputs(device, torch.bfloat16, 128, 8, 2)
+    alt_inputs = _make_attention_inputs(device, torch.float16, 128, 8, 2)
+    noncontiguous_inputs = tuple(
+        torch.randn(heads, 128, 128, device=device, dtype=torch.bfloat16).transpose(0, 1).requires_grad_()
+        for heads in (8, 2, 2)
+    )
+    check_nondefault_stream_lifetime(fn, noncontiguous_inputs, backward=True)
+    check_interleaved_streams(fn, contiguous_inputs, alt_inputs, backward=True)
+    check_queued_storage_resize(fn, contiguous_inputs, backward=True)
+    check_stream_storage_retirement(fn, contiguous_inputs, backward=True)
+
+
+@pytest.mark.api("functions.swa")
+def test_swa_native_queue_and_guard(accuracy_backend):
+    _, target, device = accuracy_backend
+    selected = check_swa_case(accuracy_backend, dtype=torch.bfloat16, dim=128, interleave=False, output_f32=True)
+    if selected != "native" or not target.startswith("npu.a5"):
+        pytest.skip("A5 native swa queue/guard regression")
+    cu = torch.tensor([0, 64, 128], device=device, dtype=torch.int32)
+    fn = lambda q, k, v: F.swa(
+        q,
+        k,
+        v,
+        cu,
+        cu,
+        is_causal=True,
+        local_window_size=63,
+        global_window_size=4,
+        gqa_interleave=False,
+        output_f32=True,
+        implementation="native",
+    )
+    contiguous_inputs = _make_attention_inputs(device, torch.bfloat16, 128, 8, 1)
+    alt_inputs = _make_attention_inputs(device, torch.bfloat16, 128, 8, 1)
+    # AscendC SWA training requires contiguous q, k, v; Scenario 1 validates internal workspace/dq_accum lifetimes.
+    check_nondefault_stream_lifetime(fn, contiguous_inputs, backward=True)
+    check_interleaved_streams(fn, contiguous_inputs, alt_inputs, backward=True)
+    check_queued_storage_resize(fn, contiguous_inputs, backward=True)
+    check_stream_storage_retirement(fn, contiguous_inputs, backward=True)
+
+
+@pytest.mark.api("functions.swa")
+@pytest.mark.accuracy
+@pytest.mark.parametrize(
+    "dim,q_heads,kv_heads,local_window,global_window,interleave,has_dlse,softcap",
+    [
+        (128, 4, 2, 128, 16, False, False, 0.0),
+        (128, 6, 2, 127, 0, False, True, 0.0),
+        (128, 6, 2, 127, 4, True, True, 0.0),
+        (128, 4, 2, None, 0, False, True, 0.0),
+        (256, 6, 2, 127, 0, False, False, 0.0),
+        (256, 6, 2, 127, 0, False, True, 0.0),
+        (256, 6, 2, 255, 4, True, True, 0.0),
+        (128, 4, 2, 127, 4, False, True, 50.0),
+    ],
+)
+def test_swa_return_lse_and_dlse_accuracy(
+    accuracy_backend, dim, q_heads, kv_heads, local_window, global_window, interleave, has_dlse, softcap
+):
+    implementation, target, device = accuracy_backend
+    if softcap > 0.0 and target.startswith("npu.a2"):
+        pytest.skip("A2 Triton SWA does not support softcap")
+    selected = check_swa_case(
+        accuracy_backend,
+        dtype=torch.bfloat16,
+        dim=dim,
+        interleave=interleave,
+        windows=(local_window, global_window),
+    )
+    if selected in ("native", "torch_npu"):
+        pytest.skip(f"{selected} SWA does not support return_lse=True")
+    generator = torch.Generator().manual_seed(29)
+    cq = torch.tensor([0, 97, 256], dtype=torch.int32, device=device)
+    ck = torch.tensor([0, 129, 320], dtype=torch.int32, device=device)
+    inputs = tuple(
+        torch.randn(tokens, heads, dim, generator=generator, dtype=torch.bfloat16).to(device).requires_grad_()
+        for tokens, heads in ((256, q_heads), (320, kv_heads), (320, kv_heads))
+    )
+    options = dict(
+        is_causal=True,
+        local_window_size=local_window,
+        global_window_size=global_window,
+        gqa_interleave=interleave,
+        output_f32=selected != "torch_npu",
+        softcap=softcap,
+        return_lse=True,
+    )
+
+    def run(q_in, k_in, v_in, *, implementation):
+        out, lse = F.swa(q_in, k_in, v_in, cq, ck, implementation=implementation, **options)
+        assert lse.shape == (q_heads, 256)
+        return (out, lse) if has_dlse else (out, lse.detach())
+
+    check_dual_reference(
+        run,
+        inputs,
+        implementation=implementation,
+        tier=2,
+    )
+
+
+@pytest.mark.reference
+def test_swa_return_lse_rejected_on_unsupported_providers():
+    from mojo_opset.kernels.npu_a5_native import swa as native_swa
+
+    mods = [native_swa]
+    if importlib.util.find_spec("torch_npu") is not None:
+        from mojo_opset.kernels.npu_torch_npu import swa as torch_npu_swa
+
+        mods.append(torch_npu_swa)
+
+    q = torch.randn(16, 4, 128, dtype=torch.bfloat16)
+    k = torch.randn(16, 2, 128, dtype=torch.bfloat16)
+    v = torch.randn_like(k)
+    cu = torch.tensor([0, 16], dtype=torch.int32)
+    for mod in mods:
+        with pytest.raises(NotImplementedError, match="return_lse"):
+            mod.swa_fwd(q, k, v, cu, cu, True, 15, 0, 128**-0.5, False, False, return_lse=True)
+        with pytest.raises(NotImplementedError, match="dlse"):
+            mod.swa_bwd(
+                q, q, k, v, q, torch.zeros(4, 16), cu, cu, True, 15, 0, 128**-0.5, False, dlse=torch.zeros(4, 16)
+            )
+
+
+@pytest.mark.reference
+def test_swa_return_lse_unused_lse_does_not_materialize_dlse():
+    from mojo_opset.functions import attention
+
+    def fake_fwd(q, k, v, cuq, cuk, is_causal, lw, gw, scale, interleave, output_f32, return_lse=False):
+        del k, v, cuq, cuk, is_causal, lw, gw, scale, interleave, output_f32, return_lse
+        out = q.clone()
+        lse = q.new_zeros((q.shape[1], q.shape[0]), dtype=torch.float32)
+        return out, lse, None
+
+    def eager_bwd(do, q, k, v, out, lse, cuq, cuk, is_causal, lw, gw, scale, interleave, dlse=None):
+        del q, out, lse, cuq, cuk, is_causal, lw, gw, scale, interleave
+        if dlse is not None:
+            raise AssertionError("unused softmax_lse should not materialize dlse in eager mode")
+        return do.clone(), torch.zeros_like(k), torch.zeros_like(v)
+
+    def compiled_bwd(do, q, k, v, out, lse, cuq, cuk, is_causal, lw, gw, scale, interleave, dlse=None):
+        del q, out, lse, cuq, cuk, is_causal, lw, gw, scale, interleave
+        grad_q = do.clone() if dlse is None else do.clone() + dlse.transpose(0, 1).unsqueeze(-1).to(do.dtype) * 0
+        return grad_q, torch.zeros_like(k), torch.zeros_like(v)
+
+    q = torch.randn(8, 2, 16, requires_grad=True)
+    k = torch.randn(8, 2, 16, requires_grad=True)
+    v = torch.randn(8, 2, 16, requires_grad=True)
+    cu = torch.tensor([0, 8], dtype=torch.int32)
+
+    orig_load = attention.load_impl
+    try:
+        attention.load_impl = lambda *args, **kwargs: (fake_fwd, eager_bwd)
+        out, _ = F.swa(q, k, v, cu, cu.view_as(cu), local_window_size=7, global_window_size=0, return_lse=True)
+        out.sum().backward()
+
+        attention.load_impl = lambda *args, **kwargs: (fake_fwd, compiled_bwd)
+
+        def fn(q, k, v):
+            out, _ = F.swa(q, k, v, cu, cu.view_as(cu), local_window_size=7, global_window_size=0, return_lse=True)
+            return out.sum()
+
+        compiled = compile_fullgraph(fn, backend="aot_eager")
+        loss = compiled(q, k, v)
+        loss.backward()
+    finally:
+        attention.load_impl = orig_load
+        torch._dynamo.reset()
+

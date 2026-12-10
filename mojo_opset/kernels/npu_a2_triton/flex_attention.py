@@ -11,6 +11,7 @@ from mojo_opset.kernels._npu_triton_utils import is_910
 from mojo_opset.utils.flex_attention_mask import _create_sparse_block_from_block_mask
 
 
+from mojo_opset.kernels._npu_triton_utils import libentry
 TILE_BLOCK_SIZE = 128
 
 
@@ -26,6 +27,7 @@ def _persistent_launch_config(num_tasks):
     return (min(_get_num_aicore(), num_tasks),), num_tasks
 
 
+@libentry()
 @triton.jit(
     do_not_specialize=[
         "stride_mask_m",
@@ -130,7 +132,8 @@ def flex_attention_kernel(
         kv_indices = KV_IDX + sparse_kv_idx_offset
         kv_num_blocks = tl.load(KV_NUM_BLKS + sparse_kv_num_blks_offset)
         block_n_end = tl.minimum(kv_num_blocks * SPARSE_KV_MULTIPLE, tl.maximum(tl.cdiv(KV_LEN, BLOCK_N), 1, propagate_nan=True), propagate_nan=tl.PropagateNan.ALL)
-        for start_n in range(0, block_n_end):
+        for step_n in range(0, block_n_end):
+            start_n = block_n_end - 1 - step_n
             blk_idx_in_list = start_n // SPARSE_KV_MULTIPLE
             kv_block = tl.load(kv_indices + blk_idx_in_list)
             kv_start = kv_block * SPARSE_KV_BLOCK_SIZE + (start_n % SPARSE_KV_MULTIPLE) * BLOCK_N
@@ -196,7 +199,8 @@ def flex_attention_kernel(
             kv_num_blocks = tl.load(FULL_KV_NUM_BLKS + sparse_kv_num_blks_offset)
             block_n_end = tl.minimum(kv_num_blocks * SPARSE_KV_MULTIPLE, tl.maximum(tl.cdiv(KV_LEN, BLOCK_N), 1, propagate_nan=True), propagate_nan=tl.PropagateNan.ALL)
 
-            for start_n in range(0, block_n_end):
+            for step_n in range(0, block_n_end):
+                start_n = block_n_end - 1 - step_n
                 blk_idx_in_list = start_n // SPARSE_KV_MULTIPLE
                 kv_block = tl.load(kv_indices + blk_idx_in_list)
                 kv_start = kv_block * SPARSE_KV_BLOCK_SIZE + (start_n % SPARSE_KV_MULTIPLE) * BLOCK_N
@@ -357,10 +361,11 @@ def bwd_dq_block_mn(
     ds = p * (dp - delta[:, None])
 
     dq = tl.dot(ds.to(MATMUL_PRECISION), k, input_precision="ieee")
-    return dq
+    return dq * SM_SCALE
 
 
 
+@libentry()
 @triton.jit(
     do_not_specialize=[
         "stride_mask_m",
@@ -544,7 +549,6 @@ def flex_attention_backward_dq_kernel(
                 p = tl.math.exp(qk - lse[:, None])
                 dp = tl.dot(do, tl.trans(v), input_precision="ieee")
                 ds = p * (dp - delta[:, None])
-                ds *= SM_SCALE
                 dq += tl.dot(ds.to(MATMUL_PRECISION), k, input_precision="ieee")
 
         if HAS_FULL_BLOCKS:
@@ -575,16 +579,16 @@ def flex_attention_backward_dq_kernel(
                     p = tl.math.exp(qk - lse[:, None])
                     dp = tl.dot(do, tl.trans(v), input_precision="ieee")
                     ds = p * (dp - delta[:, None])
-                    ds *= SM_SCALE
                     dq += tl.dot(ds.to(MATMUL_PRECISION), k, input_precision="ieee")
 
         tl.store(
             DQ_ptr + offs_m[:, None] * stride_dqm + offs_k[None, :] * stride_dqk,
-            dq,
+            dq * SM_SCALE,
             mask=(offs_m[:, None] < Q_LEN) & (offs_k[None, :] < QK_HEAD_DIM),
         )
 
 
+@libentry()
 @triton.jit(
     do_not_specialize=[
         "stride_mask_m",
@@ -876,10 +880,9 @@ def bwd_dkdv_block_mn(
     Di = tl.load(DELTA + offs_m, mask=offs_m < Q_LEN, other=0.0)
     dp = tl.dot(do, tl.trans(v), input_precision="ieee")
     ds = (p * (dp - Di[:, None]))
-    ds *= SM_SCALE
 
     if COMPUTE_DQ:
-        dq = tl.dot(ds.to(MATMUL_PRECISION), k, input_precision="ieee")
+        dq = tl.dot(ds.to(MATMUL_PRECISION), k, input_precision="ieee") * SM_SCALE
         tl.atomic_add(
             DQ + offs_m[:, None] * stride_dqm + offs_k[None, :] * stride_dqd,
             dq,
@@ -979,6 +982,7 @@ def _bwd_dkdv_qblock_range(
 #   - split : 同一 (hkv, kv_block) 的不同 sub_id 写 DK_PARTIAL 不同 sub_id 维, 无竞争
 #   - 被 split 的 kv_block 不会被 direct 路径写入 (host 侧保证互斥)
 # ===========================================================================
+@libentry()
 @triton.jit(
     do_not_specialize=[
         "stride_mask_m",
@@ -1219,6 +1223,7 @@ def flex_attention_backward_dkdv_kernel_tasklist(
 # 写入语义: tl.store 覆盖写 DK/DV。被 split 的 kv_block 仅由 split 路径写 partial,
 #           direct 路径不写这些 kv_block (host 侧保证互斥), 故覆盖安全。
 # ===========================================================================
+@libentry()
 @triton.autotune(
     configs=[
         triton.Config({"BLOCK_N": 32}),
@@ -1950,6 +1955,7 @@ def flex_attention_bwd_impl(
             )
             _flex_attention_reduce_tasklist_leaf([dk_partial, dv_partial, split_bases_t], [dk, dv], [dk_partial.stride(0), dv_partial.stride(0), dk.stride(0), dk.stride(1), dk.stride(2), dk.stride(3), dv.stride(0), dv.stride(1), dv.stride(2), dv.stride(3), num_split_base, N, Hkv, SPARSE_KV_BLOCK_SIZE, D, Dv], [], [], [num_split_base, SPARSE_KV_BLOCK_SIZE])
 
+    dk.mul_(sm_scale)
     return dq.to(q.dtype), dk.to(k.dtype), dv.to(v.dtype)
 
 
@@ -2011,6 +2017,7 @@ def _get_num_vector_core():
 # ============================================================================
 # Kernel: create_mask_kernel
 # ============================================================================
+@libentry()
 @triton.jit
 def create_mask_kernel(
     OUT, stride_ob, stride_oh, stride_oq, stride_ok: tl.constexpr,
@@ -2189,6 +2196,7 @@ def _run_create_mask_stripe(problem, mask_type, q_start, q_height, kv_len_padded
 # ============================================================================
 # Kernel: block_classify_kernel
 # ============================================================================
+@libentry()
 @triton.jit(
     do_not_specialize=["stride_mq", "Q_NUM_BLOCKS", "KV_NUM_BLOCKS", "NUM_TASKS"]
 )
@@ -2259,6 +2267,7 @@ def _classify_stripe_from_hbm(stripe_buffer, q_height, kv_len, flags_buf, Q_BLOC
 # ============================================================================
 # Kernel: pack_partial_blocks_kernel
 # ============================================================================
+@libentry()
 @triton.jit(
     do_not_specialize=[
         "stride_mq", "stride_mk", "stride_offset_q",

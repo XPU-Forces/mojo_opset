@@ -65,19 +65,31 @@ namespace SWA_v5::Pipeline::FullPath {
 
 using SWA_v5::GMTensor_ND;
 
-static constexpr uint32_t TILE_Q = 128;
-static constexpr uint32_t TILE_L0 = 128;
-static constexpr uint32_t TILE_L1 = 256;
 static constexpr uint32_t L2_SEQ_WAVE_TILES = 55U;
 static constexpr uint32_t L2_SEQ_WAVE_PROMOTION_TILES = 8U;
-static constexpr uint32_t DIM = SWA_V5_ENTRY_DIM;
-static_assert(DIM == 128, "v5 full_path currently fixes head_dim=128");
-static_assert(TILE_L1 % TILE_L0 == 0 && TILE_L1 >= TILE_L0,
-    "v5 full_path expects TILE_L1 to be a multiple of TILE_L0");
 static_assert(CUBE2_QK_CONSUMED_BASE + CUBE2_QK_SLOTS - 1U < CUBE2_P_READY_BASE,
     "QK consumed events must not overlap P-ready events");
 static_assert(CUBE2_BMM2_READY_BASE + CUBE2_BMM2_SLOTS - 1U <= 10U,
     "cube2 event ids must stay in 0-10 and 16-26");
+
+template<uint32_t HEAD_DIM>
+struct ForwardTileSpec;
+
+template<>
+struct ForwardTileSpec<128U> {
+    static constexpr uint32_t TILE_Q = 128U;
+    static constexpr uint32_t TILE_L0 = 128U;
+    static constexpr uint32_t TILE_L1 = 256U;
+    static constexpr uint32_t DIM = 128U;
+};
+
+template<>
+struct ForwardTileSpec<256U> {
+    static constexpr uint32_t TILE_Q = 64U;
+    static constexpr uint32_t TILE_L0 = 128U;
+    static constexpr uint32_t TILE_L1 = 128U;
+    static constexpr uint32_t DIM = 256U;
+};
 
 struct TaskInfo {
     uint32_t linear_q_tile;
@@ -137,6 +149,7 @@ __aicore__ inline bool has_l0_gap(const TaskInfo& task) {
         task.first_l0_count, task.valid_l0_count);
 }
 
+template<uint32_t TILE_L1, uint32_t TILE_L0>
 __aicore__ inline uint32_t local_l1_idx(const TaskInfo& task, uint32_t ordinal) {
     constexpr uint32_t L1_PARTS = TILE_L1 / TILE_L0;
     if (!has_l0_gap(task) || ordinal < task.first_l0_count) {
@@ -146,6 +159,7 @@ __aicore__ inline uint32_t local_l1_idx(const TaskInfo& task, uint32_t ordinal) 
         (ordinal - task.first_l0_count) / L1_PARTS;
 }
 
+template<uint32_t TILE_L1, uint32_t TILE_L0>
 __aicore__ inline uint32_t part_idx(const TaskInfo& task, uint32_t local_l0_idx) {
     constexpr uint32_t L1_PARTS = TILE_L1 / TILE_L0;
     if (has_l0_gap(task) && local_l0_idx >= task.first_l0_count) {
@@ -154,6 +168,7 @@ __aicore__ inline uint32_t part_idx(const TaskInfo& task, uint32_t local_l0_idx)
     return local_l0_idx % L1_PARTS;
 }
 
+template<uint32_t TILE_L1, uint32_t TILE_L0>
 __aicore__ inline uint32_t l1_group_start_local_l0_idx(const TaskInfo& task, uint32_t local_l0_idx) {
     constexpr uint32_t L1_PARTS = TILE_L1 / TILE_L0;
     if (has_l0_gap(task) && local_l0_idx >= task.first_l0_count) {
@@ -163,13 +178,14 @@ __aicore__ inline uint32_t l1_group_start_local_l0_idx(const TaskInfo& task, uin
     return (local_l0_idx / L1_PARTS) * L1_PARTS;
 }
 
+template<uint32_t TILE_L1, uint32_t TILE_L0>
 __aicore__ inline uint32_t num_parts(const TaskInfo& task, uint32_t local_l0_idx) {
     constexpr uint32_t L1_PARTS = TILE_L1 / TILE_L0;
     if (has_l0_gap(task) && local_l0_idx == 0U) {
         return task.first_l0_count < L1_PARTS ?
             task.first_l0_count : L1_PARTS;
     }
-    const uint32_t group_start = l1_group_start_local_l0_idx(task, local_l0_idx);
+    const uint32_t group_start = l1_group_start_local_l0_idx<TILE_L1, TILE_L0>(task, local_l0_idx);
     const uint32_t segment_end =
         has_l0_gap(task) && group_start < task.first_l0_count ?
             task.first_l0_count : task.valid_l0_count;
@@ -177,6 +193,7 @@ __aicore__ inline uint32_t num_parts(const TaskInfo& task, uint32_t local_l0_idx
     return remaining_l0_parts < L1_PARTS ? remaining_l0_parts : L1_PARTS;
 }
 
+template<uint32_t TILE_L1, uint32_t TILE_L0>
 __aicore__ inline uint32_t l1_group_count(const TaskInfo& task) {
     if (task.valid_l0_count == 0U) {
         return 0U;
@@ -205,6 +222,7 @@ __aicore__ inline AicQTaskScalars make_aic_q_task_scalars(
     };
 }
 
+template<uint32_t TILE_L1, uint32_t TILE_L0>
 __aicore__ inline AicL0TileScalars make_aic_l0_tile_scalars_contiguous(
     const TaskInfo& task, uint32_t local_l0_idx, uint32_t global_l0_idx, uint32_t global_l1_base_idx) {
     constexpr uint32_t L1_PARTS = TILE_L1 / TILE_L0;
@@ -224,29 +242,32 @@ __aicore__ inline AicL0TileScalars make_aic_l0_tile_scalars_contiguous(
     };
 }
 
+template<uint32_t TILE_L1, uint32_t TILE_L0>
 __aicore__ inline AicL0TileScalars make_aic_l0_tile_scalars_sparse(
     const TaskInfo& task, uint32_t local_l0_idx, uint32_t global_l0_idx, uint32_t global_l1_base_idx) {
     if (local_l0_idx >= task.valid_l0_count) {
         return {local_l0_idx, global_l0_idx, global_l1_base_idx, 0U, 0U, 0U};
     }
-    const uint32_t group_idx = local_l1_idx(task, local_l0_idx);
+    const uint32_t group_idx = local_l1_idx<TILE_L1, TILE_L0>(task, local_l0_idx);
     return {
         local_l0_idx,
         global_l0_idx,
         global_l1_base_idx + group_idx,
         group_idx,
-        part_idx(task, local_l0_idx),
-        num_parts(task, local_l0_idx),
+        part_idx<TILE_L1, TILE_L0>(task, local_l0_idx),
+        num_parts<TILE_L1, TILE_L0>(task, local_l0_idx),
     };
 }
 
+template<uint32_t TILE_L1, uint32_t TILE_L0>
 __aicore__ inline AicL0TileScalars make_aic_l0_tile_scalars(
     const TaskInfo& task, uint32_t local_l0_idx, uint32_t global_l0_idx, uint32_t global_l1_base_idx) {
     return has_l0_gap(task) ?
-        make_aic_l0_tile_scalars_sparse(task, local_l0_idx, global_l0_idx, global_l1_base_idx) :
-        make_aic_l0_tile_scalars_contiguous(task, local_l0_idx, global_l0_idx, global_l1_base_idx);
+        make_aic_l0_tile_scalars_sparse<TILE_L1, TILE_L0>(task, local_l0_idx, global_l0_idx, global_l1_base_idx) :
+        make_aic_l0_tile_scalars_contiguous<TILE_L1, TILE_L0>(task, local_l0_idx, global_l0_idx, global_l1_base_idx);
 }
 
+template<uint32_t TILE_Q, uint32_t TILE_L0>
 __aicore__ inline bool fill_task_in_batch(
     uint32_t linear_q_tile, uint32_t wave_linear_begin,
     uint32_t q_wave_begin, uint32_t q_wave_count, uint32_t batch_idx,
@@ -291,7 +312,7 @@ __aicore__ inline bool fill_task_in_batch(
     return true;
 }
 
-template<uint32_t CAPACITY>
+template<uint32_t CAPACITY, uint32_t TILE_Q, uint32_t TILE_L0>
 class TaskCursor {
 public:
     __aicore__ inline TaskCursor(
@@ -315,7 +336,7 @@ public:
             if (next_linear_ < wave_linear_end_) {
                 const uint32_t linear = next_linear_;
                 next_linear_ += core_count_;
-                if (fill_task_in_batch(
+                if (fill_task_in_batch<TILE_Q, TILE_L0>(
                         linear, wave_linear_begin_, q_wave_begin_,
                         q_wave_count_, current_batch_, q_begin_, q_len_,
                         kv_begin_, kv_len_, num_q_heads_, num_kv_heads_,
@@ -410,16 +431,24 @@ private:
 
 }  // namespace SWA_v5::Pipeline::FullPath
 
-template<uint32_t TASK_METADATA_BATCHES, uint32_t VEC2_QUEUE_DEPTH, bool WRITE_OUTPUT_CACHE>
+template<uint32_t HEAD_DIM, uint32_t TASK_METADATA_BATCHES, uint32_t VEC2_QUEUE_DEPTH,
+    bool WRITE_OUTPUT_CACHE, bool WRITE_LSE = (SWA_V5_ENTRY_IS_FORWARD != 0), bool HAS_SOFTCAP = false>
 __global__ __aicore__ void SWA_V5_ENTRY_KERNEL(
     GM_ADDR q, GM_ADDR k, GM_ADDR v, GM_ADDR out, GM_ADDR output_cache, GM_ADDR softmax_lse,
     SWA_v5::Pipeline::FullPath::TaskMetadata<TASK_METADATA_BATCHES> task_metadata,
     uint32_t batch, uint32_t num_q_heads, uint32_t num_kv_heads, uint32_t total_q_tokens,
     uint32_t total_kv_tokens, uint32_t max_q_len, uint32_t max_kv_len, uint32_t window_left,
     uint32_t window_right, uint32_t global_window_size, uint32_t gqa_layout,
-    uint32_t num_aic_cores, uint32_t dim, float scale) {
+    uint32_t num_aic_cores, uint32_t dim, float scale, float softcap = 0.0F) {
     KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_MIX_AIC_1_2);
     using namespace SWA_v5::Pipeline::FullPath;
+    using Spec = ForwardTileSpec<HEAD_DIM>;
+    constexpr uint32_t TILE_Q = Spec::TILE_Q;
+    constexpr uint32_t TILE_L0 = Spec::TILE_L0;
+    constexpr uint32_t TILE_L1 = Spec::TILE_L1;
+    constexpr uint32_t DIM = Spec::DIM;
+    static_assert(TILE_L1 % TILE_L0 == 0 && TILE_L1 >= TILE_L0,
+        "v5 full_path expects TILE_L1 to be a multiple of TILE_L0");
     if (num_aic_cores == 0U) {
         return;
     }
@@ -474,7 +503,7 @@ __global__ __aicore__ void SWA_V5_ENTRY_KERNEL(
         uint32_t stream_global_l1_idx = 0U;
         AicQTaskScalars pending_q_tasks[2] = {};
         AicL0TileScalars pending_l0_tiles[2] = {};
-        TaskCursor<TASK_METADATA_BATCHES> cursor(
+        TaskCursor<TASK_METADATA_BATCHES, TILE_Q, TILE_L0> cursor(
             task_metadata, batch, aic_idx, num_aic_cores, num_q_heads,
             num_kv_heads, window_left, window_right, global_window_size,
             gqa_layout != 0U);
@@ -487,14 +516,14 @@ __global__ __aicore__ void SWA_V5_ENTRY_KERNEL(
                 make_aic_q_task_scalars(task, q_offset, kv_offset, global_window_size);
             if (!has_l0_gap(task)) {
                 const AicL0TileScalars first_tile =
-                    make_aic_l0_tile_scalars_contiguous(task, 0U, global_l0_idx, task_global_l1_base_idx);
+                    make_aic_l0_tile_scalars_contiguous<TILE_L1, TILE_L0>(task, 0U, global_l0_idx, task_global_l1_base_idx);
                 aic.template init<TILE_Q, TILE_L0, TILE_L1, DIM, InputT>(
                     rt, q_gm, k_gm, v_gm, q_stride, kv_stride, q_task, first_tile);
                 for (uint32_t ordinal = 0U; ordinal < task.valid_l0_count; ++ordinal) {
                     const uint32_t next_ordinal = ordinal + 1U;
                     const AicL0TileScalars cur_l0_tile =
-                        make_aic_l0_tile_scalars_contiguous(task, ordinal, global_l0_idx, task_global_l1_base_idx);
-                    const AicL0TileScalars next_l0_tile = make_aic_l0_tile_scalars_contiguous(
+                        make_aic_l0_tile_scalars_contiguous<TILE_L1, TILE_L0>(task, ordinal, global_l0_idx, task_global_l1_base_idx);
+                    const AicL0TileScalars next_l0_tile = make_aic_l0_tile_scalars_contiguous<TILE_L1, TILE_L0>(
                         task, next_ordinal, global_l0_idx + 1U, task_global_l1_base_idx);
                     const bool has_next_l1 = next_ordinal < task.valid_l0_count &&
                         next_l0_tile.local_l1_idx != cur_l0_tile.local_l1_idx;
@@ -521,14 +550,14 @@ __global__ __aicore__ void SWA_V5_ENTRY_KERNEL(
                 }
             } else {
                 const AicL0TileScalars first_tile =
-                    make_aic_l0_tile_scalars_sparse(task, 0U, global_l0_idx, task_global_l1_base_idx);
+                    make_aic_l0_tile_scalars_sparse<TILE_L1, TILE_L0>(task, 0U, global_l0_idx, task_global_l1_base_idx);
                 aic.template init<TILE_Q, TILE_L0, TILE_L1, DIM, InputT>(
                     rt, q_gm, k_gm, v_gm, q_stride, kv_stride, q_task, first_tile);
                 for (uint32_t ordinal = 0U; ordinal < task.valid_l0_count; ++ordinal) {
                     const uint32_t next_ordinal = ordinal + 1U;
                     const AicL0TileScalars cur_l0_tile =
-                        make_aic_l0_tile_scalars_sparse(task, ordinal, global_l0_idx, task_global_l1_base_idx);
-                    const AicL0TileScalars next_l0_tile = make_aic_l0_tile_scalars_sparse(
+                        make_aic_l0_tile_scalars_sparse<TILE_L1, TILE_L0>(task, ordinal, global_l0_idx, task_global_l1_base_idx);
+                    const AicL0TileScalars next_l0_tile = make_aic_l0_tile_scalars_sparse<TILE_L1, TILE_L0>(
                         task, next_ordinal, global_l0_idx + 1U, task_global_l1_base_idx);
                     const bool has_next_l1 = next_ordinal < task.valid_l0_count &&
                         next_l0_tile.local_l1_idx != cur_l0_tile.local_l1_idx;
@@ -554,7 +583,7 @@ __global__ __aicore__ void SWA_V5_ENTRY_KERNEL(
                     ++global_l0_idx;
                 }
             }
-            stream_global_l1_idx = task_global_l1_base_idx + l1_group_count(task);
+            stream_global_l1_idx = task_global_l1_base_idx + l1_group_count<TILE_L1, TILE_L0>(task);
         }
         if (global_l0_idx >= 2U) {
             const uint32_t first_slot = (global_l0_idx - 2U) % 2U;
@@ -599,7 +628,7 @@ __global__ __aicore__ void SWA_V5_ENTRY_KERNEL(
         uint32_t pending_issue_ordinals[VEC2_QUEUE_DEPTH] = {};
         uint32_t pending_issue_indices[VEC2_QUEUE_DEPTH] = {};
         uint32_t pending_issue_q_owners[VEC2_QUEUE_DEPTH] = {};
-        TaskCursor<TASK_METADATA_BATCHES> cursor(
+        TaskCursor<TASK_METADATA_BATCHES, TILE_Q, TILE_L0> cursor(
             task_metadata, batch, aic_idx, num_aic_cores, num_q_heads,
             num_kv_heads, window_left, window_right, global_window_size,
             gqa_layout != 0U);
@@ -610,15 +639,15 @@ __global__ __aicore__ void SWA_V5_ENTRY_KERNEL(
             if (!has_l0_gap(task)) {
                 for (uint32_t ordinal = 0U; ordinal < task.valid_l0_count; ++ordinal) {
                     const uint32_t k_tile = task.start_l0_tile + ordinal;
-                    aiv.template run_vec1<decltype(rt), TILE_Q, TILE_L0, DIM, (SWA_V5_ENTRY_IS_CAUSAL != 0)>(
+                    aiv.template run_vec1<decltype(rt), TILE_Q, TILE_L0, DIM, (SWA_V5_ENTRY_IS_CAUSAL != 0), HAS_SOFTCAP>(
                         rt, atten_mask_gm,
                         ordinal, k_tile, q_abs_tile_base, task.q_rows, task.kv_len,
                         window_left, window_right, global_window_size, scale, issue_idx,
-                        task_q_owner);
+                        task_q_owner, softcap);
                     if (issue_idx >= VEC2_QUEUE_DEPTH) {
                         const uint32_t consume_slot = issue_idx % VEC2_QUEUE_DEPTH;
                         aiv.template run_vec2<decltype(rt), TILE_Q, TILE_L0, DIM,
-                            (SWA_V5_ENTRY_IS_FORWARD != 0), (SWA_V5_ENTRY_OUTPUT_FP16 != 0), (SWA_V5_ENTRY_OUTPUT_BF16 != 0)>(rt,
+                            WRITE_LSE, (SWA_V5_ENTRY_OUTPUT_FP16 != 0), (SWA_V5_ENTRY_OUTPUT_BF16 != 0)>(rt,
                             out_gm, output_cache_gm, softmax_lse_gm, WRITE_OUTPUT_CACHE,
                             pending_issue_tasks[consume_slot].q_global_begin,
                             pending_issue_tasks[consume_slot].q_head,
@@ -639,15 +668,15 @@ __global__ __aicore__ void SWA_V5_ENTRY_KERNEL(
             } else {
                 for (uint32_t ordinal = 0U; ordinal < task.valid_l0_count; ++ordinal) {
                     const uint32_t k_tile = l0_tile_at(task, ordinal);
-                    aiv.template run_vec1<decltype(rt), TILE_Q, TILE_L0, DIM, (SWA_V5_ENTRY_IS_CAUSAL != 0)>(
+                    aiv.template run_vec1<decltype(rt), TILE_Q, TILE_L0, DIM, (SWA_V5_ENTRY_IS_CAUSAL != 0), HAS_SOFTCAP>(
                         rt, atten_mask_gm,
                         ordinal, k_tile, q_abs_tile_base, task.q_rows, task.kv_len,
                         window_left, window_right, global_window_size, scale, issue_idx,
-                        task_q_owner);
+                        task_q_owner, softcap);
                     if (issue_idx >= VEC2_QUEUE_DEPTH) {
                         const uint32_t consume_slot = issue_idx % VEC2_QUEUE_DEPTH;
                         aiv.template run_vec2<decltype(rt), TILE_Q, TILE_L0, DIM,
-                            (SWA_V5_ENTRY_IS_FORWARD != 0), (SWA_V5_ENTRY_OUTPUT_FP16 != 0), (SWA_V5_ENTRY_OUTPUT_BF16 != 0)>(rt,
+                            WRITE_LSE, (SWA_V5_ENTRY_OUTPUT_FP16 != 0), (SWA_V5_ENTRY_OUTPUT_BF16 != 0)>(rt,
                             out_gm, output_cache_gm, softmax_lse_gm, WRITE_OUTPUT_CACHE,
                             pending_issue_tasks[consume_slot].q_global_begin,
                             pending_issue_tasks[consume_slot].q_head,
@@ -671,7 +700,7 @@ __global__ __aicore__ void SWA_V5_ENTRY_KERNEL(
         for (uint32_t pending = issue_idx - pending_count; pending < issue_idx; ++pending) {
             const uint32_t consume_slot = pending % VEC2_QUEUE_DEPTH;
             aiv.template run_vec2<decltype(rt), TILE_Q, TILE_L0, DIM,
-                                (SWA_V5_ENTRY_IS_FORWARD != 0), (SWA_V5_ENTRY_OUTPUT_FP16 != 0), (SWA_V5_ENTRY_OUTPUT_BF16 != 0)>(rt,
+                                WRITE_LSE, (SWA_V5_ENTRY_OUTPUT_FP16 != 0), (SWA_V5_ENTRY_OUTPUT_BF16 != 0)>(rt,
                     out_gm, output_cache_gm, softmax_lse_gm, WRITE_OUTPUT_CACHE,
                     pending_issue_tasks[consume_slot].q_global_begin,
                     pending_issue_tasks[consume_slot].q_head,

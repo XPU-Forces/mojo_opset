@@ -4,12 +4,14 @@ import torch
 from mojo_opset import Target
 from mojo_opset import modules
 from mojo_opset.functions._dispatch import resolve_implementation
+from tests._fixtures import check_swa_case
 
 
 @pytest.mark.api("modules.SWAInfer", ops=["swa_infer"])
 @pytest.mark.parametrize("dim,max_cache", [(128, 0), (96, 0), (128, 8192)])
 def test_swa_infer(benchmark, perf_environment, dim, max_cache):
-    _, device, _, implementation = perf_environment
+    _, device, target, implementation = perf_environment
+    check_swa_case((implementation, target, device), dtype=torch.bfloat16, dim=dim, op="swa_infer")
     rng = torch.Generator().manual_seed(43)
     qlens = torch.randint(512, 1024, (2,), generator=rng, dtype=torch.int32)
     klens = (
@@ -68,3 +70,37 @@ def test_sdpa(benchmark, perf_environment, seq_len, masked):
         phase="forward",
         masked=masked,
     )
+
+
+@pytest.mark.api("modules.VarlenFAInfer", ops=["varlen_fa_infer"])
+@pytest.mark.parametrize(
+    "q_lens,k_lens,q_heads,kv_heads,interleave",
+    [
+        ([96, 128], [96, 128], 8, 1, False),
+        ([129, 257], [513, 1025], 8, 2, True),
+    ],
+)
+def test_varlen_fa_infer(benchmark, perf_environment, q_lens, k_lens, q_heads, kv_heads, interleave):
+    _, device, _, implementation = perf_environment
+
+    def factory():
+        module = modules.VarlenFAInfer(is_causal=True, gqa_interleave=interleave, implementation=implementation)
+        q = torch.randn(sum(q_lens), q_heads, 128, dtype=torch.bfloat16, device=device)
+        k = torch.randn(sum(k_lens), kv_heads, 128, dtype=torch.bfloat16, device=device)
+        v = torch.randn_like(k)
+        cq = torch.tensor([0, *q_lens], dtype=torch.int32, device=device).cumsum(0, dtype=torch.int32)
+        ck = torch.tensor([0, *k_lens], dtype=torch.int32, device=device).cumsum(0, dtype=torch.int32)
+        return lambda: module(q, k, v, cq, ck, softmax_scale=128**-0.5)
+
+    benchmark(
+        factory=factory,
+        op="varlen_fa_infer",
+        q_lens=q_lens,
+        k_lens=k_lens,
+        q_heads=q_heads,
+        kv_heads=kv_heads,
+        interleave=interleave,
+        dtype="bfloat16",
+        phase="forward",
+    )
+

@@ -515,13 +515,14 @@ def top_k_sampling_impl(
     batch_size = logits.numel() // vocab_size
     logits_2d = logits.reshape(batch_size, vocab_size).contiguous()
     top_k = max(min(top_k, vocab_size), min_tokens_to_keep)
-    chunk_size = 128 if top_k <= 128 else triton.next_power_of_2(top_k)
+    min_chunk_size = min(512, max(128, triton.next_power_of_2(vocab_size)))
+    chunk_size = min_chunk_size if top_k <= min_chunk_size else triton.next_power_of_2(top_k)
     chunk_num = triton.cdiv(vocab_size, chunk_size)
     candidate_vals, candidate_idx = top_k_stage1(
         logits_2d, filter_value, top_k, chunk_size, bool(largest),
     )
     current_groups = chunk_num
-    max_merge_candidates = 128
+    max_merge_candidates = 512
     merge_group_chunks = max(1, max_merge_candidates // top_k)
     while merge_group_chunks > 1 and merge_group_chunks * top_k > max_merge_candidates:
         merge_group_chunks //= 2
@@ -542,6 +543,7 @@ def top_k_sampling_impl(
         torch.gather(final_candidate_idx, dim=-1, index=select_index),
     )
 
+@libentry()
 @triton.jit
 def _top_p_sample_kernel(
     sorted_logits_ptr,
@@ -647,6 +649,7 @@ def top_p_sampling_impl(
         output_probs = torch.gather(output_final_probs, -1, sampled_index_in_topk)
     return output_probs, output_tokens
 
+@libentry()
 @triton.jit
 def _top_p_filter_kernel(
     sorted_logits_ptr,
@@ -693,6 +696,7 @@ def top_p_filter_impl(
     output_probs = top_p_filter_probs(sorted_logits, top_p, filter_value, min_tokens_to_keep, dtype)
     return output_probs, sorted_topk_indices
 
+@libentry()
 @triton.jit()
 def _reject_sampler_kernel(
     output_token_ids_ptr,  # [batch, spec_step + 1]
@@ -743,6 +747,7 @@ def reject_sampling_impl(
     rand_vals = torch.rand(target_probs.shape[0], 1, device=target_probs.device)
     return reject_sample(target_probs, draft_tokens, draft_probs, rand_vals)
 
+@libentry()
 @triton.jit
 def _join_prob_reject_sampler_kernel(
     output_token_ids_ptr,  # [batch, max_spec_len + 1]
@@ -812,6 +817,7 @@ def join_prob_reject_sampling_impl(
     rand_vals = torch.rand(target_probs.shape[0], draft_probs.shape[1], device=target_probs.device)
     return join_prob_reject_sample(target_probs, draft_tokens, draft_probs, rand_vals)
 
+@libentry()
 @triton.jit
 def _fused_penalty_temp_kernel(
     Logits_ptr,

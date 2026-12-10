@@ -6,10 +6,21 @@ import time
 import triton
 import triton.language as tl
 
+from packaging.version import Version
+
+from mojo_opset.kernels._npu_triton_utils import get_ascend_compiler_version
 from mojo_opset.kernels._npu_triton_utils import get_num_cores
 from mojo_opset.kernels._npu_triton_utils import is_910
 from mojo_opset.utils.flex_attention_mask import _create_sparse_block_from_block_mask
 
+
+from mojo_opset.kernels._npu_triton_utils import libentry
+def _dkdv_cache_options():
+    _, version = get_ascend_compiler_version()
+    return {} if version is not None and version >= Version("3.6.0") else {"intra_cache_num": 2, "inter_cache_num": 1}
+
+
+_DKDV_CACHE_OPTIONS = _dkdv_cache_options()
 
 TILE_BLOCK_SIZE = 128
 
@@ -26,6 +37,7 @@ def _persistent_launch_config(num_tasks):
     return (min(_get_num_aicore(), num_tasks),), num_tasks
 
 
+@libentry()
 @triton.jit(
     do_not_specialize=[
         "stride_mask_m",
@@ -130,7 +142,8 @@ def flex_attention_kernel(
         kv_indices = KV_IDX + sparse_kv_idx_offset
         kv_num_blocks = tl.load(KV_NUM_BLKS + sparse_kv_num_blks_offset)
         block_n_end = tl.minimum(kv_num_blocks * SPARSE_KV_MULTIPLE, tl.maximum(tl.cdiv(KV_LEN, BLOCK_N), 1, propagate_nan=True), propagate_nan=tl.PropagateNan.ALL)
-        for start_n in range(0, block_n_end):
+        for step_n in range(0, block_n_end):
+            start_n = block_n_end - 1 - step_n
             blk_idx_in_list = start_n // SPARSE_KV_MULTIPLE
             kv_block = tl.load(kv_indices + blk_idx_in_list)
             kv_start = kv_block * SPARSE_KV_BLOCK_SIZE + (start_n % SPARSE_KV_MULTIPLE) * BLOCK_N
@@ -196,7 +209,8 @@ def flex_attention_kernel(
             kv_num_blocks = tl.load(FULL_KV_NUM_BLKS + sparse_kv_num_blks_offset)
             block_n_end = tl.minimum(kv_num_blocks * SPARSE_KV_MULTIPLE, tl.maximum(tl.cdiv(KV_LEN, BLOCK_N), 1, propagate_nan=True), propagate_nan=tl.PropagateNan.ALL)
 
-            for start_n in range(0, block_n_end):
+            for step_n in range(0, block_n_end):
+                start_n = block_n_end - 1 - step_n
                 blk_idx_in_list = start_n // SPARSE_KV_MULTIPLE
                 kv_block = tl.load(kv_indices + blk_idx_in_list)
                 kv_start = kv_block * SPARSE_KV_BLOCK_SIZE + (start_n % SPARSE_KV_MULTIPLE) * BLOCK_N
@@ -357,10 +371,11 @@ def bwd_dq_block_mn(
     ds = p * (dp - delta[:, None])
 
     dq = tl.dot(ds.to(MATMUL_PRECISION), k, input_precision="ieee")
-    return dq
+    return dq * SM_SCALE
 
 
 
+@libentry()
 @triton.jit(
     do_not_specialize=[
         "stride_mask_m",
@@ -544,7 +559,6 @@ def flex_attention_backward_dq_kernel(
                 p = tl.math.exp(qk - lse[:, None])
                 dp = tl.dot(do, tl.trans(v), input_precision="ieee")
                 ds = p * (dp - delta[:, None])
-                ds *= SM_SCALE
                 dq += tl.dot(ds.to(MATMUL_PRECISION), k, input_precision="ieee")
 
         if HAS_FULL_BLOCKS:
@@ -575,16 +589,16 @@ def flex_attention_backward_dq_kernel(
                     p = tl.math.exp(qk - lse[:, None])
                     dp = tl.dot(do, tl.trans(v), input_precision="ieee")
                     ds = p * (dp - delta[:, None])
-                    ds *= SM_SCALE
                     dq += tl.dot(ds.to(MATMUL_PRECISION), k, input_precision="ieee")
 
         tl.store(
             DQ_ptr + offs_m[:, None] * stride_dqm + offs_k[None, :] * stride_dqk,
-            dq,
+            dq * SM_SCALE,
             mask=(offs_m[:, None] < Q_LEN) & (offs_k[None, :] < QK_HEAD_DIM),
         )
 
 
+@libentry()
 @triton.jit(
     do_not_specialize=[
         "stride_mask_m",
@@ -876,10 +890,9 @@ def bwd_dkdv_block_mn(
     Di = tl.load(DELTA + offs_m, mask=offs_m < Q_LEN, other=0.0)
     dp = tl.dot(do, tl.trans(v), input_precision="ieee")
     ds = (p * (dp - Di[:, None]))
-    ds *= SM_SCALE
 
     if COMPUTE_DQ:
-        dq = tl.dot(ds.to(MATMUL_PRECISION), k, input_precision="ieee")
+        dq = tl.dot(ds.to(MATMUL_PRECISION), k, input_precision="ieee") * SM_SCALE
         tl.atomic_add(
             DQ + offs_m[:, None] * stride_dqm + offs_k[None, :] * stride_dqd,
             dq,
@@ -979,6 +992,7 @@ def _bwd_dkdv_qblock_range(
 #   - split : 同一 (hkv, kv_block) 的不同 sub_id 写 DK_PARTIAL 不同 sub_id 维, 无竞争
 #   - 被 split 的 kv_block 不会被 direct 路径写入 (host 侧保证互斥)
 # ===========================================================================
+@libentry()
 @triton.jit(
     do_not_specialize=[
         "stride_mask_m",
@@ -1219,6 +1233,7 @@ def flex_attention_backward_dkdv_kernel_tasklist(
 # 写入语义: tl.store 覆盖写 DK/DV。被 split 的 kv_block 仅由 split 路径写 partial,
 #           direct 路径不写这些 kv_block (host 侧保证互斥), 故覆盖安全。
 # ===========================================================================
+@libentry()
 @triton.autotune(
     configs=[
         triton.Config({"BLOCK_N": 32}),
@@ -1497,6 +1512,47 @@ def _prepare_block_mask_attrs(block_mask, q, num_q_blocks, sparse_q_block_size, 
         "has_full_blocks": has_full_blocks,
     }
 
+def _get_mask_block_sizes(block_mask):
+    """从 BlockMask 提取稀疏分块大小 (Q, KV)。
+
+    BlockMask.BLOCK_SIZE 记录了掩码构建时使用的分块粒度, kernel 必须以该粒度
+    解释 kv_block / q_block 索引, 否则会导致 KV 位置计算错误。
+
+    Args:
+        block_mask: 由 create_block_mask_patched / BlockMask.from_kv_blocks 构建的掩码对象。
+
+    Returns:
+        (sparse_q_block_size, sparse_kv_block_size): 掩码的 Q / KV 分块大小。
+        当 block_mask 缺少 BLOCK_SIZE 属性时, 回退为 (TILE_BLOCK_SIZE, TILE_BLOCK_SIZE)。
+
+    Raises:
+        ValueError: 当分块大小不是 TILE_BLOCK_SIZE 的正整数倍时。
+    """
+    raw_bs = getattr(block_mask, "BLOCK_SIZE", None)
+    if raw_bs is None:
+        sparse_q_block_size = sparse_kv_block_size = TILE_BLOCK_SIZE
+    elif isinstance(raw_bs, int):
+        sparse_q_block_size = sparse_kv_block_size = raw_bs
+    else:
+        sparse_q_block_size, sparse_kv_block_size = raw_bs
+
+    if (
+        not isinstance(sparse_q_block_size, int)
+        or not isinstance(sparse_kv_block_size, int)
+        or sparse_q_block_size < TILE_BLOCK_SIZE
+        or sparse_kv_block_size < TILE_BLOCK_SIZE
+        or sparse_q_block_size % TILE_BLOCK_SIZE != 0
+        or sparse_kv_block_size % TILE_BLOCK_SIZE != 0
+    ):
+        raise ValueError(
+            "FlexAttention NPU kernels require Q and KV BlockMask block sizes "
+            f"to be integer multiples of {TILE_BLOCK_SIZE} and at least "
+            f"{TILE_BLOCK_SIZE}; received (Q, KV)=({sparse_q_block_size}, "
+            f"{sparse_kv_block_size}). Block sizes such as 32, 64, or "
+            "non-divisible values are unsupported by the current 128-tile kernels."
+        )
+
+    return sparse_q_block_size, sparse_kv_block_size
 
 def flex_attention_fwd_impl(
     q: torch.Tensor,
@@ -1515,10 +1571,10 @@ def flex_attention_fwd_impl(
 
     BLOCK_M = TILE_BLOCK_SIZE
     BLOCK_N = TILE_BLOCK_SIZE
-    SPARSE_Q_BLOCK_SIZE = BLOCK_M
-    SPARSE_KV_BLOCK_SIZE = BLOCK_N
+    SPARSE_Q_BLOCK_SIZE, SPARSE_KV_BLOCK_SIZE = _get_mask_block_sizes(block_mask)
 
-    num_q_blocks = (M + SPARSE_Q_BLOCK_SIZE - 1) // SPARSE_Q_BLOCK_SIZE
+    num_q_blocks = triton.cdiv(M, BLOCK_M)
+    num_sparse_q_blocks = triton.cdiv(M, SPARSE_Q_BLOCK_SIZE)
 
     output = torch.empty((Z, Hq, M, Dv), dtype=q.dtype, device=q.device)
     lse = torch.empty((Z, Hq, M), dtype=torch.float32, device=q.device)
@@ -1527,7 +1583,7 @@ def flex_attention_fwd_impl(
     k = k.contiguous()
     v = v.contiguous()
 
-    bm = _prepare_block_mask_attrs(block_mask, q, num_q_blocks, SPARSE_Q_BLOCK_SIZE, SPARSE_KV_BLOCK_SIZE)
+    bm = _prepare_block_mask_attrs(block_mask, q, num_sparse_q_blocks, SPARSE_Q_BLOCK_SIZE, SPARSE_KV_BLOCK_SIZE)
 
     num_tasks = num_q_blocks * Z * Hq
     grid, num_tasks = _persistent_launch_config(num_tasks)
@@ -1672,12 +1728,12 @@ def _build_task_list(
         w = w_per_kv_block[kv_block]
         if w == 0:
             continue
-        if w <= target:
+        if w <= target or w <= max(target_int, 1):
             # direct: 整块, K=1
             template_items.append((kv_block, 0, 1, 0, float(w)))
         else:
             # split: 拆 K 份
-            K = (w + target_int - 1) // target_int   # ceil(w/target)
+            K = triton.cdiv(w, max(target_int, 1))
             template_split_bases.append((kv_block, K))
             if K > max_sub:
                 max_sub = K
@@ -1804,20 +1860,23 @@ def flex_attention_bwd_impl(
     # Cast before multiplication so low-precision rounding does not enter delta.
     delta = (output.float() * grad_output.float()).sum(dim=-1).contiguous()
 
-    SPARSE_Q_BLOCK_SIZE = TILE_BLOCK_SIZE
-    SPARSE_KV_BLOCK_SIZE = TILE_BLOCK_SIZE
-    num_q_blocks = triton.cdiv(M, SPARSE_Q_BLOCK_SIZE)
+    BLOCK_M_DQ = TILE_BLOCK_SIZE
+    BLOCK_N_DQ = TILE_BLOCK_SIZE
 
-    bm = _prepare_block_mask_attrs(block_mask, q, num_q_blocks, SPARSE_Q_BLOCK_SIZE, SPARSE_KV_BLOCK_SIZE)
+    SPARSE_Q_BLOCK_SIZE, SPARSE_KV_BLOCK_SIZE = _get_mask_block_sizes(block_mask)
+    
+    num_q_blocks = triton.cdiv(M, BLOCK_M_DQ)
+    num_sparse_q_blocks = triton.cdiv(M, SPARSE_Q_BLOCK_SIZE)
+
+    bm = _prepare_block_mask_attrs(block_mask, q, num_sparse_q_blocks, SPARSE_Q_BLOCK_SIZE, SPARSE_KV_BLOCK_SIZE)
 
     dq = torch.empty_like(q)
     dk = torch.zeros(k.shape, dtype=torch.float32, device=k.device)
     dv = torch.zeros(v.shape, dtype=torch.float32, device=v.device)
 
-    BLOCK_M_DQ = TILE_BLOCK_SIZE
-    BLOCK_N_DQ = TILE_BLOCK_SIZE
     NUM_KV_SUB_BLOCKS_VAL = SPARSE_KV_BLOCK_SIZE // BLOCK_N_DQ
     grid_dq, num_tasks_dq = _persistent_launch_config(num_q_blocks * Z * Hq)
+    
     _flex_attention_dq_leaf([q, k, v, grad_output, lse, delta, bm['kv_num_blks'], bm['kv_idx'], bm['full_kv_num_blks'], bm['full_kv_idx'], bm['dense_mask'], bm['packed_partial_mask'], bm['partial_mask_offsets'], bm['partial_block_table']], [dq], [bm['dense_mask'].stride(2), bm['dense_mask'].stride(3), bm['packed_partial_mask'].stride(0), bm['packed_partial_mask'].stride(1), bm['packed_partial_mask'].stride(2), bm['partial_mask_offsets'].stride(2), bm['partial_block_table'].stride(0), bm['partial_block_table'].stride(1), q.stride(0), q.stride(1), q.stride(2), q.stride(3), k.stride(0), k.stride(1), k.stride(2), k.stride(3), v.stride(0), v.stride(1), v.stride(2), v.stride(3), grad_output.stride(0), grad_output.stride(1), grad_output.stride(2), grad_output.stride(3), lse.stride(0), lse.stride(1), lse.stride(2), delta.stride(0), delta.stride(1), delta.stride(2), dq.stride(0), dq.stride(1), dq.stride(2), dq.stride(3), bm['kv_idx'].stride(2), D, Dv, BLOCK_M_DQ, BLOCK_N_DQ, NUM_KV_SUB_BLOCKS_VAL, num_tasks_dq, num_q_blocks, Hq, SPARSE_Q_BLOCK_SIZE, SPARSE_KV_BLOCK_SIZE, M, N, GQA_SHARED_HEADS], [sm_scale], [bm['use_packed_partial_mask'], bm['has_full_blocks']], list(grid_dq))
 
     BLOCK_M_DKDV = TILE_BLOCK_SIZE
@@ -1953,6 +2012,7 @@ def flex_attention_bwd_impl(
             )
             _flex_attention_reduce_tasklist_leaf([dk_partial, dv_partial, split_bases_t], [dk, dv], [dk_partial.stride(0), dv_partial.stride(0), dk.stride(0), dk.stride(1), dk.stride(2), dk.stride(3), dv.stride(0), dv.stride(1), dv.stride(2), dv.stride(3), num_split_base, N, Hkv, SPARSE_KV_BLOCK_SIZE, D, Dv], [], [], [num_split_base, SPARSE_KV_BLOCK_SIZE])
 
+    dk.mul_(sm_scale)
     return dq.to(q.dtype), dk.to(k.dtype), dv.to(v.dtype)
 
 
@@ -2014,6 +2074,7 @@ def _get_num_vector_core():
 # ============================================================================
 # Kernel: create_mask_kernel
 # ============================================================================
+@libentry()
 @triton.jit
 def create_mask_kernel(
     OUT, stride_ob, stride_oh, stride_oq, stride_ok: tl.constexpr,
@@ -2192,6 +2253,7 @@ def _run_create_mask_stripe(problem, mask_type, q_start, q_height, kv_len_padded
 # ============================================================================
 # Kernel: block_classify_kernel
 # ============================================================================
+@libentry()
 @triton.jit(
     do_not_specialize=["stride_mq", "Q_NUM_BLOCKS", "KV_NUM_BLOCKS", "NUM_TASKS"]
 )
@@ -2262,6 +2324,7 @@ def _classify_stripe_from_hbm(stripe_buffer, q_height, kv_len, flags_buf, Q_BLOC
 # ============================================================================
 # Kernel: pack_partial_blocks_kernel
 # ============================================================================
+@libentry()
 @triton.jit(
     do_not_specialize=[
         "stride_mq", "stride_mk", "stride_offset_q",
@@ -2940,8 +3003,7 @@ def _flex_attention_dkdv_leaf(inputs: list[torch.Tensor], outputs: list[torch.Te
         limit_auto_multi_buffer_buffer='no-limit',
         hfusion_enable_multiple_consumer_fusion=True,
         limit_auto_multi_buffer_of_local_buffer='no-l0c',
-        intra_cache_num=2,
-        inter_cache_num=1
+        **_DKDV_CACHE_OPTIONS,
     )
 
 @_flex_attention_dkdv_leaf.register_fake
@@ -3034,8 +3096,7 @@ def _flex_attention_dkdv_tasklist_leaf(inputs: list[torch.Tensor], outputs: list
         limit_auto_multi_buffer_buffer='no-limit',
         hfusion_enable_multiple_consumer_fusion=True,
         limit_auto_multi_buffer_of_local_buffer='no-l0c',
-        intra_cache_num=2,
-        inter_cache_num=1
+        **_DKDV_CACHE_OPTIONS,
     )
 
 @_flex_attention_dkdv_tasklist_leaf.register_fake

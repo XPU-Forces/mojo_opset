@@ -8,11 +8,12 @@ from mojo_opset import functions
 from mojo_opset import functions as F
 from mojo_opset import preload
 from mojo_opset.functions._dispatch import resolve_implementation
+from tests._checks import assert_dual_close
 from tests._checks import assert_repeatable
+from tests._checks import check_dual_reference
 from tests._compile import compile_fullgraph
 
 from .._checks import assert_close
-from .._checks import clone_with_grad
 
 GROUP_LEADING_SHAPES = [((7, 128), (3, 128)), ((7, 2, 128), (3, 4, 128))]
 
@@ -62,34 +63,14 @@ RMS_NORM_CASES = [(shape, torch.float32) for shape in MOJO_RMS_SHAPES + M15_RMS_
 @pytest.mark.accuracy
 def test_rms_norm_accuracy(accuracy_backend, dtype, shape, weight_dtype):
     implementation, target, device = accuracy_backend
-    reference_inputs = (
-        torch.randn(shape, device=device, dtype=dtype, requires_grad=True),
+    x_f32 = torch.randn(shape, device=device, dtype=torch.float32)
+    if shape == (64, 8192):
+        x_f32 = x_f32 * 1.6 + 2.0
+    inputs = (
+        x_f32.to(dtype).requires_grad_(True),
         torch.randn(shape[-1], device=device, dtype=weight_dtype or dtype, requires_grad=True),
     )
-    actual_inputs = clone_with_grad(reference_inputs)
-    grad_output = (
-        torch.randn_like(reference_inputs[0])
-        if shape == (7, 513) or shape in M15_RMS_SHAPES
-        else torch.rand_like(reference_inputs[0])
-    )
-
-    values = reference_inputs[0].float()
-    expected = (reference_inputs[1] * (values * torch.rsqrt(values.pow(2).mean(dim=-1, keepdim=True) + 1e-6))).to(dtype)
-    actual = F.rms_norm(*actual_inputs, implementation=implementation)
-    expected_grads = torch.autograd.grad(expected, reference_inputs, grad_output)
-    actual_grads = torch.autograd.grad(actual, actual_inputs, grad_output)
-
-    m15 = shape in M15_RMS_SHAPES and dtype == torch.bfloat16
-    if shape in MOJO_RMS_SHAPES:
-        for index, (a, b) in enumerate(zip((actual, *actual_grads), (expected, *expected_grads))):
-            # Parameter gradients can be FP32 even when activations are BF16.
-            rtol, atol = (6e-3, 6e-3) if a.dtype == torch.float32 else (5e-2, 1e-1)
-            assert_close(a, b, rtol=rtol, atol=atol, name=f"output/grad[{index}]")
-        return
-    assert_close(actual, expected, dtype, **(dict(rtol=2e-2, atol=2e-2) if m15 else {}))
-    for index, (actual_grad, expected_grad) in enumerate(zip(actual_grads, expected_grads)):
-        tolerance = dict(rtol=2e-2, atol=5e-2 if index == 1 else 2e-2) if m15 else {}
-        assert_close(actual_grad, expected_grad, dtype, **tolerance)
+    check_dual_reference(F.rms_norm, inputs, implementation=implementation)
 
 
 @pytest.mark.accuracy
@@ -134,13 +115,9 @@ def test_normalization_infer_accuracy(accuracy_backend, op, shape, dtype, stride
     if op == "layer_norm_infer":
         inputs += (torch.randn(shape[-1], dtype=dtype, device=device) if has_bias else None,)
     fn = getattr(F, op)
-    actual = fn(*inputs, eps=1e-5, implementation=implementation)
-    expected = fn(*inputs, eps=1e-5, implementation="torch")
-    if shape_budget:
-        assert_norm_close(actual, expected, rms=op == "rms_norm_infer")
-    else:
-        assert_close(actual, expected, dtype)
+    check_dual_reference(partial(fn, eps=1e-5), inputs, implementation=implementation, backward=False)
     if strided:
+        actual = fn(*inputs, eps=1e-5, implementation=implementation)
         assert actual.is_contiguous()
 
 
@@ -175,12 +152,18 @@ def test_group_rms_norm_infer_accuracy(accuracy_backend, tokens, heads, dim, dty
         groups = [torch.randn(tokens, head, dim, device=device, dtype=dtype) for head in heads]
     weight = torch.randn(len(heads), dim, device=device, dtype=dtype) if affine else None
     actual = F.group_rms_norm_infer(groups, weight, eps=1e-5, implementation=implementation)
-    expected = F.group_rms_norm_infer(groups, weight, eps=1e-5, implementation="torch")
-    for output, ref in zip(actual, expected):
-        if shape_budget:
-            assert_norm_close(output, ref, rms=True)
-        else:
-            assert_close(output, ref, dtype)
+    baseline = F.group_rms_norm_infer(
+        [g.cpu() for g in groups], None if weight is None else weight.cpu(), eps=1e-5, implementation="torch"
+    )
+    g_dt = torch.float64 if dtype == torch.float32 else torch.float32
+    golden = F.group_rms_norm_infer(
+        [g.cpu().to(g_dt) for g in groups],
+        None if weight is None else weight.cpu().to(g_dt),
+        eps=1e-5,
+        implementation="torch",
+    )
+    assert_dual_close(actual, baseline, golden, dtype, allow_fp32_golden=(g_dt == torch.float32))
+    for output in actual:
         if packed and not shape_budget:
             assert output.is_contiguous()
 
@@ -201,9 +184,9 @@ def test_group_layout(accuracy_backend, shapes, dtype):
             F.group_rms_norm_infer(groups, weight, implementation=implementation)
         return
     actual = F.group_rms_norm_infer(groups, weight, implementation=implementation)
-    expected = F.group_rms_norm_infer(groups, weight, implementation="torch")
-    for output, ref in zip(actual, expected):
-        assert_norm_close(output, ref, rms=True)
+    baseline = F.group_rms_norm_infer([g.cpu() for g in groups], weight.cpu(), implementation="torch")
+    golden = F.group_rms_norm_infer([g.cpu().float() for g in groups], weight.cpu().float(), implementation="torch")
+    assert_dual_close(actual, baseline, golden, dtype, allow_fp32_golden=True)
 
 
 @pytest.mark.parametrize(
@@ -234,19 +217,70 @@ def test_residual_add_normalization_infer_accuracy(accuracy_backend, op, norm_po
         inputs += (torch.randn_like(weight),)
     originals = (x.clone(), residual.clone()) if strided else None
     fn = getattr(F, op)
+    check_dual_reference(
+        partial(fn, norm_pos=norm_pos, eps=1e-5), inputs, implementation=implementation, backward=False
+    )
     actual = fn(*inputs, norm_pos=norm_pos, eps=1e-5, implementation=implementation)
-    expected = fn(*inputs, norm_pos=norm_pos, eps=1e-5, implementation="torch")
-    for output, ref in zip(actual, expected):
-        if strided:
-            assert_close(output, ref, dtype)
-            assert output.is_contiguous()
-        else:
-            assert_norm_close(output, ref)
     if strided:
+        for output in actual:
+            assert output.is_contiguous()
         for tensor, original in zip((x, residual), originals):
             assert_close(tensor, original, rtol=0, atol=0)
     if strided and norm_pos == "post":
         assert actual[0] is actual[1]
+
+
+@pytest.mark.api("functions.residual_add_layer_norm_infer")
+@pytest.mark.accuracy
+@pytest.mark.parametrize("norm_pos", ["pre", "post"])
+@pytest.mark.parametrize("shape", [(1, 256), (128, 128), (256, 2048), (3, 2050)])
+def test_residual_add_layer_norm_infer_fp32_low_variance(accuracy_backend, norm_pos, shape):
+    implementation, _, device = accuracy_backend
+
+    rows, cols = shape
+    dtype = torch.float32
+    eps = 1e-5
+    delta = 2.0**-6
+    offsets = torch.tensor([-delta, delta], dtype=dtype, device=device).repeat(cols // 2)
+    x = (32.0 + offsets).repeat(rows, 1)
+    residual = torch.full_like(x, 32.0)
+    weight = x.new_ones(cols)
+    bias = x.new_zeros(cols)
+
+    # The residual sum alternates between 64 - delta and 64 + delta.
+    check_dual_reference(
+        partial(F.residual_add_layer_norm_infer, eps=eps, norm_pos=norm_pos),
+        (x, residual, weight, bias),
+        implementation=implementation,
+        backward=False,
+    )
+
+
+@pytest.mark.api("functions.residual_add_layer_norm_infer")
+@pytest.mark.accuracy
+@pytest.mark.parametrize("norm_pos", ["pre", "post"])
+@pytest.mark.parametrize("shape,sign", [((2, 256), 1), ((3, 513), -1), ((3, 2051), 1), ((5, 4099), -1)])
+def test_residual_add_layer_norm_infer_bf16_rounding(accuracy_backend, norm_pos, shape, sign):
+    implementation, _, device = accuracy_backend
+
+    rows, cols = shape
+    dtype = torch.bfloat16
+    eps = 1e-5
+    x_row = 1.0 + (torch.arange(cols) % 2) * 2.0**-7
+    x = (sign * x_row).to(device=device, dtype=dtype).repeat(rows, 1)
+    # This residual shifts the unrounded mean by a quarter ULP, but the BF16 sum rounds back to x.
+    residual = torch.full_like(x, sign * 2.0**-9)
+    weight = x.new_ones(cols)
+    bias = x.new_zeros(cols)
+
+    actual, second = F.residual_add_layer_norm_infer(
+        x, residual, weight, bias, eps=eps, norm_pos=norm_pos, implementation=implementation
+    )
+    expected, _ = F.residual_add_layer_norm_infer(
+        x, residual, weight, bias, eps=eps, norm_pos=norm_pos, implementation="torch"
+    )
+    assert_close(actual, expected, dtype)
+    assert_close(second, x if norm_pos == "pre" else actual, rtol=0, atol=0)
 
 
 @pytest.mark.api("functions.rms_norm")
@@ -338,3 +372,219 @@ def test_compiled_layout(accuracy_backend, op, backend):
             torch.testing.assert_close(grad, expected, rtol=2e-2, atol=2e-2)
     finally:
         torch._dynamo.reset()
+
+
+@pytest.mark.api("functions.layer_norm_infer", "functions.residual_add_layer_norm_infer")
+@pytest.mark.parametrize("shape", [(16, 1024), (16, 7338)], ids=["single_tile", "multi_tile"])
+@pytest.mark.parametrize(
+    "dtype,mean_val,std_val",
+    [
+        (torch.float32, 256.0, 0.1),
+        (torch.float16, 256.0, 0.5),
+        (torch.bfloat16, 128.0, 2.0),
+    ],
+)
+@pytest.mark.accuracy
+def test_layer_norm_large_mean_low_variance(accuracy_backend, shape, dtype, mean_val, std_val):
+    implementation, _, device = accuracy_backend
+    torch.manual_seed(2026)
+    x = (torch.randn(shape, device=device, dtype=torch.float32) * std_val + mean_val).to(dtype)
+    weight = torch.randn(shape[-1], device=device, dtype=dtype)
+    bias = torch.randn(shape[-1], device=device, dtype=dtype)
+    check_dual_reference(
+        partial(F.layer_norm_infer, eps=1e-5), (x, weight, bias), implementation=implementation, backward=False
+    )
+
+    x_half = (torch.randn(shape, device=device, dtype=torch.float32) * (std_val * 0.7) + mean_val * 0.5).to(dtype)
+    r_half = (torch.randn(shape, device=device, dtype=torch.float32) * (std_val * 0.7) + mean_val * 0.5).to(dtype)
+    for norm_pos in ("pre", "post"):
+        check_dual_reference(
+            partial(F.residual_add_layer_norm_infer, norm_pos=norm_pos, eps=1e-5),
+            (x_half, r_half, weight, bias),
+            implementation=implementation,
+            backward=False,
+        )
+
+
+@pytest.mark.parametrize(
+    "op",
+    [
+        pytest.param(op, marks=pytest.mark.api("functions." + op))
+        for op in ("residual_add_layer_norm_infer", "residual_add_rms_norm_infer")
+    ],
+)
+@pytest.mark.parametrize("norm_pos", ["pre", "post"])
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.accuracy
+def test_residual_add_normalization_magnitude_disparity(accuracy_backend, op, norm_pos, dtype):
+    implementation, _, device = accuracy_backend
+    torch.manual_seed(2027)
+    shape = (16, 1024)
+    x = (torch.randn(shape, device=device, dtype=torch.float32) * 2.0 + 16.0).to(dtype)
+    residual = (torch.randn(shape, device=device, dtype=torch.float32) * 0.08 + 0.15).to(dtype)
+    weight = torch.randn(shape[-1], device=device, dtype=dtype)
+    inputs = (x, residual, weight)
+    if op == "residual_add_layer_norm_infer":
+        inputs += (torch.randn(shape[-1], device=device, dtype=dtype),)
+    check_dual_reference(
+        partial(getattr(F, op), norm_pos=norm_pos, eps=1e-5),
+        inputs,
+        implementation=implementation,
+        backward=False,
+    )
+
+
+@pytest.mark.api("functions.rms_norm")
+@pytest.mark.accuracy
+@pytest.mark.parametrize("shape", [(128, 256), (32, 4, 256), (513, 128), (64, 3072)])
+@pytest.mark.parametrize("x_dtype", [torch.bfloat16, torch.float32])
+@pytest.mark.parametrize("weight_bf16", [False, True])
+def test_rms_norm_weight_bf16_contract(accuracy_backend, operator_test, shape, x_dtype, weight_bf16):
+    """Verify weight_bf16 contract: forward and dx round FP32 weight to BF16, while dw stays FP32."""
+    implementation, target, device = accuracy_backend
+    selected = operator_test["rms_norm"]
+    if selected != "torch" and not (selected == "triton" and target.startswith("npu.a5")):
+        pytest.skip("rms_norm weight_bf16 targets A5 Triton and Torch")
+    torch.manual_seed(202612)
+    x = torch.randn(shape, device=device, dtype=x_dtype, requires_grad=True)
+    # Construct FP32 weight with sub-BF16 mantissa bits so weight_bf16=True is observably distinct
+    weight = (torch.ones(shape[-1], device=device, dtype=torch.float32) + 2.0**-9 * 3.0).requires_grad_(True)
+    check_dual_reference(
+        partial(F.rms_norm, eps=1e-6, weight_bf16=weight_bf16),
+        (x, weight),
+        implementation=implementation,
+    )
+    if weight_bf16:
+        y = F.rms_norm(x, weight, eps=1e-6, weight_bf16=True, implementation=implementation)
+        dy = torch.randn_like(y)
+        dx, dw = torch.autograd.grad(y, (x, weight), dy)
+        assert dw.dtype == torch.float32
+        # Compare explicitly against BF16-rounded weight for y/dx, unrounded FP32 accumulation for dw
+        x_ref = x.detach().float()
+        rstd = torch.rsqrt(x_ref.pow(2).mean(dim=-1, keepdim=True) + 1e-6)
+        w_eff = weight.detach().bfloat16().float()
+        x_hat = x_ref * rstd
+        dy_f = dy.float()
+        dw_expected = (dy_f * x_hat).reshape(-1, shape[-1]).sum(dim=0)
+        assert_close(dw, dw_expected, torch.float32, name="dw_fp32_acc")
+
+
+@pytest.mark.api("functions.rms_norm_infer")
+@pytest.mark.accuracy
+@pytest.mark.parametrize("shape", [(128, 256), (17, 4, 128), (64, 3072)])
+@pytest.mark.parametrize("x_dtype", [torch.bfloat16, torch.float32])
+def test_rms_norm_infer_weight_bf16(accuracy_backend, operator_test, shape, x_dtype):
+    implementation, target, device = accuracy_backend
+    selected = operator_test["rms_norm_infer"]
+    if selected != "torch" and not (selected == "triton" and target.startswith("npu.a5")):
+        pytest.skip("rms_norm_infer weight_bf16 targets A5 Triton and Torch")
+    torch.manual_seed(202613)
+    x = torch.randn(shape, device=device, dtype=x_dtype)
+    weight = torch.ones(shape[-1], device=device, dtype=torch.float32) + 2.0**-9 * 5.0
+    check_dual_reference(
+        partial(F.rms_norm_infer, eps=1e-6, weight_bf16=True),
+        (x, weight),
+        implementation=implementation,
+        backward=False,
+    )
+
+
+@pytest.mark.api("functions.residual_add_rms_norm_infer")
+@pytest.mark.accuracy
+@pytest.mark.parametrize("shape", [(128, 256), (1, 64, 2, 3072)])
+def test_residual_add_rms_norm_infer_mixed_precision(accuracy_backend, operator_test, shape):
+    implementation, target, device = accuracy_backend
+    selected = operator_test["residual_add_rms_norm_infer"]
+    if selected != "torch" and not (selected == "triton" and target.startswith("npu.a5")):
+        pytest.skip("A5 Triton / Torch mixed-precision infer extension")
+    torch.manual_seed(99)
+    x = torch.randn(shape, device=device, dtype=torch.bfloat16)
+    res = torch.randn(shape, device=device, dtype=torch.float32)
+    w = torch.ones(shape[-1], device=device, dtype=torch.float32) + 2.0**-9 * 5.0
+
+    y_act, s_act = F.residual_add_rms_norm_infer(
+        x, res, w, eps=1e-6, weight_bf16=True, out_dtype=torch.bfloat16, implementation=implementation
+    )
+    y_base, s_base = F.residual_add_rms_norm_infer(
+        x.cpu(), res.cpu(), w.cpu(), eps=1e-6, weight_bf16=True, out_dtype=torch.bfloat16, implementation="torch"
+    )
+    y_gold, s_gold = F.residual_add_rms_norm_infer(
+        x.cpu().double(),
+        res.cpu().double(),
+        w.cpu().double(),
+        eps=1e-6,
+        weight_bf16=False,
+        out_dtype=None,
+        implementation="torch",
+    )
+    assert_dual_close(y_act, y_base, y_gold, torch.bfloat16, name="infer_y")
+    assert_dual_close(s_act, s_base, s_gold, torch.float32, name="infer_s")
+
+
+@pytest.mark.api("functions.rms_norm")
+@pytest.mark.accuracy
+def test_rms_norm_outer_strided_and_fma_nr(accuracy_backend, monkeypatch):
+    implementation, _, device = accuracy_backend
+    torch.manual_seed(40)
+    # Non-contiguous outer-strided Q slice from fused QKV: (1, 129, 52, 256) -> (1, 129, 36, 256).
+    qkv = torch.randn((1, 129, 52, 256), dtype=torch.bfloat16, device=device)
+    q_ref = qkv[:, :, :36, :].detach().clone().requires_grad_(True)
+    w_ref = torch.randn((256,), dtype=torch.bfloat16, device=device, requires_grad=True)
+
+    q_leaf = qkv.detach().clone().requires_grad_(True)
+    q_view = q_leaf[:, :, :36, :]
+    assert not q_view.is_contiguous()
+    w_impl = w_ref.detach().clone().requires_grad_(True)
+
+    y_ref = F.rms_norm(q_ref, w_ref, 1e-6, implementation="torch")
+    y_impl = F.rms_norm(q_view, w_impl, 1e-6, implementation=implementation)
+    assert (y_ref.float() - y_impl.float()).abs().max().item() <= 2e-2
+
+    dy = torch.randn_like(y_ref)
+    y_ref.backward(dy)
+    y_impl.backward(dy)
+    assert (q_ref.grad.float() - q_leaf.grad[:, :, :36, :].float()).abs().max().item() <= 5e-2
+    assert (w_ref.grad.float() - w_impl.grad.float()).abs().max().item() <= 2e-1
+
+    monkeypatch.setenv("MOJO_RMSNORM_FMA_NR", "1")
+    y_nr = F.rms_norm(qkv[:, :, :36, :].detach(), w_ref.detach(), 1e-6, implementation=implementation)
+    assert (y_ref.detach().float() - y_nr.float()).abs().max().item() <= 2e-2
+
+
+@pytest.mark.api("functions.rms_norm")
+@pytest.mark.parametrize(
+    "parent_shape,start,end,dtype",
+    [
+        ((1, 64, 38, 256), 2, 38, torch.bfloat16),
+        ((2, 32, 3, 2048), 1, 2, torch.bfloat16),
+        ((1, 32, 2, 3072), 0, 1, torch.bfloat16),
+        ((1, 16, 2, 4096), 1, 2, torch.float32),
+    ],
+)
+@pytest.mark.accuracy
+def test_rms_norm_outer_strided_grad_and_wide_d(accuracy_backend, parent_shape, start, end, dtype):
+    implementation, _, device = accuracy_backend
+    torch.manual_seed(42)
+    packed_x = torch.randn(parent_shape, dtype=dtype, device=device)
+    packed_dy = torch.randn(parent_shape, dtype=dtype, device=device)
+    w_init = torch.randn(parent_shape[-1], dtype=torch.float32, device=device)
+
+    x_ref = packed_x[:, :, start:end, :].contiguous().detach().requires_grad_(True)
+    w_ref = w_init.detach().clone().requires_grad_(True)
+    y_ref = F.rms_norm(x_ref, w_ref, 1e-6, implementation="torch")
+    y_ref.backward(packed_dy[:, :, start:end, :].contiguous())
+
+    # Keep both x and grad_output non-contiguous outer-strided views.
+    x_dut = packed_x[:, :, start:end, :].detach().requires_grad_(True)
+    w_dut = w_init.detach().clone().requires_grad_(True)
+    assert not x_dut.is_contiguous()
+    dy_strided = packed_dy[:, :, start:end, :]
+    assert not dy_strided.is_contiguous()
+    y_dut = F.rms_norm(x_dut, w_dut, 1e-6, implementation=implementation)
+    y_dut.backward(dy_strided)
+
+    atol = 2e-2 if dtype == torch.bfloat16 else 1e-4
+    rtol = 2e-2 if dtype == torch.bfloat16 else 1e-4
+    torch.testing.assert_close(y_dut, y_ref, atol=atol, rtol=rtol)
+    torch.testing.assert_close(x_dut.grad, x_ref.grad, atol=atol, rtol=rtol)
+    torch.testing.assert_close(w_dut.grad, w_ref.grad, atol=5e-2 if dtype == torch.bfloat16 else 1e-3, rtol=rtol)

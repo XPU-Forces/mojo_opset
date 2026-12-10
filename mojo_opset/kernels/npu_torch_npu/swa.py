@@ -51,16 +51,29 @@ def _bwd(q, k, v, do, out, mx, sm, mode, window, scale):
 
 
 def _merge(a, b):
-    key = (a[0].device, a[0].shape[0])
-    if key not in _CU:
-        _CU[key] = torch.tensor([0, a[0].shape[0]], device=a[0].device, dtype=torch.int64)
-    return torch_npu.npu_ring_attention_update(
-        *a,
-        *b,
-        actual_seq_qlen=_CU[key],
-        input_layout="TND",
-        input_softmax_layout="TND",
+    if hasattr(torch_npu, "npu_ring_attention_update"):
+        key = (a[0].device, a[0].shape[0])
+        if key not in _CU:
+            _CU[key] = torch.tensor([0, a[0].shape[0]], device=a[0].device, dtype=torch.int64)
+        return torch_npu.npu_ring_attention_update(
+            *a,
+            *b,
+            actual_seq_qlen=_CU[key],
+            input_layout="TND",
+            input_softmax_layout="TND",
+        )
+    out_a, mx_a, sm_a = a
+    out_b, mx_b, sm_b = b
+    shape = out_a.shape
+    lse_a = (mx_a[..., 0] + sm_a[..., 0].log()).reshape(-1)
+    lse_b = (mx_b[..., 0] + sm_b[..., 0].log()).reshape(-1)
+    out, lse = torch_npu.npu_attention_update(
+        [lse_a, lse_b],
+        [out_a.float().reshape(-1, shape[-1]), out_b.float().reshape(-1, shape[-1])],
+        1,
     )
+    mx = lse.view(shape[0], shape[1], 1).expand(-1, -1, mx_a.shape[-1]).contiguous()
+    return out.to(out_a.dtype).view(shape), mx, torch.ones_like(mx)
 
 
 def _bounds(cuq, cuk, qtotal, ktotal):
@@ -183,14 +196,42 @@ def _backward_fake(do, q, k, v, out, lse, cuq, cuk, window, global_size, scale):
 
 
 def swa_fwd(
-    q, k, v, cuq, cuk, is_causal, local_window_size, global_window_size, softmax_scale, gqa_interleave, output_f32
+    q,
+    k,
+    v,
+    cuq,
+    cuk,
+    is_causal,
+    local_window_size,
+    global_window_size,
+    softmax_scale,
+    gqa_interleave,
+    output_f32,
+    return_lse=False,
 ):
+    if return_lse:
+        raise NotImplementedError("torch_npu SWA does not support return_lse=True because backward dlse is unsupported")
     _validate(q, k, v, is_causal, local_window_size, global_window_size, gqa_interleave, output_f32)
     return _forward(q, k, v, cuq, cuk, local_window_size, global_window_size, softmax_scale)
 
 
 def swa_bwd(
-    do, q, k, v, out, lse, cuq, cuk, is_causal, local_window_size, global_window_size, softmax_scale, gqa_interleave
+    do,
+    q,
+    k,
+    v,
+    out,
+    lse,
+    cuq,
+    cuk,
+    is_causal,
+    local_window_size,
+    global_window_size,
+    softmax_scale,
+    gqa_interleave,
+    dlse=None,
 ):
+    if dlse is not None:
+        raise NotImplementedError("torch_npu SWA backward does not support dlse")
     _validate(q, k, v, is_causal, local_window_size, global_window_size, gqa_interleave)
     return _backward(do, q, k, v, out, lse, cuq, cuk, local_window_size, global_window_size, softmax_scale)

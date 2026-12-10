@@ -4,7 +4,7 @@
 #include "kernel/task_scheduler.h"
 #include "kernel/vector_compute.h"
 
-namespace SWA_v5::Backward {
+namespace SWA_v5::SWA_BWD_NS {
 
 struct AivStageTask {
     TaskInfo task;
@@ -657,9 +657,10 @@ public:
             mte2_to_vec_event_);
     }
 
+    template<bool HAS_SOFTCAP = false>
     __aicore__ inline void run_v2_v3_v4(
         const AivStageTask& stage, uint32_t window_left, uint32_t window_right,
-        uint32_t global_window_size, float scale) {
+        uint32_t global_window_size, float scale, float softcap = 0.0F) {
         const uint32_t slot = stage.mm_slot;
         const uint32_t score_slot = stage.p_ds_slot;
         const float grad_scale = direct_scaled_dq_ ? scale : 1.0F;
@@ -689,9 +690,9 @@ public:
         const bool tile_needs_mask = global_only || active_rows < BWD_LOCAL_ROWS ||
             last_k >= stage.task.kv_len || !full_local_tile;
         if (!tile_needs_mask) {
-            VectorCompute::make_p_ds_full_tile_and_stage_nz(
+            VectorCompute::make_p_ds_full_tile_and_stage_nz<HAS_SOFTCAP>(
                 rt.c1_ub(slot), rt.c2_ub(slot), rt.lse_ub(), rt.d_ub(),
-                rt.ds_stage_ub(), rt.score_stage_ub(), scale, grad_scale);
+                rt.ds_stage_ub(), rt.score_stage_ub(), scale, grad_scale, softcap);
             AscendC::PipeBarrier<PIPE_V>();
             copy_stages_to_a1(
                 rt.p_a1_for_aiv(score_slot), rt.ds_stage_ub(),
@@ -705,30 +706,30 @@ public:
 
         if (global_only) {
             VectorCompute::make_p_ds_masked_tile_and_stage_nz<
-                (SWA_BWD_ENTRY_IS_CAUSAL != 0), true, true>(
+                (SWA_BWD_ENTRY_IS_CAUSAL != 0), true, true, true, true, true, HAS_SOFTCAP>(
                 rt.c1_ub(slot), rt.c2_ub(slot), rt.lse_ub(), rt.d_ub(),
                 rt.ds_stage_ub(), rt.score_stage_ub(), q0_abs, k0, active_rows,
-                stage.task.kv_len, window_left, window_right, global_window_size, scale, grad_scale);
+                stage.task.kv_len, window_left, window_right, global_window_size, scale, grad_scale, softcap);
         } else if (active_rows == BWD_LOCAL_ROWS && last_k < stage.task.kv_len &&
             needs_left_mask && !needs_right_mask) {
             VectorCompute::make_p_ds_masked_tile_and_stage_nz<
-                (SWA_BWD_ENTRY_IS_CAUSAL != 0), true, false, true, false, false>(
+                (SWA_BWD_ENTRY_IS_CAUSAL != 0), true, false, true, false, false, HAS_SOFTCAP>(
                 rt.c1_ub(slot), rt.c2_ub(slot), rt.lse_ub(), rt.d_ub(),
                 rt.ds_stage_ub(), rt.score_stage_ub(), q0_abs, k0, active_rows,
-                stage.task.kv_len, window_left, window_right, 0U, scale, grad_scale);
+                stage.task.kv_len, window_left, window_right, 0U, scale, grad_scale, softcap);
         } else if (active_rows == BWD_LOCAL_ROWS && last_k < stage.task.kv_len &&
             !needs_left_mask && needs_right_mask) {
             VectorCompute::make_p_ds_masked_tile_and_stage_nz<
-                (SWA_BWD_ENTRY_IS_CAUSAL != 0), true, false, false, true, false>(
+                (SWA_BWD_ENTRY_IS_CAUSAL != 0), true, false, false, true, false, HAS_SOFTCAP>(
                 rt.c1_ub(slot), rt.c2_ub(slot), rt.lse_ub(), rt.d_ub(),
                 rt.ds_stage_ub(), rt.score_stage_ub(), q0_abs, k0, active_rows,
-                stage.task.kv_len, window_left, window_right, 0U, scale, grad_scale);
+                stage.task.kv_len, window_left, window_right, 0U, scale, grad_scale, softcap);
         } else {
             VectorCompute::make_p_ds_masked_tile_and_stage_nz<
-                (SWA_BWD_ENTRY_IS_CAUSAL != 0), true>(
+                (SWA_BWD_ENTRY_IS_CAUSAL != 0), true, false, true, true, true, HAS_SOFTCAP>(
                 rt.c1_ub(slot), rt.c2_ub(slot), rt.lse_ub(), rt.d_ub(),
                 rt.ds_stage_ub(), rt.score_stage_ub(), q0_abs, k0, active_rows,
-                stage.task.kv_len, window_left, window_right, 0U, scale, grad_scale);
+                stage.task.kv_len, window_left, window_right, 0U, scale, grad_scale, softcap);
         }
         AscendC::PipeBarrier<PIPE_V>();
         copy_stages_to_a1(
@@ -881,4 +882,4 @@ private:
     bool direct_scaled_dq_ = false;
 };
 
-}  // namespace SWA_v5::Backward
+}  // namespace SWA_v5::SWA_BWD_NS

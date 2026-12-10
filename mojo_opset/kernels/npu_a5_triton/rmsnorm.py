@@ -1,3 +1,5 @@
+import os
+from typing import Optional
 from typing import Tuple
 
 import torch
@@ -12,6 +14,50 @@ from mojo_opset.kernels._triton_utils import ceil_div
 from mojo_opset.kernels._triton_utils import torch_to_triton_dtype
 COL_BLOCKING_THRESHOLD = 10240
 COL_BLOCKING_BWD_THRESHOLD = 2048
+_STRIDED_MAX_D = 4096
+
+
+def _use_rmsnorm_fma_nr() -> bool:
+    return os.environ.get("MOJO_RMSNORM_FMA_NR", "0") == "1"
+
+
+def _extract_outer_strided_thd(x: torch.Tensor) -> Optional[Tuple[int, int, int, int, int]]:
+    """Detect outer-strided views reducible to (T, H, D) with contiguous (H, D) inner slices.
+
+    Covers fused QKV slices such as (B, T, H, D) where stride(-1) == 1,
+    stride(-2) == D, and only a single outer batch/token axis carries a non-contiguous stride.
+    """
+    if x.is_contiguous() or x.ndim < 2:
+        return None
+    D = x.shape[-1]
+    if D <= 0 or D > _STRIDED_MAX_D or x.stride(-1) != 1:
+        return None
+    if x.ndim == 2:
+        T = x.shape[0]
+        return (T, 1, D, x.stride(0), D)
+    H = x.shape[-2]
+    if H <= 0 or x.stride(-2) != D:
+        return None
+    if x.ndim == 3:
+        return (x.shape[0], H, D, x.stride(0), x.stride(1))
+    outer_shape = x.shape[:-2]
+    outer_strides = x.stride()[:-2]
+    non_unit = [(s, st) for s, st in zip(outer_shape, outer_strides) if s > 1]
+    if len(non_unit) == 0:
+        return (1, H, D, H * D, D)
+    if len(non_unit) == 1:
+        T, st_t = non_unit[0]
+        return (T, H, D, st_t, D)
+    # Multiple outer dims > 1: check whether they form a single contiguous outer axis.
+    T = non_unit[-1][0]
+    base_st = non_unit[-1][1]
+    expected_st = base_st * T
+    for s, st in reversed(non_unit[:-1]):
+        if st != expected_st:
+            return None
+        T *= s
+        expected_st *= s
+    return (T, H, D, base_st, D)
 
 _CASTING_MODE_NONE: tl.constexpr = tl.constexpr(-1)
 _CASTING_MODE_LLAMA: tl.constexpr = tl.constexpr(0)
@@ -58,7 +104,7 @@ def rms_norm_bwd_heuristics(args):
         triton.Config({"BLOCK_SIZE_N": 6144}),
         triton.Config({"BLOCK_SIZE_N": 10240}),  
     ],
-    key=["n_rows", "n_cols"],
+    key=["n_rows", "n_cols", "WEIGHT_BF16", "USE_FMA_NR"],
 )
 @triton.heuristics({"BLOCK_SIZE_M": rms_norm_fwd_heuristics})
 @triton.jit
@@ -73,6 +119,8 @@ def _rmsnorm_infer_kernel(
     eps,
     BLOCK_SIZE_M: tl.constexpr,
     BLOCK_SIZE_N: tl.constexpr,
+    WEIGHT_BF16: tl.constexpr = False,
+    USE_FMA_NR: tl.constexpr = False,
 ):
     pid = tl.program_id(axis=0)
     grid_size = tl.num_programs(axis=0)
@@ -100,7 +148,10 @@ def _rmsnorm_infer_kernel(
         ss_acc = tl.where(row_mask, ss_acc, 0)
 
         mean_square = ss_acc / n_cols
-        rrms = tl.rsqrt(mean_square + eps)
+        _v = mean_square + eps
+        rrms = tl.rsqrt(_v)
+        if USE_FMA_NR:
+            rrms = rrms * tl.fma(-0.5 * _v, rrms * rrms, 1.5)
 
         rrms = tl.where(row_mask, rrms, 0.0)
 
@@ -116,6 +167,8 @@ def _rmsnorm_infer_kernel(
             w = tl.load(w_ptrs, mask=col_mask, other=0.0)
 
             x_f32 = x.to(tl.float32)
+            if WEIGHT_BF16:
+                w = w.to(tl.bfloat16)
             w_f32 = w.to(tl.float32)
 
             x_normalized = x_f32 * rrms[:, None]
@@ -144,7 +197,7 @@ def _prune_oversized_tiles(configs, nargs, **kwargs):
         for MF in [True, False]
         for EF in [True, False]
     ],
-    key=["n_rows", "n_cols", "X_ptr.dtype"],
+    key=["n_rows", "n_cols", "X_ptr.dtype", "WEIGHT_BF16", "USE_FMA_NR"],
     prune_configs_by={"early_config_prune": _prune_oversized_tiles},
 )
 @triton.jit
@@ -159,6 +212,8 @@ def _rmsnorm_infer_kernel_single(
     eps,
     BLOCK_SIZE_M: tl.constexpr,
     BLOCK_SIZE_N: tl.constexpr,
+    WEIGHT_BF16: tl.constexpr = False,
+    USE_FMA_NR: tl.constexpr = False,
 ):
     pid = tl.program_id(axis=0)
     grid_size = tl.num_programs(axis=0)
@@ -170,6 +225,8 @@ def _rmsnorm_infer_kernel_single(
     
     w_ptrs = W_ptr + col_offsets
     w = tl.load(w_ptrs, mask=col_mask, other=0.0)
+    if WEIGHT_BF16:
+        w = w.to(tl.bfloat16)
     w_f32 = w.to(tl.float32)
 
 
@@ -188,7 +245,10 @@ def _rmsnorm_infer_kernel_single(
         ss_acc = tl.where(row_mask, ss_acc, 0)
 
         mean_square = ss_acc / n_cols
-        rrms = tl.rsqrt(mean_square + eps)
+        _v = mean_square + eps
+        rrms = tl.rsqrt(_v)
+        if USE_FMA_NR:
+            rrms = rrms * tl.fma(-0.5 * _v, rrms * rrms, 1.5)
 
         rrms = tl.where(row_mask, rrms, 0.0)
 
@@ -209,12 +269,14 @@ def rmsnorm_infer_impl(
     x: torch.Tensor,
     w: torch.Tensor,
     eps: float,
+    weight_bf16: bool = False,
 ) -> torch.Tensor:
     assert x.size(-1) == w.size(-1)
     shape = x.shape
     dim = shape[-1]
     X_2d = x.reshape(-1, dim)
     n_rows, n_cols = X_2d.shape
+    use_w_bf16 = bool(weight_bf16 and w.dtype != torch.bfloat16)
 
     y = torch.empty_like(X_2d)
 
@@ -230,6 +292,7 @@ def rmsnorm_infer_impl(
 
     grid = (num_programs,)
 
+    use_fma_nr = _use_rmsnorm_fma_nr()
     if BLOCK_SIZE_N < n_cols:
         _rmsnorm_infer_kernel[grid](
             x,
@@ -240,6 +303,8 @@ def rmsnorm_infer_impl(
             n_rows=n_rows,
             n_cols=n_cols,
             eps=eps,
+            WEIGHT_BF16=use_w_bf16,
+            USE_FMA_NR=use_fma_nr,
         )
     else:
         _rmsnorm_infer_kernel_single[grid](
@@ -252,6 +317,8 @@ def rmsnorm_infer_impl(
             n_cols=n_cols,
             eps=eps,
             BLOCK_SIZE_N=n_cols,
+            WEIGHT_BF16=use_w_bf16,
+            USE_FMA_NR=use_fma_nr,
         )
 
     return y.reshape(*shape)
@@ -275,6 +342,8 @@ def _rmsnorm_fwd_kernel(
     casting_mode_int: tl.constexpr,
     BLOCK_SIZE_N: tl.constexpr,
     BLOCK_SIZE_M: tl.constexpr,
+    WEIGHT_BF16: tl.constexpr = False,
+    USE_FMA_NR: tl.constexpr = False,
 ):
     pid = tl.program_id(axis=0)
     grid_size = tl.num_programs(axis=0)
@@ -299,7 +368,10 @@ def _rmsnorm_fwd_kernel(
             var_acc += tl.sum(X_chunk * X_chunk, axis=1)
 
         var = var_acc / n_cols
-        rstd_vec = tl.rsqrt(var + eps)
+        _v = var + eps
+        rstd_vec = tl.rsqrt(_v)
+        if USE_FMA_NR:
+            rstd_vec = rstd_vec * tl.fma(-0.5 * _v, rstd_vec * rstd_vec, 1.5)
         tl.store(RSTD_ptr + rows_off * RSTD_row_stride, rstd_vec, mask=rows_mask)
 
         Y_ptr_row_block = Y_ptr + rows_off[:, None] * Y_row_stride
@@ -310,6 +382,8 @@ def _rmsnorm_fwd_kernel(
 
             X_chunk = tl.load(X_ptr_row_block + cols_off[None, :], mask=block_mask, other=0.0)
             W_chunk = tl.load(W_ptr + cols_off, mask=cols_mask, other=0.0)
+            if WEIGHT_BF16:
+                W_chunk = W_chunk.to(tl.bfloat16)
 
             if casting_mode_int == _CASTING_MODE_GEMMA:
                 X_chunk = X_chunk.to(tl.float32)
@@ -351,6 +425,7 @@ def _rmsnorm_bwd_kernel(
     X_dtype: tl.constexpr,
     BLOCK_SIZE_N: tl.constexpr,
     BLOCK_SIZE_M: tl.constexpr,
+    WEIGHT_BF16: tl.constexpr = False,
 ):
     pid = tl.program_id(axis=0)
     grid_size = tl.num_programs(axis=0)
@@ -362,6 +437,8 @@ def _rmsnorm_bwd_kernel(
     cols_off = tl.arange(0, BLOCK_SIZE_N)
     cols_mask = cols_off < n_cols
     W_row = tl.load(W_ptr + cols_off, mask=cols_mask, other=0.0)
+    if WEIGHT_BF16:
+        W_row = W_row.to(tl.bfloat16)
     W_row_offset = W_row + offset
 
     for row_task_id in range(pid, num_row_tasks, grid_size):
@@ -426,6 +503,7 @@ def _rmsnorm_bwd_large_cols_kernel(
     X_dtype: tl.constexpr,
     BLOCK_SIZE_N: tl.constexpr,
     BLOCK_SIZE_M: tl.constexpr,
+    WEIGHT_BF16: tl.constexpr = False,
 ):
     pid = tl.program_id(axis=0)
     grid_size = tl.num_programs(axis=0)
@@ -452,6 +530,8 @@ def _rmsnorm_bwd_large_cols_kernel(
                 X_ptr + rows_off[:, None] * X_row_stride + cols_off[None, :], mask=block_mask, other=0.0
             ).to(tl.float32)
             W_chunk = tl.load(W_ptr + cols_off, mask=cols_mask, other=0.0)
+            if WEIGHT_BF16:
+                W_chunk = W_chunk.to(tl.bfloat16)
 
             W_chunk_offset = W_chunk + offset
             if casting_mode_int == _CASTING_MODE_GEMMA:
@@ -474,6 +554,8 @@ def _rmsnorm_bwd_large_cols_kernel(
             )
             X_chunk = tl.load(X_ptr + rows_off[:, None] * X_row_stride + cols_off[None, :], mask=block_mask, other=0.0)
             W_chunk = tl.load(W_ptr + cols_off, mask=cols_mask, other=0.0)
+            if WEIGHT_BF16:
+                W_chunk = W_chunk.to(tl.bfloat16)
 
             W_chunk_offset = W_chunk + offset
             X_chunk_f32 = X_chunk.to(tl.float32)
@@ -527,18 +609,213 @@ def _rmsnorm_reduce_dw_kernel(
     tl.store(dW_ptr + cols, tl.sum(values, axis=0), mask=cols < n_cols)
 
 
+@libentry()
+@triton.jit(do_not_specialize=["T", "H", "D", "stride_xt", "stride_xh"])
+def _strided_rmsnorm_fwd_kernel(
+    Y_ptr,
+    X_ptr,
+    W_ptr,
+    RSTD_ptr,
+    T,
+    H,
+    D,
+    stride_xt,
+    stride_xh,
+    eps,
+    BLOCK_D: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    STORE_RSTD: tl.constexpr = True,
+    WEIGHT_BF16: tl.constexpr = False,
+    USE_FMA_NR: tl.constexpr = False,
+):
+    pid = tl.program_id(0).to(tl.int64)
+    num_progs = tl.num_programs(0).to(tl.int64)
+    t_i64 = T.to(tl.int64)
+    h_i64 = H.to(tl.int64)
+    d_i64 = D.to(tl.int64)
+    sxt = stride_xt.to(tl.int64)
+    sxh = stride_xh.to(tl.int64)
+
+    cols = tl.arange(0, BLOCK_D).to(tl.int64)
+    col_mask = cols < d_i64
+    w = tl.load(W_ptr + cols, mask=col_mask, other=0.0)
+    if WEIGHT_BF16:
+        w = w.to(tl.bfloat16)
+    w_f32 = w.to(tl.float32)
+
+    for t in range(pid, t_i64, num_progs):
+        x_base = X_ptr + t * sxt
+        y_base = Y_ptr + t * h_i64 * d_i64
+        r_base = RSTD_ptr + t * h_i64
+        for h0 in range(0, H, BLOCK_M):
+            h_off = h0 + tl.arange(0, BLOCK_M).to(tl.int64)
+            h_mask = h_off < h_i64
+            mask = h_mask[:, None] & col_mask[None, :]
+
+            x_f32 = tl.load(x_base + h_off[:, None] * sxh + cols[None, :], mask=mask, other=0.0).to(tl.float32)
+            var = tl.sum(x_f32 * x_f32, axis=1) / D
+            _v = var + eps
+            rstd = tl.rsqrt(_v)
+            if USE_FMA_NR:
+                rstd = rstd * tl.fma(-0.5 * _v, rstd * rstd, 1.5)
+            if STORE_RSTD:
+                tl.store(r_base + h_off, rstd, mask=h_mask)
+
+            y = (x_f32 * rstd[:, None]) * w_f32[None, :]
+            tl.store(y_base + h_off[:, None] * d_i64 + cols[None, :], y.to(Y_ptr.dtype.element_ty), mask=mask)
+
+
+@libentry()
+@triton.jit(do_not_specialize=["T", "H", "D", "stride_xt", "stride_xh", "stride_dyt", "stride_dyh"])
+def _strided_rmsnorm_bwd_kernel(
+    dY_ptr,
+    dX_ptr,
+    X_ptr,
+    W_ptr,
+    RSTD_ptr,
+    dW_part_ptr,
+    T,
+    H,
+    D,
+    stride_xt,
+    stride_xh,
+    stride_dyt,
+    stride_dyh,
+    BLOCK_D: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    WEIGHT_BF16: tl.constexpr = False,
+):
+    pid = tl.program_id(0).to(tl.int64)
+    num_progs = tl.num_programs(0).to(tl.int64)
+    t_i64 = T.to(tl.int64)
+    h_i64 = H.to(tl.int64)
+    d_i64 = D.to(tl.int64)
+    sxt = stride_xt.to(tl.int64)
+    sxh = stride_xh.to(tl.int64)
+    sdyt = stride_dyt.to(tl.int64)
+    sdyh = stride_dyh.to(tl.int64)
+
+    cols = tl.arange(0, BLOCK_D).to(tl.int64)
+    col_mask = cols < d_i64
+    w = tl.load(W_ptr + cols, mask=col_mask, other=0.0)
+    if WEIGHT_BF16:
+        w = w.to(tl.bfloat16)
+    w_f32 = w.to(tl.float32)
+    dw_acc = tl.zeros((BLOCK_D,), dtype=tl.float32)
+    inv_d = 1.0 / D
+
+    for t in range(pid, t_i64, num_progs):
+        x_base = X_ptr + t * sxt
+        dy_base = dY_ptr + t * sdyt
+        dx_base = dX_ptr + t * h_i64 * d_i64
+        r_base = RSTD_ptr + t * h_i64
+        for h0 in range(0, H, BLOCK_M):
+            h_off = h0 + tl.arange(0, BLOCK_M).to(tl.int64)
+            h_mask = h_off < h_i64
+            mask = h_mask[:, None] & col_mask[None, :]
+
+            x_f32 = tl.load(x_base + h_off[:, None] * sxh + cols[None, :], mask=mask, other=0.0).to(tl.float32)
+            dy_f32 = tl.load(dy_base + h_off[:, None] * sdyh + cols[None, :], mask=mask, other=0.0).to(tl.float32)
+            rstd = tl.load(r_base + h_off, mask=h_mask, other=0.0)
+
+            x_hat = x_f32 * rstd[:, None]
+            dw_acc += tl.sum(dy_f32 * x_hat, axis=0)
+
+            m = dy_f32 * w_f32[None, :]
+            c = tl.sum(m * x_f32, axis=1) * (rstd * rstd * inv_d)
+            dx = (m - x_f32 * c[:, None]) * rstd[:, None]
+            tl.store(dx_base + h_off[:, None] * d_i64 + cols[None, :], dx.to(dX_ptr.dtype.element_ty), mask=mask)
+
+    tl.store(dW_part_ptr + pid * d_i64 + cols, dw_acc, mask=col_mask)
+
+
+def _strided_block_m(D: int) -> int:
+    if D <= 256:
+        return 32
+    if D <= 512:
+        return 16
+    if D <= 1024:
+        return 8
+    if D <= 2048:
+        return 4
+    return 2
+
+
+def _strided_block_m_bwd(D: int) -> int:
+    if D <= 128:
+        return 32
+    if D <= 256:
+        return 16
+    if D <= 512:
+        return 8
+    if D <= 1024:
+        return 4
+    if D <= 2048:
+        return 2
+    return 1
+
+
+def _launch_strided_rmsnorm_fwd(
+    X: torch.Tensor,
+    W: torch.Tensor,
+    eps: float,
+    thd: Tuple[int, int, int, int, int],
+    *,
+    store_rstd: bool,
+    weight_bf16: bool,
+) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
+    T, H, D, stride_xt, stride_xh = thd
+    W = W.contiguous()
+    use_w_bf16 = bool(weight_bf16 and W.dtype != torch.bfloat16)
+    use_fma_nr = _use_rmsnorm_fma_nr()
+    n_rows = T * H
+    Y = torch.empty(X.shape, dtype=X.dtype, device=X.device)
+    RSTD = torch.empty(n_rows, dtype=torch.float32, device=X.device) if store_rstd else torch.empty(1, dtype=torch.float32, device=X.device)
+    if n_rows > 0:
+        num_programs = triton.runtime.driver.active.utils.get_device_properties("npu")["num_vectorcore"]
+        block_d = triton.next_power_of_2(D)
+        block_m = _strided_block_m(block_d)
+        _strided_rmsnorm_fwd_kernel[(num_programs,)](
+            Y,
+            X,
+            W,
+            RSTD,
+            T,
+            H,
+            D,
+            stride_xt,
+            stride_xh,
+            eps,
+            BLOCK_D=block_d,
+            BLOCK_M=block_m,
+            STORE_RSTD=store_rstd,
+            WEIGHT_BF16=use_w_bf16,
+            USE_FMA_NR=use_fma_nr,
+        )
+    return Y, (RSTD if store_rstd else None)
+
+
 def rmsnorm_fwd_impl(
     X: torch.Tensor,
     W: torch.Tensor,
     eps: float,
     offset: float,
     casting_mode_int: int,
+    weight_bf16: bool = False,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
+    if offset == 0.0 and casting_mode_int == 1 and not X.is_contiguous():
+        thd = _extract_outer_strided_thd(X)
+        if thd is not None:
+            Y, RSTD = _launch_strided_rmsnorm_fwd(X, W, eps, thd, store_rstd=True, weight_bf16=weight_bf16)
+            return Y, RSTD
+
     shape = X.shape
     dim = shape[-1]
     X_2d = X.reshape(-1, dim).contiguous()
     W = W.contiguous()
     n_rows, n_cols = X_2d.shape
+    use_w_bf16 = bool(weight_bf16 and W.dtype != torch.bfloat16)
+    use_fma_nr = _use_rmsnorm_fma_nr()
 
     if n_cols > COL_BLOCKING_THRESHOLD:
         BLOCK_SIZE_N = COL_BLOCKING_THRESHOLD
@@ -567,6 +844,8 @@ def rmsnorm_fwd_impl(
         offset,
         casting_mode_int=casting_mode_int,
         BLOCK_SIZE_N=BLOCK_SIZE_N,
+        WEIGHT_BF16=use_w_bf16,
+        USE_FMA_NR=use_fma_nr,
     )
 
     Y = Y.reshape(*shape)
@@ -670,8 +949,9 @@ def rmsnorm_train_fwd_impl(
     X: torch.Tensor,
     W: torch.Tensor,
     eps: float,
+    weight_bf16: bool = False,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
-    return rmsnorm_fwd_impl(X, W, eps, offset=0.0, casting_mode_int=1)
+    return rmsnorm_fwd_impl(X, W, eps, offset=0.0, casting_mode_int=1, weight_bf16=weight_bf16)
 
 
 def rmsnorm_train_bwd_impl(
@@ -692,18 +972,23 @@ def rmsnorm_train_bwd_impl(
 
 
 @torch.library.custom_op("mojo_npu_triton_a5::rms_norm_fwd", mutates_args=())
-def rms_norm_fwd(x: torch.Tensor, weight: torch.Tensor, eps: float) -> Tuple[torch.Tensor, torch.Tensor]:
-    return rmsnorm_train_fwd_impl(x, weight, eps)
+def rms_norm_fwd(
+    x: torch.Tensor, weight: torch.Tensor, eps: float, weight_bf16: bool = False
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    return rmsnorm_train_fwd_impl(x, weight, eps, weight_bf16=weight_bf16)
 
 
 @rms_norm_fwd.register_fake
 def _rms_norm_fwd_fake(
-    x: torch.Tensor, weight: torch.Tensor, eps: float
+    x: torch.Tensor, weight: torch.Tensor, eps: float, weight_bf16: bool = False
 ) -> Tuple[torch.Tensor, torch.Tensor]:
-    del weight, eps
+    del weight, eps, weight_bf16
     rows = x.numel() // x.shape[-1]
     return (torch.empty_like(x, memory_format=torch.contiguous_format),
             torch.empty(rows, dtype=torch.float32, device=x.device))
+
+
+rms_norm_fwd.supports_weight_bf16 = True
 
 
 @torch._dynamo.assume_constant_result
@@ -715,13 +1000,14 @@ def _rmsnorm_vectorcores():
 @torch.library.custom_op("mojo_npu_triton_a5::rms_norm_bwd_partial", mutates_args=())
 def rms_norm_bwd_partial(
     grad_output: torch.Tensor, x: torch.Tensor, weight: torch.Tensor,
-    rstd: torch.Tensor, num_programs: int,
+    rstd: torch.Tensor, num_programs: int, weight_bf16: bool = False,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     rows, cols = x.shape
     grad_x = torch.empty_like(x)
     # Both kernels write every column of every partial row, including idle
     # small-kernel programs. No zeroing or output-buffer copy is needed.
     partial = torch.empty((num_programs, cols), dtype=torch.float32, device=weight.device)
+    use_w_bf16 = bool(weight_bf16 and weight.dtype != torch.bfloat16)
     args = (
         grad_output, grad_output.stride(0), grad_x, grad_x.stride(0),
         x, x.stride(0), weight, rstd, rstd.stride(0), partial, partial.stride(0),
@@ -729,17 +1015,18 @@ def rms_norm_bwd_partial(
     )
     if cols <= COL_BLOCKING_BWD_THRESHOLD:
         _rmsnorm_bwd_kernel[(num_programs,)](
-            *args, BLOCK_SIZE_N=align(x, cols, VEC_ALIGN_BYTES),
+            *args, BLOCK_SIZE_N=align(x, cols, VEC_ALIGN_BYTES), WEIGHT_BF16=use_w_bf16,
         )
     else:
         _rmsnorm_bwd_large_cols_kernel[(num_programs,)](
-            *args, BLOCK_SIZE_N=COL_BLOCKING_BWD_THRESHOLD, BLOCK_SIZE_M=2,
+            *args, BLOCK_SIZE_N=COL_BLOCKING_BWD_THRESHOLD, BLOCK_SIZE_M=2, WEIGHT_BF16=use_w_bf16,
         )
     return grad_x, partial
 
 
 @rms_norm_bwd_partial.register_fake
-def _rms_norm_bwd_partial_fake(grad_output, x, weight, rstd, num_programs):
+def _rms_norm_bwd_partial_fake(grad_output, x, weight, rstd, num_programs, weight_bf16=False):
+    del grad_output, rstd, weight_bf16
     return (
         torch.empty_like(x, memory_format=torch.contiguous_format),
         torch.empty((num_programs, x.shape[1]), dtype=torch.float32, device=weight.device),
@@ -762,33 +1049,121 @@ def _rms_norm_dw_reduce_fake(partial, output_dtype):
     return torch.empty(partial.shape[1], dtype=output_dtype, device=partial.device)
 
 
+@torch.library.custom_op("mojo_npu_triton_a5::strided_rms_norm_bwd_partial", mutates_args=())
+def strided_rms_norm_bwd_partial(
+    grad_output: torch.Tensor,
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    rstd: torch.Tensor,
+    T: int,
+    H: int,
+    D: int,
+    stride_xt: int,
+    stride_xh: int,
+    stride_dyt: int,
+    stride_dyh: int,
+    num_programs: int,
+    weight_bf16: bool = False,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    grad_x = torch.empty(x.shape, dtype=x.dtype, device=x.device)
+    partial = torch.empty((num_programs, D), dtype=torch.float32, device=weight.device)
+    use_w_bf16 = bool(weight_bf16 and weight.dtype != torch.bfloat16)
+    block_d = triton.next_power_of_2(D)
+    block_m = _strided_block_m_bwd(block_d)
+    _strided_rmsnorm_bwd_kernel[(num_programs,)](
+        grad_output,
+        grad_x,
+        x,
+        weight,
+        rstd,
+        partial,
+        T,
+        H,
+        D,
+        stride_xt,
+        stride_xh,
+        stride_dyt,
+        stride_dyh,
+        BLOCK_D=block_d,
+        BLOCK_M=block_m,
+        WEIGHT_BF16=use_w_bf16,
+    )
+    return grad_x, partial
+
+
+@strided_rms_norm_bwd_partial.register_fake
+def _strided_rms_norm_bwd_partial_fake(
+    grad_output, x, weight, rstd, T, H, D, stride_xt, stride_xh, stride_dyt, stride_dyh, num_programs, weight_bf16=False
+):
+    del grad_output, rstd, T, H, stride_xt, stride_xh, stride_dyt, stride_dyh, weight_bf16
+    return (
+        torch.empty(x.shape, dtype=x.dtype, device=x.device),
+        torch.empty((num_programs, D), dtype=torch.float32, device=weight.device),
+    )
+
+
 def rms_norm_bwd(
-    grad_output: torch.Tensor, x: torch.Tensor, weight: torch.Tensor, rstd: torch.Tensor
+    grad_output: torch.Tensor,
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    rstd: torch.Tensor,
+    weight_bf16: bool = False,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     if grad_output.shape != x.shape:
         raise ValueError(f"RMSNorm grad_output shape {grad_output.shape} must match input shape {x.shape}.")
     cols = x.shape[-1]
+    rows = x.numel() // cols if cols > 0 else 0
+    weight = weight.contiguous()
+    if rows == 0:
+        return torch.empty(x.shape, dtype=x.dtype, device=x.device), torch.zeros_like(weight)
+    rstd = rstd.reshape(-1).contiguous()
+    num_programs = _rmsnorm_vectorcores()
+
+    if not x.is_contiguous():
+        thd = _extract_outer_strided_thd(x)
+        if thd is not None:
+            T, H, D, stride_xt, stride_xh = thd
+            if grad_output.is_contiguous():
+                dy_in, stride_dyt, stride_dyh = grad_output, H * D, D
+            else:
+                dy_thd = _extract_outer_strided_thd(grad_output)
+                if dy_thd is not None and dy_thd[:3] == (T, H, D):
+                    dy_in, stride_dyt, stride_dyh = grad_output, dy_thd[3], dy_thd[4]
+                else:
+                    dy_in, stride_dyt, stride_dyh = grad_output.contiguous(), H * D, D
+            grad_x, partial = strided_rms_norm_bwd_partial(
+                dy_in, x, weight, rstd, T, H, D, stride_xt, stride_xh, stride_dyt, stride_dyh, num_programs, weight_bf16
+            )
+            grad_weight = partial.sum(dim=0).to(weight.dtype)
+            return grad_x, grad_weight
+
     x_2d = x.reshape(-1, cols).contiguous()
     grad_2d = grad_output.reshape(-1, cols).contiguous()
-    weight = weight.contiguous()
-    rstd = rstd.reshape(-1).contiguous()
-    rows = x_2d.shape[0]
-    if rows == 0:
-        return torch.empty_like(x_2d).reshape(x.shape), torch.zeros_like(weight)
-    num_programs = _rmsnorm_vectorcores()
     large = cols > COL_BLOCKING_BWD_THRESHOLD
     if large:
         num_programs = min(num_programs, (rows + 1) // 2)
-    grad_x, partial = rms_norm_bwd_partial(grad_2d, x_2d, weight, rstd, num_programs)
+    grad_x, partial = rms_norm_bwd_partial(grad_2d, x_2d, weight, rstd, num_programs, weight_bf16)
     grad_weight = rms_norm_dw_reduce(partial, weight.dtype) if large else partial.sum(dim=0).to(weight.dtype)
     return grad_x.reshape(x.shape), grad_weight
 
 
 @torch.library.custom_op("mojo_npu_triton_a5::rms_norm_infer", mutates_args=())
-def rms_norm_infer_fwd(x: torch.Tensor, weight: torch.Tensor, eps: float) -> torch.Tensor:
-    return rmsnorm_infer_impl(x.contiguous(), weight.contiguous(), eps)
+def rms_norm_infer_fwd(
+    x: torch.Tensor, weight: torch.Tensor, eps: float, weight_bf16: bool = False
+) -> torch.Tensor:
+    if not x.is_contiguous():
+        thd = _extract_outer_strided_thd(x)
+        if thd is not None:
+            y, _ = _launch_strided_rmsnorm_fwd(x, weight, eps, thd, store_rstd=False, weight_bf16=weight_bf16)
+            return y
+    return rmsnorm_infer_impl(x.contiguous(), weight.contiguous(), eps, weight_bf16=weight_bf16)
 
 
 @rms_norm_infer_fwd.register_fake
-def _rms_norm_infer_fake(x, weight, eps):
+def _rms_norm_infer_fake(x, weight, eps, weight_bf16=False):
+    del weight, eps, weight_bf16
     return torch.empty_like(x, memory_format=torch.contiguous_format)
+
+
+rms_norm_bwd.supports_strided_grad = True
+rms_norm_infer_fwd.supports_weight_bf16 = True

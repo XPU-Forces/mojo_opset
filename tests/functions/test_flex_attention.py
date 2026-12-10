@@ -6,7 +6,10 @@ import torch
 from mojo_opset import functions as F
 from mojo_opset.utils.flex_attention_mask import create_flex_block_mask
 from tests._checks import assert_close
+from tests._checks import assert_dual_close
 from tests._checks import assert_repeatable
+from tests._checks import _relocate_callable
+from tests._checks import is_device_ref
 
 
 def _cross_sample_causal_video_bidir_mask_mod(problem):
@@ -338,17 +341,29 @@ def test_flex_attention_accuracy(
         dtype,
         mask_func,
     )
-    reference_inputs = tuple(x.detach().clone().requires_grad_(True) for x in inputs)
     actual = F.flex_attention(*inputs, block_mask=mask, implementation=impl)
-    expected = F.flex_attention(*reference_inputs, block_mask=mask, implementation="torch")
-    assert_close(actual, expected, dtype, rtol=5e-3, atol=5e-3)
+    if is_device_ref():
+        ref_inputs = tuple(x.detach().clone().requires_grad_(True) for x in inputs)
+        expected = F.flex_attention(*ref_inputs, block_mask=mask, implementation="torch")
+        assert_close(actual, expected, dtype)
+        length = inputs[0].shape[2]
+        seed_scale = torch.tensor(length, dtype=dtype).item() / actual.numel()
+        upstream = torch.full_like(actual, seed_scale)
+        assert_close(torch.autograd.grad(actual, inputs, upstream), torch.autograd.grad(expected, ref_inputs, upstream), dtype, name="grad")
+        return
+    cpu_mask = _relocate_callable(partial(F.flex_attention, block_mask=mask, implementation="torch"), golden_dtype=None).keywords["block_mask"]
+    cpu_inputs = tuple(x.detach().cpu().requires_grad_(True) for x in inputs)
+    gold_inputs = tuple(x.detach().cpu().float().requires_grad_(True) for x in inputs)
+    baseline = F.flex_attention(*cpu_inputs, block_mask=cpu_mask, implementation="torch")
+    golden = F.flex_attention(*gold_inputs, block_mask=cpu_mask, implementation="torch")
+    assert_dual_close(actual, baseline, golden, dtype, tier=2, allow_fp32_golden=True)
     length = inputs[0].shape[2]
     seed_scale = torch.tensor(length, dtype=dtype).item() / actual.numel()
     upstream = torch.full_like(actual, seed_scale)
     actual_grads = torch.autograd.grad(actual, inputs, upstream)
-    expected_grads = torch.autograd.grad(expected, reference_inputs, upstream)
-    for a, e in zip(actual_grads, expected_grads):
-        assert_close(a, e, dtype, rtol=5e-3, atol=5e-3)
+    baseline_grads = torch.autograd.grad(baseline, cpu_inputs, upstream.cpu())
+    golden_grads = torch.autograd.grad(golden, gold_inputs, upstream.cpu().float())
+    assert_dual_close(actual_grads, baseline_grads, golden_grads, dtype, tier=2, name="grad", allow_fp32_golden=True)
 
 
 @pytest.mark.api("functions.flex_attention")
@@ -384,3 +399,80 @@ def test_business_bitwise(
         mask_func,
     )
     assert_repeatable(partial(F.flex_attention, block_mask=mask, implementation=impl), inputs)
+
+
+@pytest.mark.accuracy
+@pytest.mark.api("functions.flex_attention")
+@pytest.mark.parametrize("shape", [(1, 1), (3, 7), (1, 1, 31, 63), (2, 3, 17, 33), (0, 7), (3, 0)])
+@pytest.mark.parametrize("dtype", [torch.bool, torch.int8, torch.int32])
+@pytest.mark.parametrize("transposed", [False, True])
+def test_binary_mask_metadata_is_bitwise_equal(accuracy_backend, shape, dtype, transposed):
+    import math
+
+    from torch.nn.attention.flex_attention import _dense_to_ordered
+
+    from mojo_opset.utils.flex_attention_mask import binary_mask_to_ordered
+    from mojo_opset.utils.flex_attention_mask import ordered_mask_to_dense
+
+    _, _, device = accuracy_backend
+    if device != "npu":
+        pytest.skip("NPU metadata implementation")
+    mask = (torch.arange(math.prod(shape)).reshape(shape) % 5 == 0).to(dtype)
+    actual_input = mask.to(device)
+    if transposed:
+        mask = mask.transpose(-2, -1)
+        actual_input = actual_input.transpose(-2, -1)
+    expected = _dense_to_ordered(mask)
+    actual = binary_mask_to_ordered(actual_input)
+    for reference, result in zip(expected, actual):
+        assert result.dtype == torch.int32
+        assert result.is_contiguous()
+        torch.testing.assert_close(result.cpu(), reference, rtol=0, atol=0)
+    dense = ordered_mask_to_dense(*actual)
+    assert dense.dtype == torch.int32 and dense.is_contiguous()
+    torch.testing.assert_close(dense.cpu(), mask.to(torch.int32), rtol=0, atol=0)
+
+
+@pytest.mark.accuracy
+@pytest.mark.api("functions.flex_attention")
+@pytest.mark.parametrize("transposed", [False, True])
+def test_chunked_binary_mask_metadata_is_bitwise_equal(accuracy_backend, transposed):
+    from torch.nn.attention.flex_attention import _dense_to_ordered
+
+    from mojo_opset.utils.flex_attention_mask import binary_mask_to_ordered
+
+    _, _, device = accuracy_backend
+    if device != "npu":
+        pytest.skip("NPU metadata implementation")
+    mask = (torch.arange(2 * 257 * 8201).reshape(2, 1, 257, 8201) % 5 == 0).to(torch.int32)
+    npu_mask = mask.to(device)
+    if transposed:
+        mask = mask.transpose(-2, -1)
+        npu_mask = npu_mask.transpose(-2, -1)
+    for reference, actual in zip(_dense_to_ordered(mask), binary_mask_to_ordered(npu_mask)):
+        assert actual.is_contiguous()
+        torch.testing.assert_close(actual.cpu(), reference, rtol=0, atol=0)
+
+
+@pytest.mark.accuracy
+@pytest.mark.api("functions.flex_attention")
+@pytest.mark.parametrize("dtype", [torch.int32, torch.int64])
+@pytest.mark.parametrize("batched", [False, True])
+def test_ordered_mask_preserves_padding_duplicates_and_negative_indices(accuracy_backend, dtype, batched):
+    from torch.nn.attention.flex_attention import _ordered_to_dense
+
+    from mojo_opset.utils.flex_attention_mask import ordered_mask_to_dense
+
+    _, _, device = accuracy_backend
+    if device != "npu":
+        pytest.skip("NPU metadata implementation")
+    counts = torch.tensor([-1, 0, 2, 8], dtype=torch.int32)
+    indices = torch.tensor([[99] * 5, [-99] * 5, [1, 1, 99, -99, 99], [-1, -2, 0, 0, 3]], dtype=dtype)
+    if batched:
+        counts = counts[None, None].expand(2, 1, 4)
+        indices = indices[None, None].expand(2, 1, 4, 5)
+    expected = _ordered_to_dense(counts, indices)
+    npu_counts, npu_indices = counts.to(device), indices.to(device)
+    actual = ordered_mask_to_dense(npu_counts, npu_indices)
+    torch.testing.assert_close(actual.cpu(), expected, rtol=0, atol=0)
+    torch.testing.assert_close(npu_indices.cpu(), indices, rtol=0, atol=0)

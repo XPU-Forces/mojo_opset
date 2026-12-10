@@ -20,13 +20,20 @@ def varlen_fa_infer_fwd(q, k, v, cu_q_lens, cu_k_lens, is_causal, softmax_scale,
     for qa, qb, ka, kb in zip(cq, cq[1:], ck, ck[1:]):
         if qb <= qa or kb <= ka or (is_causal and qb - qa > kb - ka):
             raise ValueError("sequences must be nonempty, and causal attention requires Q <= KV")
-        query = q[qa:qb].transpose(0, 1).float()
-        key = k[ka:kb, heads].transpose(0, 1).float()
-        value = v[ka:kb, heads].transpose(0, 1).float()
-        scores = query @ key.transpose(-1, -2) * softmax_scale
-        if is_causal:
-            rows = torch.arange(qb - qa, device=q.device) + (kb - ka) - (qb - qa)
-            cols = torch.arange(kb - ka, device=q.device)
-            scores.masked_fill_(cols[None, :] > rows[:, None], float("-inf"))
-        outputs.append((scores.softmax(-1) @ value).transpose(0, 1).to(q.dtype))
+        acc_dtype = torch.promote_types(q.dtype, torch.float32)
+        q_seq_len = qb - qa
+        kv_seq_len = kb - ka
+        key = k[ka:kb, heads].transpose(0, 1).to(acc_dtype)
+        value = v[ka:kb, heads].transpose(0, 1).to(acc_dtype)
+        seq_out = q.new_empty((q_seq_len, nq, v.shape[-1]))
+        for qc_start in range(0, q_seq_len, 1024):
+            qc_end = min(qc_start + 1024, q_seq_len)
+            query = q[qa + qc_start : qa + qc_end].transpose(0, 1).to(acc_dtype)
+            scores = query @ key.transpose(-1, -2) * softmax_scale
+            if is_causal:
+                rows = torch.arange(qc_start, qc_end, device=q.device) + kv_seq_len - q_seq_len
+                cols = torch.arange(kv_seq_len, device=q.device)
+                scores.masked_fill_(cols[None, :] > rows[:, None], float("-inf"))
+            seq_out[qc_start:qc_end] = (scores.softmax(-1) @ value).transpose(0, 1).to(q.dtype)
+        outputs.append(seq_out)
     return torch.cat(outputs)

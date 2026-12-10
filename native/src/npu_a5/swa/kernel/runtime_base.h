@@ -38,6 +38,11 @@ struct AICoreVec_RT {
     static constexpr uint32_t LSE_UB_ELEMS = 64;
     static constexpr uint32_t LSE_UB_ADDR =
         VEC2_OUT_UB_ADDR + VEC2_OUT_SLOTS * VEC2_OUT_SLOT_ELEMS * sizeof(float);
+    static constexpr bool HAS_DEDICATED_OUT_CAST = (VEC2_OUT_SLOT_ELEMS > P_STAGE_UB_ELEMS);
+    static constexpr uint32_t OUT_CAST_UB_ELEMS = HAS_DEDICATED_OUT_CAST ? VEC2_OUT_SLOT_ELEMS : 0U;
+    static constexpr uint32_t OUT_CAST_UB_ADDR = LSE_UB_ADDR + LSE_UB_ELEMS * sizeof(float);
+    static constexpr uint32_t UB_TOTAL_BYTES = OUT_CAST_UB_ADDR + OUT_CAST_UB_ELEMS * sizeof(PStageT);
+    static_assert(UB_TOTAL_BYTES <= 248U * 1024U, "SWA forward UB layout exceeds 248 KiB capacity");
 
     UBTensor_ND<float, LOCAL_ROWS, TILE_L0> QK_UB[QK_SLOTS];
     UBTensor_ND<float, LOCAL_ROWS, DIM> BMM2_UB[BMM2_SLOTS];
@@ -92,6 +97,10 @@ struct AICoreVec_RT {
 
     __aicore__ inline uint32_t lse_ub_offset() {
         return LSE_UB_ADDR;
+    }
+
+    __aicore__ inline uint32_t out_cast_ub_offset() {
+        return OUT_CAST_UB_ADDR;
     }
 
     __aicore__ inline void init(AscendC::TPipe& pipe) {

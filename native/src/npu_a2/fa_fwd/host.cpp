@@ -1,21 +1,28 @@
 #include "host.h"
-#include "host_tiling.h"
 #include "../common/fa_host.h"
+#include "host_tiling.h"
 #include <array>
 #include <tiling/platform/platform_ascendc.h>
-#include "aclrtlaunch_mojo_a2_fa_fwd_bf16_0.h"
-#include "aclrtlaunch_mojo_a2_fa_fwd_bf16_1.h"
-#include "aclrtlaunch_mojo_a2_fa_fwd_fp16_0.h"
-#include "aclrtlaunch_mojo_a2_fa_fwd_fp16_1.h"
 namespace mojo::native::a2 {
-std::tuple<at::Tensor, at::Tensor, at::Tensor>
-FlashAttentionForward(const at::Tensor &q, const at::Tensor &k, const at::Tensor &v, const at::Tensor &mask,
-                      const at::Tensor &cuq, const at::Tensor &cuk, int64_t maxq, int64_t maxk, double scale,
-                      bool causal) {
+aclError LaunchFlashAttentionForward(uint32_t cores, aclrtStream stream, bool is_bf16, bool causal, void *q,
+                                     void *k, void *v, void *mask, void *cuq, void *cuk, void *out, void *mx,
+                                     void *sm, void *workspace, void *tiling);
+
+std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor>
+FlashAttentionForward(const at::Tensor &q_in, const at::Tensor &k_in, const at::Tensor &v_in,
+                      const at::Tensor &cu_q_lens, const at::Tensor &cu_k_lens, int64_t maxq, int64_t maxk,
+                      double scale, bool causal) {
+  auto q = q_in.contiguous();
+  auto k = k_in.contiguous();
+  auto v = v_in.contiguous();
+  tensor(q, "FA input");
+  c10::DeviceGuard guard(q.device());
+  auto mask = fa_causal_mask(causal, q);
+  auto cuq = fa_sequence_ends(cu_q_lens);
+  auto cuk = fa_sequence_ends(cu_k_lens);
   validate_fa(q, k, v, mask, cuq, cuk, causal);
   TORCH_CHECK(maxq > 0 && maxk > 0 && maxq <= INT_MAX && maxk <= INT_MAX,
               "FA maximum lengths must be positive int32");
-  c10::DeviceGuard guard(q.device());
   const auto ns = c10_npu::getCurrentNPUStream(q.get_device());
   const auto stream = ns.stream(false);
   const auto cores = core_counts(q.get_device());
@@ -127,25 +134,22 @@ FlashAttentionForward(const at::Tensor &q, const at::Tensor &k, const at::Tensor
   auto workspace = at::empty({workspace_size}, q.options().dtype(at::kByte));
   auto output = at::empty_like(q, q.options().dtype(at::kFloat));
   auto mx = at::empty({q.size(0), n1, 8}, q.options().dtype(at::kFloat)), sm = at::empty_like(mx);
-  for (const auto &x : {q, k, v, mask, cuq, cuk, tiling, workspace})
-    record(x, ns);
   // The nonblocking copy records the pinned host buffer; release it on the submitting thread.
   // Keep storage alive without moving Python-owned Tensor metadata to the queue thread.
-  const std::array<c10::Storage, 11> keep{
-      q.storage(),      k.storage(),         v.storage(),      mask.storage(), cuq.storage(), cuk.storage(),
-      tiling.storage(), workspace.storage(), output.storage(), mx.storage(),   sm.storage()};
+  auto storages = retain_storages(
+      {&q, &k, &v, &mask, &cuq, &cuk, &tiling, &workspace, &output, &mx, &sm});
   const std::array<void *, 11> args{q.data_ptr(),   k.data_ptr(),         v.data_ptr(),      mask.data_ptr(),
                                     cuq.data_ptr(), cuk.data_ptr(),       output.data_ptr(), mx.data_ptr(),
                                     sm.data_ptr(),  workspace.data_ptr(), tiling.data_ptr()};
-  auto launch = q.scalar_type() == at::kBFloat16
-                    ? (causal ? aclrtlaunch_mojo_a2_fa_fwd_bf16_1 : aclrtlaunch_mojo_a2_fa_fwd_bf16_0)
-                    : (causal ? aclrtlaunch_mojo_a2_fa_fwd_fp16_1 : aclrtlaunch_mojo_a2_fa_fwd_fp16_0);
-  submit("mojo_a2_flash_attention_forward", [args, keep, cores, stream, launch]() {
-    mojo::native::CheckAcl(launch(cores.cube, stream, args[0], args[1], args[2], args[3], args[4], args[5],
-                                  args[6], args[7], args[8], args[9], args[10]),
-                           "FA forward");
+  const bool is_bf16 = q.scalar_type() == at::kBFloat16;
+  submit("mojo_a2_flash_attention_forward", q.get_device(), std::move(storages),
+         [args, cores, stream, is_bf16, causal]() {
+    mojo::native::CheckAcl(
+        LaunchFlashAttentionForward(cores.cube, stream, is_bf16, causal, args[0], args[1], args[2], args[3],
+                                    args[4], args[5], args[6], args[7], args[8], args[9], args[10]),
+        "FA forward");
   });
-  return {output, mx, sm};
+  return {output.to(q.scalar_type()), output, mx, sm};
 }
 
 } // namespace mojo::native::a2

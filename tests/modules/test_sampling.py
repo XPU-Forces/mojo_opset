@@ -7,6 +7,7 @@ import torch
 
 from mojo_opset import modules
 from tests._checks import assert_close
+from tests._checks import assert_dual_close
 
 PENALTY_SHAPES = [(20, 151936)]
 
@@ -134,6 +135,9 @@ def test_rejection_sampling_accuracy(accuracy_backend, name, case):
 def test_apply_penalties_temperature_accuracy(accuracy_backend, shape):
     implementation, _, device = accuracy_backend
     logits, options = make_penalty_case(shape, device)
+    cpu_freqs = [None if f is None else f.cpu() for f in options[0]]
+    cpu_options = (cpu_freqs, *options[1:])
     actual = modules.ApplyPenaltiesTemperature(implementation=implementation)(logits.clone(), *options)
-    expected = modules.ApplyPenaltiesTemperature(implementation="torch")(logits.clone(), *options)
-    assert_close(actual, expected, logits.dtype)
+    baseline = modules.ApplyPenaltiesTemperature(implementation="torch")(logits.cpu().clone(), *cpu_options)
+    golden = modules.ApplyPenaltiesTemperature(implementation="torch")(logits.cpu().double().clone(), *cpu_options)
+    assert_dual_close(actual, baseline, golden, logits.dtype)

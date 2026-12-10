@@ -11,6 +11,7 @@ from mojo_opset import preload
 from mojo_opset.functions._dispatch import resolve_implementation
 from tests._checks import assert_close
 from tests._checks import assert_repeatable
+from tests._checks import check_dual_reference
 from tests._compile import compile_fullgraph
 
 ACTIVATION_SHAPES = [(7, 513), (128, 128), (256, 128), (999, 9999), (1024, 10240)]
@@ -27,19 +28,11 @@ def test_gelu_accuracy(accuracy_backend, dtype, shape, approximate):
     if approximate == "none" and selected == "triton":
         pytest.skip("Triton GELU supports approximate='tanh' only")
     generate = torch.randn if approximate == "none" or shape == (7, 513) else torch.rand
-    reference_x = generate(shape, device=device, dtype=dtype, requires_grad=True)
-    actual_x = reference_x.detach().clone().requires_grad_(True)
-    grad_output = torch.randn_like(reference_x) if shape == (7, 513) else torch.rand_like(reference_x)
-    function = partial(F.gelu, approximate=approximate)
-
-    expected = function(reference_x, implementation="torch")
-    actual = function(actual_x, implementation=implementation)
-    (expected_grad,) = torch.autograd.grad(expected, reference_x, grad_output)
-    (actual_grad,) = torch.autograd.grad(actual, actual_x, grad_output)
-
-    check = partial(assert_close, dtype=dtype)
-    check(actual, expected)
-    check(actual_grad, expected_grad, name="grad")
+    x = generate(shape, device=device, dtype=dtype)
+    if shape == (128, 128):
+        x = (x.float() * 2.5 - 1.2).to(dtype)
+    x = x.requires_grad_(True)
+    check_dual_reference(partial(F.gelu, approximate=approximate), (x,), implementation=implementation)
 
 
 @pytest.mark.api("functions.gelu")

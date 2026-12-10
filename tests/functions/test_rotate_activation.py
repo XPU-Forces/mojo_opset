@@ -2,7 +2,7 @@ import pytest
 import torch
 
 from mojo_opset import functions
-from tests._checks import assert_close
+from tests._checks import assert_dual_close
 
 ROTATE_SHAPES = [
     (batch, tokens, heads, dim)
@@ -36,6 +36,7 @@ def test_rotate_activation_accuracy(accuracy_backend, shape, dtype):
     function = _rotation(implementation)
     x = torch.randn(shape, device=device, dtype=dtype)
     actual = function(x)
-    expected = _reference(x)
-    atol = {torch.bfloat16: 1.6e-2, torch.float16: 1e-3, torch.float32: 1.3e-6}[dtype]
-    assert_close(actual, expected, rtol=1e-5, atol=atol)
+    g_dt = torch.float64 if dtype == torch.float32 else torch.float32
+    baseline = functions.rotate_activation(x.cpu(), implementation="torch")
+    golden = _reference(x.cpu().to(g_dt))
+    assert_dual_close(actual, baseline, golden, dtype, allow_fp32_golden=(g_dt == torch.float32))

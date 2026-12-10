@@ -1,7 +1,31 @@
 #pragma once
 #include "torch_utils.h"
 #include <climits>
+#include <map>
+#include <mutex>
+#include <utility>
 namespace mojo::native::a2 {
+inline at::Tensor fa_causal_mask(bool causal, const at::Tensor &q) {
+  if (!causal) {
+    return q.new_empty({0}, q.options().dtype(at::kBool));
+  }
+  const auto ns = c10_npu::getCurrentNPUStream(q.get_device());
+  const std::pair<c10::DeviceIndex, c10::StreamId> key{q.get_device(), ns.id()};
+  static std::mutex mutex;
+  static std::map<std::pair<c10::DeviceIndex, c10::StreamId>, at::Tensor> masks;
+  std::lock_guard<std::mutex> lock(mutex);
+  if (auto it = masks.find(key); it != masks.end()) {
+    return it->second;
+  }
+  auto mask = at::ones({2048, 2048}, q.options().dtype(at::kBool)).triu_(1);
+  masks.emplace(key, mask);
+  return mask;
+}
+inline at::Tensor fa_sequence_ends(const at::Tensor &cu) {
+  TORCH_CHECK(cu.defined() && !cu.is_conj() && !cu.is_neg(),
+              "FA sequence ends requires a defined non-conjugated/non-negated tensor");
+  return cu.slice(0, 1).to(at::kInt).contiguous();
+}
 inline void validate_fa(const at::Tensor &q, const at::Tensor &k, const at::Tensor &v, const at::Tensor &mask,
                         const at::Tensor &cuq, const at::Tensor &cuk, bool causal) {
   for (const auto &x : {q, k, v, mask, cuq, cuk}) {

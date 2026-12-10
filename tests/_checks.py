@@ -1056,36 +1056,3 @@ def check_stream_storage_retirement(function, inputs, *, backward=False, handoff
     del input_replacements, output_replacements
     assert_bitwise_equal(tuple(t.cpu() for t in saved_outputs), expected, phase="stream_storage_retirement")
 
-
-def check_forward_backward(function, inputs, *, implementation, gradient_scale=1.0, grad_tolerances=None, **kwargs):
-    """Run candidate/reference forward and backward, then check outputs and gradients.
-
-    Retained for tests that have not migrated to ``check_dual_reference`` yet.
-    """
-    dtype = comparison_dtype(inputs)
-    grad_tolerances = {} if grad_tolerances is None else grad_tolerances
-    if not set(grad_tolerances) <= set(range(len(inputs))):
-        raise ValueError("grad_tolerances keys must be input indices")
-    actual_inputs = clone_with_grad(inputs)
-    reference_inputs = clone_with_grad(inputs)
-    actual = function(*actual_inputs, implementation=implementation, **kwargs)
-    expected = function(*reference_inputs, implementation="torch", **kwargs)
-    actual = (actual,) if isinstance(actual, torch.Tensor) else actual
-    expected = (expected,) if isinstance(expected, torch.Tensor) else expected
-    assert len(actual) == len(expected)
-    outputs, references, upstream = [], [], []
-    for index, (a, e) in enumerate(zip(actual, expected)):
-        if e is None:
-            assert a is None
-            continue
-        assert_close(a, e, dtype, name=f"output[{index}]")
-        if e.requires_grad:
-            outputs.append(a)
-            references.append(e)
-            upstream.append(torch.randn_like(e) * gradient_scale)
-    actual_grads = torch.autograd.grad(outputs, actual_inputs, upstream)
-    expected_grads = torch.autograd.grad(references, reference_inputs, upstream)
-    for index, (a, e) in enumerate(zip(actual_grads, expected_grads)):
-        rtol, atol = grad_tolerances.get(index, (None, None))
-        assert_close(a, e, dtype, name=f"grad[{index}]", rtol=rtol, atol=atol)
-

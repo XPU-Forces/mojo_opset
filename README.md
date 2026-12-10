@@ -122,12 +122,23 @@ to device detection and config; override with `--mojo-target npu.a2` and
 `--mojo-implementation triton` when needed.
 
 ```sh
+# Framework and operator CPU contract tests (no accelerator required).
+pytest tests/framework tests/cpu
+
 # Accuracy and training bitwise checks (inference runs accuracy only).
 pytest tests/functions tests/modules
 
 # Run either check separately.
 pytest tests/functions tests/modules --check accuracy
 pytest tests/functions tests/modules --check bitwise
+
+# Multi-NPU sharded runner (auto-shards large test groups, caps CPU threads, and reuses CPU dual-reference cache).
+python -m tests._runner --implementation triton --cards 8
+python -m tests._runner --target npu.a5.950pr --implementation native --devices 0,1,2,3
+
+# Incremental run against a base ref, or local fast single-reference debugging on device (not for CI).
+python -m tests._runner --implementation triton --cards 8 --base-ref origin/master
+pytest tests/functions/test_gemm.py --mojo-implementation triton --mojo-ref-device device
 
 # Performance: device time, end-to-end time and allocator memory.
 pytest tests/performance
@@ -138,3 +149,38 @@ device; ordinary `pytest` does not collect them. Results are saved to
 `tests/performance/results/current.json` (git-ignored).
 
 See [performance testing](docs/performance_test.md) for options and report comparison.
+
+## Contributing
+
+Commit subjects and PR titles must use `[Feat]`, `[Fix]`, `[Refactor]`, or `[Doc]`,
+followed by a space and a description starting with a lowercase letter and ending
+with a single period. For example:
+
+```text
+[Feat] add 910b community operator checks.
+```
+
+Keep PR history linear: rebase your branch onto `master` instead of merging
+`master` into it. PR branches must not contain merge commits.
+
+The [910B CI workflow](.github/workflows/npu-910b.yml) checks commit/PR titles and
+accuracy test declarations, then runs accuracy and bitwise tests for `triton`,
+`torch_npu` and `native` on Ascend 910B3.
+
+To use the same Triton Ascend version locally:
+
+```sh
+pip install triton-ascend==3.2.2.post1 -i https://mirrors.huaweicloud.com/ascend/repos/pypi/nightly
+```
+
+Incremental CI selects NPU devices and test files from declarative rules in
+[tests/ci/test_selection_public.yaml](tests/ci/test_selection_public.yaml).
+When adding, modifying or removing an operator, backend implementation, helper
+module, native source directory or test file, update
+`tests/ci/test_selection_public.yaml` so every path maps to the affected
+`<910b|950>/<triton|torch_npu|native|performance>` jobs and complete test files
+(use `[]` when an operator has no performance benchmark yet). When deleting
+files, remove the deleted paths from `rules` (delete the rule or operator entry
+if no paths remain, and remove retired `<hardware>/<impl>` jobs or deleted test
+files from `jobs`).
+
