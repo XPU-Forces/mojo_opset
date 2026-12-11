@@ -40,6 +40,7 @@ OPS = {
     "dequant": "quant",
     "dynamic_quant": "quant",
     "causal_conv1d_update_state_infer": "convolution",
+    "layer_norm_gated": "layernorm_gated",
     "layer_norm_infer": "layernorm",
     "rms_norm_infer": "rmsnorm",
     "rms_norm_indexed_scale_shift": "rms_norm_indexed_scale_shift",

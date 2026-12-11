@@ -53,6 +53,7 @@ OPS = {
     "fill_short_context_topk": "fill_short_context_topk",
     "varlen_fa_infer": "varlen_fa",
     "causal_conv1d_update_state_infer": "convolution",
+    "layer_norm_gated": "layernorm_gated",
     "layer_norm_infer": "normalization",
     "rms_norm_infer": "normalization",
     "rms_norm_indexed_scale_shift": "rms_norm_indexed_scale_shift",
