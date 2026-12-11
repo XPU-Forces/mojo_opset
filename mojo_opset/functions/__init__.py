@@ -30,6 +30,7 @@ from .gemm import quant_batch_gemm_reduce_sum
 from .gemm import quant_gemm
 from .hc_collapse import hc_collapse
 from .indexed_gate import indexed_gate_infer
+from .indexed_gate_rms_norm_scale_shift import indexed_gate_rms_norm_scale_shift_infer
 from .indexer import indexer
 from .indexer import lightning_indexer
 from .kv_cache import store_paged_kv_cache
@@ -100,6 +101,7 @@ __all__ = [
     "hc_collapse",
     "indexed_gate_infer",
     "indexer",
+    "indexed_gate_rms_norm_scale_shift_infer",
     "join_prob_reject_sampling",
     "layer_norm_infer",
     "layer_norm_quant",
