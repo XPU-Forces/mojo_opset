@@ -2111,6 +2111,48 @@ operators:
             - tests/performance/modules/test_over_encoding.py
           950/performance:
             - tests/performance/modules/test_over_encoding.py
+  pack_seq:
+    rules:
+      - paths:
+          - mojo_opset/functions/pack_seq.py
+          - mojo_opset/kernels/torch/pack_seq.py
+        jobs:
+          910b/performance:
+            - tests/performance/functions/test_pack_seq.py
+          910b/triton:
+            - tests/functions/test_pack_seq.py
+          950/performance:
+            - tests/performance/functions/test_pack_seq.py
+          950/triton:
+            - tests/functions/test_pack_seq.py
+      - paths:
+          - mojo_opset/kernels/npu_a2_triton/pack_seq.py
+        jobs:
+          910b/performance:
+            - tests/performance/functions/test_pack_seq.py
+          910b/triton:
+            - tests/functions/test_pack_seq.py
+      - paths:
+          - mojo_opset/kernels/npu_a5_triton/pack_seq.py
+        jobs:
+          950/performance:
+            - tests/performance/functions/test_pack_seq.py
+          950/triton:
+            - tests/functions/test_pack_seq.py
+      - paths:
+          - tests/functions/test_pack_seq.py
+        jobs:
+          910b/triton:
+            - tests/functions/test_pack_seq.py
+          950/triton:
+            - tests/functions/test_pack_seq.py
+      - paths:
+          - tests/performance/functions/test_pack_seq.py
+        jobs:
+          910b/performance:
+            - tests/performance/functions/test_pack_seq.py
+          950/performance:
+            - tests/performance/functions/test_pack_seq.py
   paged_decode_gqa_infer:
     rules:
       - paths:
