@@ -4,6 +4,7 @@ Pure integer scan, so every comparison is bit-exact against the torch reference.
 """
 
 from functools import partial
+from importlib import import_module
 
 import pytest
 import torch
@@ -133,6 +134,59 @@ def test_prepare_cu_seqlens_from_mask_repeatable(accuracy_backend):
         (mask,),
         backward=False,
     )
+
+
+@pytest.mark.api("functions.prepare_cu_seqlens_from_mask")
+@pytest.mark.accuracy
+@pytest.mark.parametrize("B", [8, 300])
+def test_prepare_cu_seqlens_int64_scan_exceeds_int32(accuracy_backend, B):
+    """A total above 2^31 must be accumulated in int64, not truncated in int32.
+
+    Building a mask with >2^31 tokens needs >2 GiB, so drive the scan kernels
+    with a synthetic int32 lens vector instead.
+    """
+    implementation, target, device = accuracy_backend
+    if implementation == "torch":
+        pytest.skip("torch reference has no kernel to inspect")
+
+    big = 1 << 30
+    lens = torch.full((B,), big, dtype=torch.int32, device=device)
+    lens[::7] = 3
+    out = torch.empty(B + 1, dtype=torch.int64, device=device)
+
+    if target.startswith("npu.a5"):
+        module = import_module("mojo_opset.kernels.npu_a5_triton.prepare_cu_seqlens_from_mask")
+        module._cu_seqlens_kernel[(1,)](lens, out, B, OUT_INT64=True)
+    else:
+        module = import_module("mojo_opset.kernels.npu_a2_triton.prepare_cu_seqlens_from_mask")
+        if B <= module._SINGLE_MAX_B:
+            block = max(16, 1 << (B - 1).bit_length())
+            module._prepend_scan_single_kernel[(1,)](
+                lens, out, B, BLOCK=block, OUT_INT64=True, num_warps=1
+            )
+        else:
+            nblk = (B + module._SCAN_BLOCK - 1) // module._SCAN_BLOCK
+            nblk_max = 1 << (nblk - 1).bit_length()
+            local = torch.empty(B, dtype=torch.int64, device=device)
+            block_sum = torch.empty(nblk, dtype=torch.int64, device=device)
+            module._scan_local_kernel[(nblk,)](
+                lens, local, block_sum, B, BLOCK=module._SCAN_BLOCK, OUT_INT64=True, num_warps=1
+            )
+            module._scan_block_offset_kernel[(nblk,)](
+                local,
+                block_sum,
+                out,
+                B,
+                nblk,
+                BLOCK=module._SCAN_BLOCK,
+                NBLK_MAX=nblk_max,
+                OUT_INT64=True,
+                num_warps=1,
+            )
+
+    expected = torch.nn.functional.pad(lens.to(torch.int64).cumsum(0), (1, 0))
+    assert_close(out, expected, name="cu_seqlens_int64")
+    assert out[-1].item() > (1 << 31)
 
 
 @pytest.mark.api("functions.prepare_cu_seqlens_from_mask")

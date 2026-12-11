@@ -4,6 +4,9 @@ Implements ``F.pad(lens.cumsum(0, dtype), (1, 0))`` with two kernels: the row-su
 kernel from :mod:`prepare_lens_from_mask`, then a single-program prefix sum over
 the ``B`` lens. The scan is integer-exact; ``B`` is small for varlen attention
 masks, so one program is enough. ``BLOCK_B`` is autotuned per ``B``.
+
+The scan runs in int64 when the output is int64, so a total token count above
+2^31 matches the upstream ``cumsum(dtype=int64)`` contract.
 """
 
 from typing import Optional
@@ -24,18 +27,29 @@ _CU_CONFIGS = [
 @triton.jit(do_not_specialize=["B"])
 def _cu_seqlens_kernel(
     lens_ptr,   # *int32 [B]
-    cu_ptr,     # *dtype [B + 1]
+    cu_ptr,     # *int32 / *int64 [B + 1]
     B,
     BLOCK_B: tl.constexpr,
+    OUT_INT64: tl.constexpr,
 ):
-    carry = tl.zeros([1], dtype=tl.int32)
-    for b0 in range(0, B, BLOCK_B):
-        offs = b0 + tl.arange(0, BLOCK_B)
-        keep = offs < B
-        v = tl.load(lens_ptr + offs, mask=keep, other=0).to(tl.int32)
-        cs = tl.cumsum(v, axis=0) + carry
-        tl.store(cu_ptr + 1 + offs, cs.to(cu_ptr.dtype.element_ty), mask=keep)
-        carry += tl.sum(v, axis=0)
+    if OUT_INT64:
+        carry = tl.zeros([1], dtype=tl.int64)
+        for b0 in range(0, B, BLOCK_B):
+            offs = b0 + tl.arange(0, BLOCK_B)
+            keep = offs < B
+            v = tl.load(lens_ptr + offs, mask=keep, other=0).to(tl.int64)
+            cs = tl.cumsum(v, axis=0) + carry
+            tl.store(cu_ptr + 1 + offs, cs, mask=keep)
+            carry += tl.sum(v, axis=0)
+    else:
+        carry = tl.zeros([1], dtype=tl.int32)
+        for b0 in range(0, B, BLOCK_B):
+            offs = b0 + tl.arange(0, BLOCK_B)
+            keep = offs < B
+            v = tl.load(lens_ptr + offs, mask=keep, other=0)
+            cs = tl.cumsum(v, axis=0) + carry
+            tl.store(cu_ptr + 1 + offs, cs, mask=keep)
+            carry += tl.sum(v, axis=0)
     tl.store(cu_ptr, 0)
 
 
@@ -54,5 +68,5 @@ def prepare_cu_seqlens_from_mask_fwd(
     cu = torch.empty(B + 1, device=mask.device, dtype=dtype)
     if B == 0:
         return cu.zero_()
-    _cu_seqlens_kernel[(1,)](lens, cu, B)
+    _cu_seqlens_kernel[(1,)](lens, cu, B, OUT_INT64=dtype == torch.int64)
     return cu
