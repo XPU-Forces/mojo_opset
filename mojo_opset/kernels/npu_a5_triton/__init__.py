@@ -10,6 +10,7 @@ OPS = {
     "rope_cos_sin": "rope",
     "vision_rope_cos_sin_2d": "vision_rope",
     "multimodal_rope_infer": "multimodal_rope_infer",
+    "fused_inv_rope_fp8_quant": "fused_inv_rope_fp8_quant",
     "sdpa_infer": "sdpa",
     "diffusion_attention": "diffution_attention",
     "n_gram_prefill": "over_encoding.n_gram",
