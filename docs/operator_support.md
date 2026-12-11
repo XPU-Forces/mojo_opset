@@ -23,6 +23,7 @@ supported shapes, dtypes and options.
 | `flex_attention_v2_bwd` | triton | triton |
 | `gelu` | triton, torch_npu | triton, torch_npu |
 | `gemm`, `mxfp8_dequant_gemm`, `mxfp4_gemm` | — | native |
+| `get_compressed_slot_mapping` | triton | triton |
 | `group_gemm` | triton, torch_npu, native | triton, torch_npu |
 | `group_rms_norm_infer` | triton, torch_npu | triton, torch_npu |
 | `hc_collapse` | triton | triton |
