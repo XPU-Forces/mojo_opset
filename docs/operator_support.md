@@ -34,6 +34,7 @@ supported shapes, dtypes and options.
 | `lightning_indexer` | triton | triton |
 | `mhc_post` | triton | triton |
 | `moe_dynamic_quant` | triton, torch_npu | triton, torch_npu |
+| `moe_finalize_routing` | triton | triton |
 | `multimodal_rope_infer` | triton | triton |
 | `n_gram_decode` | triton | triton |
 | `n_gram_prefill` | triton | triton |
