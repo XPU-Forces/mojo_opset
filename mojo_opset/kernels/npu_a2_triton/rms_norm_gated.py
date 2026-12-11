@@ -603,6 +603,11 @@ def rms_norm_gated_fwd(
     out_dtype: torch.dtype | None = None,
     residual_dtype: torch.dtype | None = None,
 ):
+    # A real residual_out may be empty (T == 0), so do not use numel() to detect
+    # the sentinel returned by the custom op.
+    has_residual_out = residual is not None or (
+        residual_dtype is not None and residual_dtype != x.dtype
+    )
     if out_dtype is not None:
         y, rstd, residual_out = _rms_norm_gated_fwd_impl(
             x, g, weight, bias, activation, eps, residual, out_dtype, residual_dtype
@@ -611,7 +616,7 @@ def rms_norm_gated_fwd(
         y, rstd, residual_out = _rms_norm_gated_fwd_op(
             x, g, weight, bias, activation, float(eps), residual, residual_dtype
         )
-        if residual_out.numel() == 0:
+        if not has_residual_out:
             residual_out = None
     return y, None, rstd, residual_out if residual_out is not None else x
 
