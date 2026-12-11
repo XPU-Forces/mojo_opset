@@ -1382,6 +1382,57 @@ operators:
             - tests/performance/modules/test_sampling.py
           950/performance:
             - tests/performance/modules/test_sampling.py
+  layer_norm_gated:
+    rules:
+      - paths:
+          - mojo_opset/functions/layernorm_gated.py
+          - mojo_opset/kernels/_layernorm_gated_impl.py
+          - mojo_opset/kernels/torch/layernorm_gated.py
+          - mojo_opset/modules/layernorm_gated.py
+        jobs:
+          910b/performance:
+            - tests/performance/functions/test_layernorm_gated.py
+          910b/triton:
+            - tests/functions/test_layernorm_gated.py
+            - tests/modules/test_layernorm_gated.py
+          950/performance:
+            - tests/performance/functions/test_layernorm_gated.py
+          950/triton:
+            - tests/functions/test_layernorm_gated.py
+            - tests/modules/test_layernorm_gated.py
+      - paths:
+          - mojo_opset/kernels/npu_a2_triton/layernorm_gated.py
+        jobs:
+          910b/performance:
+            - tests/performance/functions/test_layernorm_gated.py
+          910b/triton:
+            - tests/functions/test_layernorm_gated.py
+            - tests/modules/test_layernorm_gated.py
+      - paths:
+          - mojo_opset/kernels/npu_a5_triton/layernorm_gated.py
+        jobs:
+          950/performance:
+            - tests/performance/functions/test_layernorm_gated.py
+          950/triton:
+            - tests/functions/test_layernorm_gated.py
+            - tests/modules/test_layernorm_gated.py
+      - paths:
+          - tests/functions/test_layernorm_gated.py
+          - tests/modules/test_layernorm_gated.py
+        jobs:
+          910b/triton:
+            - tests/functions/test_layernorm_gated.py
+            - tests/modules/test_layernorm_gated.py
+          950/triton:
+            - tests/functions/test_layernorm_gated.py
+            - tests/modules/test_layernorm_gated.py
+      - paths:
+          - tests/performance/functions/test_layernorm_gated.py
+        jobs:
+          910b/performance:
+            - tests/performance/functions/test_layernorm_gated.py
+          950/performance:
+            - tests/performance/functions/test_layernorm_gated.py
   layer_norm_infer:
     rules:
       - paths:

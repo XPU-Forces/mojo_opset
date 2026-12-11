@@ -21,6 +21,8 @@ from .gemm import QuantGemm
 from .indexer import Indexer
 from .indexer import LightningIndexer
 from .kv_cache import StorePagedKVCache
+from .layernorm_gated import LayerNormGated
+from .layernorm_gated import RMSNormGated
 from .multimodal_rope_infer import MultimodalRoPEInfer
 from .multimodal_rope_infer import MultimodalRoPEInplaceInfer
 from .normalization import GroupRMSNormInfer
@@ -66,6 +68,7 @@ __all__ = [
     "GroupRMSNormInfer",
     "Indexer",
     "JoinProbRejectSampling",
+    "LayerNormGated",
     "LayerNormInfer",
     "LayerNormQuant",
     "LightningIndexer",
@@ -83,6 +86,7 @@ __all__ = [
     "QuantBatchGemmReduceSum",
     "QuantGemm",
     "RMSNorm",
+    "RMSNormGated",
     "RMSNormInfer",
     "RMSNormQuant",
     "RejectSampling",
