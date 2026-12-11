@@ -27,6 +27,7 @@ from .gemm import mxfp4_gemm
 from .gemm import mxfp8_dequant_gemm
 from .gemm import quant_batch_gemm_reduce_sum
 from .gemm import quant_gemm
+from .glm5_next_lightning_indexer import glm5_next_lightning_indexer
 from .hc_collapse import hc_collapse
 from .indexed_gate import indexed_gate_infer
 from .indexer import indexer
@@ -93,6 +94,7 @@ __all__ = [
     "flex_attention_v2_bwd",
     "flex_attention_v2_fwd",
     "gelu",
+    "glm5_next_lightning_indexer",
     "group_gemm",
     "group_rms_norm_infer",
     "hc_collapse",
