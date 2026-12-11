@@ -86,11 +86,10 @@ def _scan_block_offset_kernel(
         tl.store(out_ptr, 0)
 
 
-def prepare_cu_seqlens_from_mask_fwd(
+def _prepare_cu_seqlens_from_mask_impl(
     mask: torch.Tensor,
     dtype: torch.dtype | None = torch.int32,
 ) -> torch.Tensor:
-    """Return ``cu_seqlens[B + 1]`` with a leading zero."""
     if dtype is None:
         dtype = torch.int32
     if dtype not in (torch.int32, torch.int64):
@@ -117,9 +116,12 @@ def prepare_cu_seqlens_from_mask_fwd(
 
     nblk = triton.cdiv(B, _SCAN_BLOCK)
     nblk_max = 1 << (nblk - 1).bit_length()
-    scan_dtype = torch.int64 if out_int64 else torch.int32
-    local = torch.empty(B, device=mask.device, dtype=scan_dtype)
-    block_sum = torch.empty(nblk, device=mask.device, dtype=scan_dtype)
+    if out_int64:
+        local = torch.empty(B, device=mask.device, dtype=torch.int64)
+        block_sum = torch.empty(nblk, device=mask.device, dtype=torch.int64)
+    else:
+        local = lens
+        block_sum = torch.empty(nblk, device=mask.device, dtype=torch.int32)
 
     _scan_local_kernel[(nblk,)](
         lens,
@@ -142,3 +144,18 @@ def prepare_cu_seqlens_from_mask_fwd(
         num_warps=1,
     )
     return out
+
+
+@torch.library.custom_op("mojo_npu_triton_a2::prepare_cu_seqlens_from_mask_fwd", mutates_args=())
+def prepare_cu_seqlens_from_mask_fwd(
+    mask: torch.Tensor,
+    dtype: torch.dtype | None = torch.int32,
+) -> torch.Tensor:
+    """Return ``cu_seqlens[B + 1]`` with a leading zero."""
+    return _prepare_cu_seqlens_from_mask_impl(mask, dtype)
+
+
+@prepare_cu_seqlens_from_mask_fwd.register_fake
+def _(mask: torch.Tensor, dtype: torch.dtype | None = torch.int32) -> torch.Tensor:
+    out_dtype = torch.int32 if dtype is None else dtype
+    return torch.empty((mask.shape[0] + 1,), dtype=out_dtype, device=mask.device)
