@@ -32,7 +32,8 @@ def prepare_lens_from_mask(
         )
 
     if implementation == "torch":
-        return load_impl("prepare_lens_from_mask", "torch")(mask)
+        forward, _ = load_impl("prepare_lens_from_mask", "torch")
+        return forward(mask)
     if implementation == "triton":
         if mask.device.type != "npu":
             raise ValueError("implementation='triton' requires an NPU tensor")
@@ -40,8 +41,11 @@ def prepare_lens_from_mask(
             raise ValueError(
                 f"triton path supports {_TRITON_DTYPES}, got {mask.dtype}"
             )
-        return load_impl("prepare_lens_from_mask", "triton")(mask)
+        forward, _ = load_impl("prepare_lens_from_mask", "triton")
+        return forward(mask)
 
     if mask.device.type == "npu" and mask.dtype in _TRITON_DTYPES:
-        return load_impl("prepare_lens_from_mask")(mask)
-    return load_impl("prepare_lens_from_mask", "torch")(mask)
+        forward, _ = load_impl("prepare_lens_from_mask")
+        return forward(mask)
+    forward, _ = load_impl("prepare_lens_from_mask", "torch")
+    return forward(mask)
