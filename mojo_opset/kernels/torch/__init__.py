@@ -29,6 +29,8 @@ OPS = {
     "lightning_indexer": "indexer",
     "mhc_post": "mhc_post",
     "store_lowrank": "store_lowrank",
+    "select_candidate_blocks": "candidate_blocks",
+    "apply_candidate_mask": "candidate_blocks",
     "rope_infer": "position_embedding",
     "vision_rope_2d_infer": "position_embedding",
     "paged_decode_gqa_infer": "paged_attention",
