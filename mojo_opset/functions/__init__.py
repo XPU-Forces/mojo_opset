@@ -72,6 +72,7 @@ from .silu import silu
 from .situ_and_mul import situ_and_mul
 from .store_lowrank import store_lowrank
 from .swiglu import swiglu
+from .unpack_seq import unpack_seq
 from .topk import topk_infer
 
 __all__ = [
@@ -144,6 +145,7 @@ __all__ = [
     "topk_infer",
     "top_p_filter",
     "top_p_sampling",
+    "unpack_seq",
     "varlen_fa_infer",
     "vision_rope_2d_infer",
     "vision_rope_cos_sin_2d",
