@@ -20,3 +20,7 @@ def qk_norm_rope_fwd(q, k, q_weight, k_weight, rope_table, eps, interleaved):
         x_rot = _rotary_mul(x_rot.unsqueeze(0), cos, sin, None).squeeze(0)
         outputs.append(torch.cat((x_rot, x_pass), dim=-1))
     return tuple(outputs)
+
+
+# Module / function APIs dispatch through ``qk_norm_rope_infer``; keep both ids.
+qk_norm_rope_infer_fwd = qk_norm_rope_fwd
