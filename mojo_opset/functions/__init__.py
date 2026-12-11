@@ -8,6 +8,7 @@ from .attention import native_swa_infer
 from .attention import swa
 from .attention import swa_infer
 from .attention import varlen_fa_infer
+from .compressor import compressor_from_projected
 from .convolution import causal_conv1d
 from .convolution import causal_conv1d_update_state_infer
 from .fill_short_context_topk import fill_short_context_topk
@@ -82,6 +83,7 @@ __all__ = [
     "apply_penalties_temperature",
     "causal_conv1d",
     "causal_conv1d_update_state_infer",
+    "compressor_from_projected",
     "dequant",
     "dequant_swiglu_quant",
     "diffusion_attention",
