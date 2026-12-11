@@ -145,6 +145,65 @@ operators:
             - tests/performance/functions/test_convolution.py
           950/performance:
             - tests/performance/functions/test_convolution.py
+  causal_conv1d_update:
+    rules:
+      - paths:
+          - mojo_opset/functions/causal_conv1d_update.py
+          - mojo_opset/kernels/_npu_triton_utils.py
+          - mojo_opset/kernels/_triton_utils.py
+          - mojo_opset/kernels/torch/causal_conv1d_update.py
+          - mojo_opset/utils/env.py
+        jobs:
+          910b/performance:
+            - tests/performance/functions/test_causal_conv1d_update.py
+          910b/triton:
+            - tests/functions/test_causal_conv1d_update.py
+            - tests/functions/test_causal_conv1d_update_accuracy_700.py
+            - tests/functions/test_causal_conv1d_update_edges.py
+          950/performance:
+            - tests/performance/functions/test_causal_conv1d_update.py
+          950/triton:
+            - tests/functions/test_causal_conv1d_update.py
+            - tests/functions/test_causal_conv1d_update_accuracy_700.py
+            - tests/functions/test_causal_conv1d_update_edges.py
+      - paths:
+          - mojo_opset/kernels/npu_a2_triton/causal_conv1d_update.py
+        jobs:
+          910b/performance:
+            - tests/performance/functions/test_causal_conv1d_update.py
+          910b/triton:
+            - tests/functions/test_causal_conv1d_update.py
+            - tests/functions/test_causal_conv1d_update_accuracy_700.py
+            - tests/functions/test_causal_conv1d_update_edges.py
+      - paths:
+          - mojo_opset/kernels/npu_a5_triton/causal_conv1d_update.py
+        jobs:
+          950/performance:
+            - tests/performance/functions/test_causal_conv1d_update.py
+          950/triton:
+            - tests/functions/test_causal_conv1d_update.py
+            - tests/functions/test_causal_conv1d_update_accuracy_700.py
+            - tests/functions/test_causal_conv1d_update_edges.py
+      - paths:
+          - tests/functions/test_causal_conv1d_update.py
+          - tests/functions/test_causal_conv1d_update_accuracy_700.py
+          - tests/functions/test_causal_conv1d_update_edges.py
+        jobs:
+          910b/triton:
+            - tests/functions/test_causal_conv1d_update.py
+            - tests/functions/test_causal_conv1d_update_accuracy_700.py
+            - tests/functions/test_causal_conv1d_update_edges.py
+          950/triton:
+            - tests/functions/test_causal_conv1d_update.py
+            - tests/functions/test_causal_conv1d_update_accuracy_700.py
+            - tests/functions/test_causal_conv1d_update_edges.py
+      - paths:
+          - tests/performance/functions/test_causal_conv1d_update.py
+        jobs:
+          910b/performance:
+            - tests/performance/functions/test_causal_conv1d_update.py
+          950/performance:
+            - tests/performance/functions/test_causal_conv1d_update.py
   causal_conv1d_update_state_infer:
     rules:
       - paths:
