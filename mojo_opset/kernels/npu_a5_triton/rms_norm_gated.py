@@ -12,6 +12,7 @@ Ascend910 @ D=1024 (multi-buffer compile-validated): fwd BT=8 / bwd BT=4.
 """
 
 import functools
+from typing import Optional
 
 import torch
 import triton
@@ -312,9 +313,9 @@ def rms_norm_gated_fwd_kernel(
     col_mask = cols < D
 
     if HAS_WEIGHT:
-        b_w = tl.load(w + cols, mask=col_mask).to(tl.float32)
+        b_w = tl.load(w + cols, mask=col_mask, other=0.0).to(tl.float32)
     if HAS_BIAS:
-        b_b = tl.load(b + cols, mask=col_mask).to(tl.float32)
+        b_b = tl.load(b + cols, mask=col_mask, other=0.0).to(tl.float32)
 
     NT = tl.cdiv(T, BT)
     for i_t in range(i_s, NT, NS):
@@ -415,7 +416,7 @@ def rms_norm_gated_bwd_kernel(
     col_mask = cols < D
 
     if HAS_WEIGHT:
-        b_w = tl.load(w + cols, mask=col_mask).to(tl.float32)
+        b_w = tl.load(w + cols, mask=col_mask, other=0.0).to(tl.float32)
         b_dw = tl.zeros((BD,), dtype=tl.float32)
     if HAS_BIAS:
         b_b = tl.load(b + cols, mask=col_mask, other=0.0).to(tl.float32)
@@ -424,7 +425,7 @@ def rms_norm_gated_bwd_kernel(
     NT = tl.cdiv(T, BT)
 
     for i_t in range(i_s, NT, NS):
-        rows = i_t * BT + tl.arange(0, BT)
+        rows = tl.cast(i_t, tl.int64) * BT + tl.arange(0, BT)
         row_off = rows[:, None] * D + cols[None, :]
         if EVEN_SHAPE:
             b_x = tl.load(x + row_off).to(tl.float32)
@@ -514,7 +515,7 @@ def rms_norm_gated_bwd_kernel(
         tl.store(db + i_s * D + cols, b_db, mask=col_mask)
 
 
-def rms_norm_gated_fwd(
+def _rms_norm_gated_fwd_impl(
     x: torch.Tensor,
     g: torch.Tensor,
     weight: torch.Tensor,
@@ -572,10 +573,64 @@ def rms_norm_gated_fwd(
         HAS_WEIGHT=weight is not None,
         HAS_BIAS=bias is not None,
     )
+    return y, rstd, residual_out
+
+
+@torch.library.custom_op("mojo_npu_triton_a5::rms_norm_gated_fwd", mutates_args=())
+def _rms_norm_gated_fwd_op(
+    x: torch.Tensor,
+    g: torch.Tensor,
+    weight: Optional[torch.Tensor],
+    bias: Optional[torch.Tensor],
+    activation: str,
+    eps: float,
+    residual: Optional[torch.Tensor],
+    residual_dtype: Optional[torch.dtype],
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    y, rstd, residual_out = _rms_norm_gated_fwd_impl(
+        x, g, weight, bias, activation, eps, residual, None, residual_dtype
+    )
+    return y, rstd, residual_out if residual_out is not None else x.new_empty(0)
+
+
+@_rms_norm_gated_fwd_op.register_fake
+def _rms_norm_gated_fwd_fake(x, g, weight, bias, activation, eps, residual, residual_dtype):
+    del g, weight, bias, activation, eps
+    rows = x.numel() // x.shape[-1]
+    if residual is not None:
+        residual_dtype = residual.dtype
+    if residual is not None or (residual_dtype is not None and residual_dtype != x.dtype):
+        residual_out = torch.empty(x.shape, dtype=residual_dtype, device=x.device)
+    else:
+        residual_out = x.new_empty(0)
+    return torch.empty_like(x), torch.empty(rows, dtype=torch.float32, device=x.device), residual_out
+
+
+def rms_norm_gated_fwd(
+    x: torch.Tensor,
+    g: torch.Tensor,
+    weight: torch.Tensor,
+    bias: torch.Tensor,
+    activation: str = "swish",
+    eps: float = 1e-5,
+    residual: torch.Tensor | None = None,
+    out_dtype: torch.dtype | None = None,
+    residual_dtype: torch.dtype | None = None,
+):
+    if out_dtype is not None:
+        y, rstd, residual_out = _rms_norm_gated_fwd_impl(
+            x, g, weight, bias, activation, eps, residual, out_dtype, residual_dtype
+        )
+    else:
+        y, rstd, residual_out = _rms_norm_gated_fwd_op(
+            x, g, weight, bias, activation, float(eps), residual, residual_dtype
+        )
+        if residual_out.numel() == 0:
+            residual_out = None
     return y, None, rstd, residual_out if residual_out is not None else x
 
 
-def rms_norm_gated_bwd(
+def _rms_norm_gated_bwd_impl(
     dy: torch.Tensor,
     x: torch.Tensor,
     g: torch.Tensor,
@@ -652,3 +707,82 @@ def rms_norm_gated_bwd(
     if has_residual and dx.dtype == x.dtype:
         dresidual_in = dx
     return (dx, dg, dw, db, dresidual_in) if not recompute_output else (dx, dg, dw, db, dresidual_in, y)
+
+
+@torch.library.custom_op("mojo_npu_triton_a5::rms_norm_gated_bwd", mutates_args=())
+def _rms_norm_gated_bwd_op(
+    dy: torch.Tensor,
+    x: torch.Tensor,
+    g: torch.Tensor,
+    weight: Optional[torch.Tensor],
+    bias: Optional[torch.Tensor],
+    activation: str,
+    eps: float,
+    rstd: Optional[torch.Tensor],
+    dresidual: Optional[torch.Tensor],
+    has_residual: bool,
+    x_dtype: Optional[torch.dtype],
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    dx, dg, dw, db, dresidual_in = _rms_norm_gated_bwd_impl(
+        dy, x, g, weight, bias, activation, eps, rstd, dresidual, has_residual, x_dtype, False
+    )
+    # Aliased outputs are rejected by custom_op (including two sentinels sharing
+    # one storage); the public wrapper restores the dresidual_in is dx contract.
+    if dresidual_in is not None and dresidual_in.data_ptr() == dx.data_ptr():
+        dresidual_in = None
+    return (
+        dx,
+        dg,
+        dw if dw is not None else x.new_empty(0),
+        db if db is not None else x.new_empty(0),
+        dresidual_in if dresidual_in is not None else x.new_empty(0),
+    )
+
+
+@_rms_norm_gated_bwd_op.register_fake
+def _rms_norm_gated_bwd_fake(dy, x, g, weight, bias, activation, eps, rstd, dresidual, has_residual, x_dtype):
+    del dy, g, activation, eps, rstd, dresidual
+    dtype = x.dtype if x_dtype is None else x_dtype
+    if has_residual and dtype != x.dtype:
+        dresidual_in = torch.empty_like(x)
+    else:
+        dresidual_in = x.new_empty(0)
+    return (
+        torch.empty_like(x, dtype=dtype),
+        torch.empty_like(x, dtype=dtype),
+        x.new_empty(0) if weight is None else torch.empty_like(weight),
+        x.new_empty(0) if bias is None else torch.empty_like(bias),
+        dresidual_in,
+    )
+
+
+def rms_norm_gated_bwd(
+    dy: torch.Tensor,
+    x: torch.Tensor,
+    g: torch.Tensor,
+    weight: torch.Tensor,
+    bias: torch.Tensor,
+    activation: str = "swish",
+    eps: float = 1e-5,
+    rstd: torch.Tensor | None = None,
+    dresidual: torch.Tensor | None = None,
+    has_residual: bool = False,
+    x_dtype: torch.dtype | None = None,
+    recompute_output: bool = False,
+):
+    if recompute_output:
+        return _rms_norm_gated_bwd_impl(
+            dy, x, g, weight, bias, activation, eps, rstd, dresidual, has_residual, x_dtype, True
+        )
+    dx, dg, dw, db, dresidual_in = _rms_norm_gated_bwd_op(
+        dy, x, g, weight, bias, activation, float(eps), rstd, dresidual, has_residual, x_dtype
+    )
+    if dw.numel() == 0:
+        dw = None
+    if db.numel() == 0:
+        db = None
+    if has_residual:
+        dresidual_in = dx if dresidual_in.numel() == 0 else dresidual_in
+    else:
+        dresidual_in = None
+    return dx, dg, dw, db, dresidual_in

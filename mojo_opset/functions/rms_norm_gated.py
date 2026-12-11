@@ -64,7 +64,9 @@ class RMSNormGatedFunction(torch.autograd.Function):
     def backward(ctx, dy, *args):
         x, g, weight, bias, rstd = ctx.saved_tensors
         dy = dy.reshape(-1, dy.shape[-1]).contiguous()
-        if ctx.prenorm:
+        # prenorm returns (y, residual_out); callers may differentiate only one of
+        # them, in which case autograd omits or passes None for the other gradient.
+        if ctx.prenorm and args and args[0] is not None:
             dresidual = args[0].reshape(-1, args[0].shape[-1]).contiguous()
         else:
             dresidual = None

@@ -249,6 +249,72 @@ def test_rms_norm_gated_residual_magnitude_disparity(accuracy_backend, dtype):
     check_dual_reference(run, (x, g, weight, residual), implementation=implementation, tier=1, backward=True)
 
 
+@pytest.mark.api("functions.rms_norm_gated", ops=["rms_norm_gated"])
+@pytest.mark.accuracy
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+def test_rms_norm_gated_bias_without_weight(accuracy_backend, dtype):
+    # weight=None must not drop bias from the pre-gate term; dropping it changes
+    # the gate gradient (dg = dy * (xhat + bias) * a'(g)).
+    implementation, _, device = accuracy_backend
+    T, D, eps = 64, 128, 1e-6
+    x = torch.randn(T, D, device=device, dtype=dtype)
+    g = torch.randn(T, D, device=device, dtype=dtype)
+    bias = torch.randn(D, device=device, dtype=dtype)
+
+    def run(x, g, bias, implementation):
+        return functions.rms_norm_gated(
+            x, g, bias=bias, activation="silu", eps=eps, implementation=implementation
+        )
+
+    check_dual_reference(run, (x, g, bias), implementation=implementation, tier=1, backward=True)
+
+
+@pytest.mark.api("functions.rms_norm_gated", ops=["rms_norm_gated"])
+@pytest.mark.accuracy
+@pytest.mark.parametrize("differentiate", ["y", "residual_out"])
+def test_rms_norm_gated_prenorm_single_grad(accuracy_backend, differentiate):
+    # prenorm=True returns (y, residual_out); differentiating only one output must
+    # not crash on a missing/None gradient for the other.
+    implementation, _, device = accuracy_backend
+    T, D, eps = 64, 128, 1e-6
+    dtype = torch.bfloat16
+    x = torch.randn(T, D, device=device, dtype=dtype, requires_grad=True)
+    g = torch.randn(T, D, device=device, dtype=dtype, requires_grad=True)
+    weight = torch.randn(D, device=device, dtype=dtype, requires_grad=True)
+    residual = torch.randn(T, D, device=device, dtype=dtype, requires_grad=True)
+    reference = tuple(t.detach().clone().requires_grad_(True) for t in (x, g, weight, residual))
+
+    def call(impl, tensors):
+        return functions.rms_norm_gated(
+            tensors[0],
+            tensors[1],
+            weight=tensors[2],
+            residual=tensors[3],
+            prenorm=True,
+            activation="silu",
+            eps=eps,
+            implementation=impl,
+        )
+
+    y, residual_out = call(implementation, (x, g, weight, residual))
+    reference_y, reference_residual_out = call("torch", reference)
+    assert_close(y, reference_y, dtype)
+    assert_close(residual_out, reference_residual_out, dtype)
+
+    index = 0 if differentiate == "y" else 1
+    target = (y, residual_out)[index]
+    reference_target = (reference_y, reference_residual_out)[index]
+    grads = torch.autograd.grad(target.sum(), (x, g, weight, residual), allow_unused=True)
+    reference_grads = torch.autograd.grad(
+        reference_target.sum(), reference, allow_unused=True
+    )
+    for grad_index, (actual, expected) in enumerate(zip(grads, reference_grads)):
+        if expected is None:
+            assert actual is None
+        else:
+            assert_close(actual, expected, dtype, name=f"grad[{grad_index}]")
+
+
 # ---------------------------------------------------------------------------
 # Edge cases: empty rows, non-contiguous inputs, and input distributions.
 # ---------------------------------------------------------------------------
@@ -328,10 +394,6 @@ def test_rms_norm_gated_compiled(accuracy_backend, backend):
     implementation, target, device = accuracy_backend
     if not target.startswith("npu.") or implementation == "torch":
         pytest.skip("NPU contiguous-output contract")
-    if target.startswith("npu.a2"):
-        # The A2 triton-ascend build routes launches through AutoTilingTuner.run,
-        # which Dynamo lists in SKIP_DIRS; fullgraph compile cannot trace it.
-        pytest.skip("A2 triton-ascend autotuner is not Dynamo-traceable")
     implementation = implementation or "triton"
     T, D, dtype = 64, 128, torch.float16
     x = torch.randn(T, D, device=device, dtype=dtype, requires_grad=True)
@@ -342,14 +404,18 @@ def test_rms_norm_gated_compiled(accuracy_backend, backend):
         return functions.rms_norm_gated(x, g, weight=weight, implementation=implementation)
 
     eager = run(x, g, weight)  # warm the host tiling cache before tracing
+    reference = functions.rms_norm_gated(x, g, weight=weight, implementation="torch")
     try:
         compiled = compile_fullgraph(run, backend=backend)
         actual = compiled(x, g, weight)
+        # Both entry points are torch.library.custom_op calls, so the backward is
+        # traced through the same opaque op instead of the raw Triton launch.
+        actual_grads = torch.autograd.grad(actual.sum(), (x, g, weight))
     finally:
         torch._dynamo.reset()
+    reference_grads = torch.autograd.grad(reference.sum(), (x, g, weight))
 
-    reference = functions.rms_norm_gated(x, g, weight=weight, implementation="torch")
     assert_close(actual, reference, dtype)
-    # The backward currently trips torch/_higher_order_ops/triton_kernel_wrap
-    # ("Kernel index not found") when traced, so this test covers the forward only.
+    for index, (a, b) in enumerate(zip(actual_grads, reference_grads)):
+        assert_close(a, b, dtype=dtype, name=f"grad[{index}]")
     assert eager.shape == actual.shape
