@@ -53,11 +53,10 @@ def _cu_seqlens_kernel(
     tl.store(cu_ptr, 0)
 
 
-def prepare_cu_seqlens_from_mask_fwd(
+def _prepare_cu_seqlens_from_mask_impl(
     mask: torch.Tensor,
     dtype: Optional[torch.dtype] = torch.int32,
 ) -> torch.Tensor:
-    """Return ``cu_seqlens[B + 1]`` with a leading zero."""
     if dtype is None:
         dtype = torch.int32
     if dtype not in (torch.int32, torch.int64):
@@ -70,3 +69,18 @@ def prepare_cu_seqlens_from_mask_fwd(
         return cu.zero_()
     _cu_seqlens_kernel[(1,)](lens, cu, B, OUT_INT64=dtype == torch.int64)
     return cu
+
+
+@torch.library.custom_op("mojo_npu_triton_a5::prepare_cu_seqlens_from_mask_fwd", mutates_args=())
+def prepare_cu_seqlens_from_mask_fwd(
+    mask: torch.Tensor,
+    dtype: Optional[torch.dtype] = torch.int32,
+) -> torch.Tensor:
+    """Return ``cu_seqlens[B + 1]`` with a leading zero."""
+    return _prepare_cu_seqlens_from_mask_impl(mask, dtype)
+
+
+@prepare_cu_seqlens_from_mask_fwd.register_fake
+def _(mask: torch.Tensor, dtype: Optional[torch.dtype] = torch.int32) -> torch.Tensor:
+    out_dtype = torch.int32 if dtype is None else dtype
+    return torch.empty((mask.shape[0] + 1,), dtype=out_dtype, device=mask.device)

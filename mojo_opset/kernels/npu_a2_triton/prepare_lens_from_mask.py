@@ -82,8 +82,7 @@ def _lens_generic_kernel(
     tl.store(out_ptr + rows, tl.sum(acc, 1), mask=rows < B)
 
 
-def prepare_lens_from_mask_fwd(mask: torch.Tensor) -> torch.Tensor:
-    """Return ``lens`` (int32) with the last dim of ``mask`` reduced."""
+def _prepare_lens_from_mask_impl(mask: torch.Tensor) -> torch.Tensor:
     shape = mask.shape
     lead = 1
     for dim in shape[:-1]:
@@ -131,3 +130,14 @@ def prepare_lens_from_mask_fwd(mask: torch.Tensor) -> torch.Tensor:
             num_warps=1,
         )
     return out
+
+
+@torch.library.custom_op("mojo_npu_triton_a2::prepare_lens_from_mask_fwd", mutates_args=())
+def prepare_lens_from_mask_fwd(mask: torch.Tensor) -> torch.Tensor:
+    """Return ``lens`` (int32) with the last dim of ``mask`` reduced."""
+    return _prepare_lens_from_mask_impl(mask)
+
+
+@prepare_lens_from_mask_fwd.register_fake
+def _(mask: torch.Tensor) -> torch.Tensor:
+    return torch.empty(mask.shape[:-1], dtype=torch.int32, device=mask.device)
