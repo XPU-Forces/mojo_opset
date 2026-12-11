@@ -8,8 +8,8 @@ Upstream is ``F.pad(lens.cumsum(0, dtype), (1, 0))``. Two scan strategies:
   ``tl.cumsum`` is scalarised on Ascend, so a 256-lane block is much cheaper
   than a 1024-lane one (B=4096: 8.6us vs 18.3us; single program: 63.0us).
 
-Both paths write ``cu_seqlens[1 : B + 1]`` directly and emit the leading zero,
-so no ``F.pad`` copy is needed.
+The scan runs in int64 when the output is int64, so a total token count above
+2^31 matches the upstream ``cumsum(dtype=int64)`` contract.
 """
 
 import torch
@@ -32,32 +32,40 @@ def _prepend_scan_single_kernel(
 ):
     offs = tl.arange(0, BLOCK)
     vals = tl.load(lens_ptr + offs, mask=offs < B, other=0)
-    csum = tl.cumsum(vals, 0)
     if OUT_INT64:
-        tl.store(out_ptr + 1 + offs, csum.to(tl.int64), mask=offs < B)
+        csum = tl.cumsum(vals.to(tl.int64), 0)
+        tl.store(out_ptr + 1 + offs, csum, mask=offs < B)
     else:
+        csum = tl.cumsum(vals, 0)
         tl.store(out_ptr + 1 + offs, csum, mask=offs < B)
     tl.store(out_ptr, 0)
 
 
 @triton.jit(do_not_specialize=["B"])
 def _scan_local_kernel(
-    lens_ptr,       # *int32 [B], overwritten with the local cumsum
-    block_sum_ptr,  # *int32 [nblocks]
+    lens_ptr,       # *int32 [B]
+    local_ptr,      # *int32 / *int64 [B], local cumsum
+    block_sum_ptr,  # *int32 / *int64 [nblocks]
     B,
     BLOCK: tl.constexpr,
+    OUT_INT64: tl.constexpr,
 ):
     pid = tl.program_id(0)
     offs = pid * BLOCK + tl.arange(0, BLOCK)
     vals = tl.load(lens_ptr + offs, mask=offs < B, other=0)
-    tl.store(lens_ptr + offs, tl.cumsum(vals, 0), mask=offs < B)
-    tl.store(block_sum_ptr + pid, tl.sum(vals, 0))
+    if OUT_INT64:
+        vals64 = vals.to(tl.int64)
+        tl.store(local_ptr + offs, tl.cumsum(vals64, 0), mask=offs < B)
+        tl.store(block_sum_ptr + pid, tl.sum(vals64, 0))
+    else:
+        tl.store(local_ptr + offs, tl.cumsum(vals, 0), mask=offs < B)
+        tl.store(block_sum_ptr + pid, tl.sum(vals, 0))
 
 
 @triton.jit(do_not_specialize=["B", "NBLK"])
 def _scan_block_offset_kernel(
-    local_ptr,      # *int32 [B]
-    block_sum_ptr,  # *int32 [nblocks]
+    local_ptr,      # *int32 / *int64 [B]
+    block_sum_ptr,  # *int32 / *int64 [nblocks]
     out_ptr,        # *int32 / *int64 [B + 1]
     B,
     NBLK,
@@ -73,10 +81,7 @@ def _scan_block_offset_kernel(
     prev = tl.load(block_sum_ptr + j, mask=j < pid, other=0)
     base = tl.sum(prev, 0)
 
-    if OUT_INT64:
-        tl.store(out_ptr + 1 + offs, (vals + base).to(tl.int64), mask=offs < B)
-    else:
-        tl.store(out_ptr + 1 + offs, vals + base, mask=offs < B)
+    tl.store(out_ptr + 1 + offs, vals + base, mask=offs < B)
     if pid == 0:
         tl.store(out_ptr, 0)
 
@@ -111,18 +116,22 @@ def prepare_cu_seqlens_from_mask_fwd(
         return out
 
     nblk = triton.cdiv(B, _SCAN_BLOCK)
-    block_sum = torch.empty(nblk, device=mask.device, dtype=torch.int32)
     nblk_max = 1 << (nblk - 1).bit_length()
+    scan_dtype = torch.int64 if out_int64 else torch.int32
+    local = torch.empty(B, device=mask.device, dtype=scan_dtype)
+    block_sum = torch.empty(nblk, device=mask.device, dtype=scan_dtype)
 
     _scan_local_kernel[(nblk,)](
         lens,
+        local,
         block_sum,
         B,
         BLOCK=_SCAN_BLOCK,
+        OUT_INT64=out_int64,
         num_warps=1,
     )
     _scan_block_offset_kernel[(nblk,)](
-        lens,
+        local,
         block_sum,
         out,
         B,
