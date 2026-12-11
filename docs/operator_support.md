@@ -22,7 +22,6 @@ supported shapes, dtypes and options.
 | `flex_attention_v2_fwd` | triton | triton |
 | `flex_attention_v2_bwd` | triton | triton |
 | `gelu` | triton, torch_npu | triton, torch_npu |
-| `gemm`, `mxfp8_dequant_gemm`, `mxfp4_gemm` | — | native |
 | `group_gemm` | triton, torch_npu, native | triton, torch_npu |
 | `group_rms_norm_infer` | triton, torch_npu | triton, torch_npu |
 | `hc_collapse` | triton | triton |
@@ -44,6 +43,7 @@ supported shapes, dtypes and options.
 | `paged_prefill_gqa_infer` | triton, torch_npu | triton, torch_npu |
 | `paged_prefill_swa_infer` | triton, torch_npu | triton, torch_npu |
 | `prefill_gqa_infer` | torch_npu | torch_npu |
+| `qk_norm_rope_infer` | triton | triton |
 | `quant_batch_gemm_reduce_sum` | — | — |
 | `quant_gemm` | triton, torch_npu | triton, torch_npu |
 | `reject_sampling` | triton | triton |
@@ -69,7 +69,6 @@ supported shapes, dtypes and options.
 | `swa_infer` | triton | triton, native |
 | `swiglu` | triton, torch_npu, native | triton, torch_npu |
 | `top_k_sampling` | triton | triton |
-| `topk_infer` | — | native |
 | `top_p_filter` | triton | triton |
 | `top_p_sampling` | triton | triton |
 | `varlen_fa_infer` | native | — |
