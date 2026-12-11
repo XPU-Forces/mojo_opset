@@ -10,6 +10,7 @@ from .attention import swa_infer
 from .attention import varlen_fa_infer
 from .convolution import causal_conv1d
 from .convolution import causal_conv1d_update_state_infer
+from .fill_short_context_topk import fill_short_context_topk
 from .flex_attention import flex_attention
 from .flex_attention_v2 import flex_attention_v2
 from .flex_attention_v2 import flex_attention_v2_bwd
@@ -28,9 +29,11 @@ from .gemm import mxfp8_dequant_gemm
 from .gemm import quant_batch_gemm_reduce_sum
 from .gemm import quant_gemm
 from .hc_collapse import hc_collapse
+from .indexed_gate import indexed_gate_infer
 from .indexer import indexer
 from .indexer import lightning_indexer
 from .kv_cache import store_paged_kv_cache
+from .mhc_post import mhc_post
 from .multimodal_rope_infer import multimodal_rope_infer
 from .normalization import group_rms_norm_infer
 from .normalization import layer_norm_infer
@@ -53,6 +56,7 @@ from .quantization import dynamic_quant
 from .quantization import static_quant
 from .rms_norm import rms_norm
 from .rms_norm_gated import rms_norm_gated
+from .rms_norm_indexed_scale_shift import rms_norm_indexed_scale_shift
 from .rope import rope
 from .rope_cos_sin import rope_cos_sin
 from .rope_cos_sin import vision_rope_cos_sin_2d
@@ -84,6 +88,7 @@ __all__ = [
     "diffusion_attention",
     "dynamic_quant",
     "embedding_nf4_dequant",
+    "fill_short_context_topk",
     "flash_attention",
     "flash_attention_infer",
     "flex_attention",
@@ -94,11 +99,13 @@ __all__ = [
     "group_gemm",
     "group_rms_norm_infer",
     "hc_collapse",
+    "indexed_gate_infer",
     "indexer",
     "join_prob_reject_sampling",
     "layer_norm_infer",
     "layer_norm_quant",
     "lightning_indexer",
+    "mhc_post",
     "moe_dynamic_quant",
     "multimodal_rope_infer",
     "n_gram_decode",
@@ -119,6 +126,7 @@ __all__ = [
     "residual_add_rms_norm_quant",
     "rms_norm",
     "rms_norm_gated",
+    "rms_norm_indexed_scale_shift",
     "rms_norm_infer",
     "rms_norm_quant",
     "rope",

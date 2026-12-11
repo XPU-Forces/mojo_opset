@@ -14,6 +14,7 @@ supported shapes, dtypes and options.
 | `diffusion_attention` | triton | triton |
 | `dynamic_quant` | triton, torch_npu | triton, torch_npu |
 | `embedding_nf4_dequant` | triton | triton |
+| `fill_short_context_topk` | triton | triton |
 | `flash_attention` | triton, torch_npu, native | triton, torch_npu |
 | `flash_attention_infer` | triton | triton |
 | `flex_attention` | triton | triton |
@@ -25,11 +26,13 @@ supported shapes, dtypes and options.
 | `group_gemm` | triton, torch_npu, native | triton, torch_npu |
 | `group_rms_norm_infer` | triton, torch_npu | triton, torch_npu |
 | `hc_collapse` | triton | triton |
+| `indexed_gate_infer` | triton | triton |
 | `indexer` | triton components | triton components |
 | `join_prob_reject_sampling` | triton | triton |
 | `layer_norm_infer` | triton | triton |
 | `layer_norm_quant` | torch_npu | torch_npu |
 | `lightning_indexer` | triton | triton |
+| `mhc_post` | triton | triton |
 | `moe_dynamic_quant` | triton, torch_npu | triton, torch_npu |
 | `multimodal_rope_infer` | triton | triton |
 | `n_gram_decode` | triton | triton |
@@ -49,6 +52,7 @@ supported shapes, dtypes and options.
 | `residual_add_rms_norm_infer` | triton, torch_npu | triton, torch_npu |
 | `residual_add_rms_norm_quant` | torch_npu | torch_npu |
 | `rms_norm` | triton | triton |
+| `rms_norm_indexed_scale_shift` | triton | triton |
 | `rms_norm_infer` | triton, torch_npu | triton, torch_npu |
 | `rms_norm_quant` | torch_npu | torch_npu |
 | `rope` | triton, native | triton |

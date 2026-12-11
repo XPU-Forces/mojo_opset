@@ -6,14 +6,15 @@ import torch
 import triton
 import triton.language as tl
 
-from mojo_opset.kernels._npu_triton_utils import libentry
-
 from mojo_opset.kernels._npu_triton_utils import VEC_ALIGN_BYTES
+from mojo_opset.kernels._npu_triton_utils import get_num_cores
+from mojo_opset.kernels._npu_triton_utils import libentry
 from mojo_opset.kernels._triton_utils import align
 from mojo_opset.kernels._triton_utils import ceil_div
 from mojo_opset.kernels._triton_utils import torch_to_triton_dtype
+
 COL_BLOCKING_THRESHOLD = 10240
-COL_BLOCKING_BWD_THRESHOLD = 2048
+COL_BLOCKING_BWD_THRESHOLD = 4096
 _STRIDED_MAX_D = 4096
 
 
@@ -63,6 +64,7 @@ _CASTING_MODE_NONE: tl.constexpr = tl.constexpr(-1)
 _CASTING_MODE_LLAMA: tl.constexpr = tl.constexpr(0)
 _CASTING_MODE_GEMMA: tl.constexpr = tl.constexpr(1)
 
+# Retained for group_rmsnorm.py UB budget compatibility.
 TOKEN_BLOCK_SIZE_TABLE = {
     10240: 2,
     8192: 2,
@@ -85,27 +87,176 @@ def rms_norm_fwd_heuristics(args):
             if hidden_dim <= dim_thresh:
                 return block_size
         return 1
+    return 1
+
+
+@torch._dynamo.assume_constant_result
+def _rmsnorm_vectorcores() -> int:
+    # Hardware metadata is a capture-time constant, never probed by fake kernels.
+    return int(get_num_cores("vector"))
+
+
+def _single_pass_fwd_max_cols(elem_bytes: int) -> int:
+    return 8192 if elem_bytes <= 2 else 4096
+
+
+def _select_rms_fwd_config(n_rows: int, n_cols: int, elem_bytes: int) -> Tuple[int, bool, bool]:
+    """Return (BLOCK_SIZE_M, multibuffer, enable_vf_fusion) for A5 single-pass forward."""
+    if elem_bytes <= 2:
+        if n_cols <= 128:
+            bm, mb, ef = (128 if n_rows >= 16384 else 64), True, True
+        elif n_cols <= 256:
+            bm, mb, ef = 32, True, False
+        elif n_cols <= 512:
+            bm, mb, ef = (16 if n_rows <= 2048 else 32), True, True
+        elif n_cols <= 1024:
+            bm, mb, ef = 16, True, True
+        elif n_cols <= 2048:
+            bm, mb, ef = 8, True, True
+        elif n_cols <= 3072:
+            bm, mb, ef = 8, False, True
+        elif n_cols <= 4096:
+            bm, mb, ef = 4, True, True
+        else:
+            bm, mb, ef = 2, False, True
     else:
-        return 1
+        if n_cols <= 128:
+            bm, mb, ef = 32, True, True
+        elif n_cols <= 256:
+            bm, mb, ef = 16, True, True
+        elif n_cols <= 512:
+            bm, mb, ef = 16, False, True
+        elif n_cols <= 1024:
+            bm, mb, ef = 8, True, True
+        elif n_cols <= 2048:
+            bm, mb, ef = 4, True, True
+        else:
+            bm, mb, ef = 2, True, True
+
+    if 0 < n_rows < bm:
+        bm = max(1, triton.next_power_of_2(n_rows))
+    return bm, mb, ef
+
+
+def _select_rms_bwd_config(n_rows: int, n_cols: int, elem_bytes: int) -> Tuple[int, bool, bool]:
+    """Return (BLOCK_SIZE_M, multibuffer, enable_vf_fusion) for A5 single-pass backward."""
+    if elem_bytes <= 2:
+        if n_cols <= 128:
+            bm = 32 if (4096 < n_rows <= 16384) else 64
+            mb, ef = True, True
+        elif n_cols <= 256:
+            if n_rows <= 4096:
+                bm, mb, ef = 8, True, True
+            else:
+                bm, mb, ef = 16, False, True
+        elif n_cols <= 512:
+            bm, mb, ef = 8, True, True
+        elif n_cols <= 1536:
+            bm, mb, ef = 4, True, False
+        elif n_cols <= 2048:
+            bm, mb, ef = 3, True, False
+        elif n_cols <= 3072:
+            bm, mb, ef = 2, True, True
+        else:
+            if n_rows <= 16384:
+                bm, mb, ef = 2, False, True
+            else:
+                bm, mb, ef = 1, True, False
+    else:
+        if n_cols <= 128:
+            bm, mb, ef = 32, True, True
+        elif n_cols <= 256:
+            bm, mb, ef = 8, True, True
+        elif n_cols <= 512:
+            bm, mb, ef = 4, True, True
+        elif n_cols <= 1536:
+            bm, mb, ef = 2, True, False
+        else:
+            bm, mb, ef = 1, False, True
+
+    if 0 < n_rows < bm:
+        bm = max(1, min(bm, triton.next_power_of_2(n_rows)))
+    return bm, mb, ef
 
 
 def rms_norm_bwd_heuristics(args):
-    rows_per_task = ceil_div(4096, args["n_cols"])
-    active_rows = triton.next_power_of_2(max(1, args["n_rows"]))
-    return min(rows_per_task, active_rows)
+    bm, _, _ = _select_rms_bwd_config(args["n_rows"], args["n_cols"], 2)
+    return bm
 
 
 @libentry()
-@triton.autotune(
-    configs=[
-        triton.Config({"BLOCK_SIZE_N": 2048}), 
-        triton.Config({"BLOCK_SIZE_N": 4096}), 
-        triton.Config({"BLOCK_SIZE_N": 8192}), 
-        triton.Config({"BLOCK_SIZE_N": 6144}),
-        triton.Config({"BLOCK_SIZE_N": 10240}),  
-    ],
-    key=["n_rows", "n_cols", "WEIGHT_BF16", "USE_FMA_NR"],
-)
+@triton.jit
+def _rmsnorm_single_pass_fwd_kernel(
+    Y_ptr,
+    Y_row_stride,
+    X_ptr,
+    X_row_stride,
+    W_ptr,
+    RSTD_ptr,
+    RSTD_row_stride,
+    n_rows,
+    n_cols,
+    eps,
+    offset,
+    casting_mode_int: tl.constexpr,
+    STORE_RSTD: tl.constexpr,
+    UNMASK_COLS: tl.constexpr,
+    BLOCK_SIZE_N: tl.constexpr,
+    BLOCK_SIZE_M: tl.constexpr,
+    WEIGHT_BF16: tl.constexpr = False,
+    USE_FMA_NR: tl.constexpr = False,
+):
+    pid = tl.program_id(axis=0)
+    grid_size = tl.num_programs(axis=0)
+    num_row_tasks = (n_rows + BLOCK_SIZE_M - 1) // BLOCK_SIZE_M
+
+    cols_off = tl.arange(0, BLOCK_SIZE_N)
+    if UNMASK_COLS:
+        w = tl.load(W_ptr + cols_off)
+    else:
+        cols_mask = cols_off < n_cols
+        w = tl.load(W_ptr + cols_off, mask=cols_mask, other=0.0)
+    if WEIGHT_BF16:
+        w = w.to(tl.bfloat16)
+    if casting_mode_int == _CASTING_MODE_GEMMA:
+        w = w.to(tl.float32)
+    w_eff = w + offset
+
+    inv_cols = 1.0 / n_cols
+    X_dtype = X_ptr.dtype.element_ty
+    Y_dtype = Y_ptr.dtype.element_ty
+
+    for row_task_id in range(pid, num_row_tasks, grid_size):
+        block_start_row = row_task_id * BLOCK_SIZE_M
+        rows_off = block_start_row + tl.arange(0, BLOCK_SIZE_M)
+        rows_mask = rows_off < n_rows
+        block_mask = rows_mask[:, None] if UNMASK_COLS else (rows_mask[:, None] & (cols_off[None, :] < n_cols))
+
+        x_raw = tl.load(X_ptr + rows_off[:, None] * X_row_stride + cols_off[None, :], mask=block_mask, other=0.0)
+        x_f32 = x_raw.to(tl.float32)
+
+        var = tl.sum(x_f32 * x_f32, axis=1) * inv_cols
+        _v = var + eps
+        rstd_vec = tl.rsqrt(_v)
+        if USE_FMA_NR:
+            rstd_vec = rstd_vec * tl.fma(-0.5 * _v, rstd_vec * rstd_vec, 1.5)
+        if STORE_RSTD:
+            tl.store(RSTD_ptr + rows_off * RSTD_row_stride, rstd_vec, mask=rows_mask)
+        else:
+            rstd_vec = tl.where(rows_mask, rstd_vec, 0.0)
+
+        if casting_mode_int == _CASTING_MODE_LLAMA:
+            normed = (x_f32 * rstd_vec[:, None]).to(X_dtype)
+            y = normed * w_eff[None, :]
+        elif casting_mode_int == _CASTING_MODE_GEMMA:
+            y = (x_f32 * rstd_vec[:, None]) * w_eff[None, :]
+        else:
+            y = (x_raw * rstd_vec[:, None]) * w_eff[None, :]
+
+        tl.store(Y_ptr + rows_off[:, None] * Y_row_stride + cols_off[None, :], y.to(Y_dtype), mask=block_mask)
+
+
+@libentry()
 @triton.heuristics({"BLOCK_SIZE_M": rms_norm_fwd_heuristics})
 @triton.jit
 def _rmsnorm_infer_kernel(
@@ -124,146 +275,44 @@ def _rmsnorm_infer_kernel(
 ):
     pid = tl.program_id(axis=0)
     grid_size = tl.num_programs(axis=0)
-
     num_row_tasks = (n_rows + BLOCK_SIZE_M - 1) // BLOCK_SIZE_M
 
     for row_task_id in range(pid, num_row_tasks, grid_size):
         block_start_row = row_task_id * BLOCK_SIZE_M
-
         current_row_offsets = block_start_row + tl.arange(0, BLOCK_SIZE_M)
         row_mask = current_row_offsets < n_rows
-
         ss_acc = tl.zeros((BLOCK_SIZE_M,), dtype=tl.float32)
 
         for col_offset in range(0, n_cols, BLOCK_SIZE_N):
             col_offsets = col_offset + tl.arange(0, BLOCK_SIZE_N)
             col_mask = col_offsets < n_cols
-
             x_ptrs = X_ptr + (current_row_offsets[:, None] * stride_x_row + col_offsets[None, :])
-
             x = tl.load(x_ptrs, mask=row_mask[:, None] & col_mask[None, :], other=0.0).to(tl.float32)
-
             ss_acc += tl.sum(x * x, axis=1)
 
-        ss_acc = tl.where(row_mask, ss_acc, 0)
-
-        mean_square = ss_acc / n_cols
-        _v = mean_square + eps
+        ss_acc = tl.where(row_mask, ss_acc, 0.0)
+        _v = ss_acc / n_cols + eps
         rrms = tl.rsqrt(_v)
         if USE_FMA_NR:
             rrms = rrms * tl.fma(-0.5 * _v, rrms * rrms, 1.5)
-
         rrms = tl.where(row_mask, rrms, 0.0)
 
         for col_offset in range(0, n_cols, BLOCK_SIZE_N):
             col_offsets = col_offset + tl.arange(0, BLOCK_SIZE_N)
             col_mask = col_offsets < n_cols
-
             x_ptrs = X_ptr + (current_row_offsets[:, None] * stride_x_row + col_offsets[None, :])
             w_ptrs = W_ptr + col_offsets
             y_ptrs = Y_ptr + (current_row_offsets[:, None] * stride_y_row + col_offsets[None, :])
 
-            x = tl.load(x_ptrs, mask=row_mask[:, None] & col_mask[None, :], other=0.0)
+            x_f32 = tl.load(x_ptrs, mask=row_mask[:, None] & col_mask[None, :], other=0.0).to(tl.float32)
             w = tl.load(w_ptrs, mask=col_mask, other=0.0)
-
-            x_f32 = x.to(tl.float32)
             if WEIGHT_BF16:
                 w = w.to(tl.bfloat16)
             w_f32 = w.to(tl.float32)
 
-            x_normalized = x_f32 * rrms[:, None]
+            y = (x_f32 * rrms[:, None]) * w_f32[None, :]
+            tl.store(y_ptrs, y.to(Y_ptr.dtype.element_ty), mask=row_mask[:, None] & col_mask[None, :])
 
-            y = x_normalized * w_f32[None, :]
-
-            tl.store(
-                y_ptrs,
-                y.to(Y_ptr.dtype.element_ty),
-                mask=row_mask[:, None] & col_mask[None, :],
-            )
-
-def _prune_oversized_tiles(configs, nargs, **kwargs):
-    N = kwargs["BLOCK_SIZE_N"]
-    return [
-        cfg
-        for cfg in configs
-        if cfg.kwargs.get("BLOCK_SIZE_M", 0) * N <= 1048576
-    ]
-
-@libentry()
-@triton.autotune(
-    configs=[
-        triton.Config({"BLOCK_SIZE_M": BM, "multibuffer": MF, "enable_vf_fusion": EF, })
-        for BM in [1, 2, 4, 8, 16, 32, 64, 128, 256]
-        for MF in [True, False]
-        for EF in [True, False]
-    ],
-    key=["n_rows", "n_cols", "X_ptr.dtype", "WEIGHT_BF16", "USE_FMA_NR"],
-    prune_configs_by={"early_config_prune": _prune_oversized_tiles},
-)
-@triton.jit
-def _rmsnorm_infer_kernel_single(
-    X_ptr,
-    Y_ptr,
-    W_ptr,
-    stride_x_row,
-    stride_y_row,
-    n_rows,
-    n_cols,
-    eps,
-    BLOCK_SIZE_M: tl.constexpr,
-    BLOCK_SIZE_N: tl.constexpr,
-    WEIGHT_BF16: tl.constexpr = False,
-    USE_FMA_NR: tl.constexpr = False,
-):
-    pid = tl.program_id(axis=0)
-    grid_size = tl.num_programs(axis=0)
-
-    num_row_tasks = (n_rows + BLOCK_SIZE_M - 1) // BLOCK_SIZE_M
-    
-    col_offsets = tl.arange(0, BLOCK_SIZE_N)
-    col_mask = col_offsets < n_cols
-    
-    w_ptrs = W_ptr + col_offsets
-    w = tl.load(w_ptrs, mask=col_mask, other=0.0)
-    if WEIGHT_BF16:
-        w = w.to(tl.bfloat16)
-    w_f32 = w.to(tl.float32)
-
-
-    for row_task_id in range(pid, num_row_tasks, grid_size):
-        block_start_row = row_task_id * BLOCK_SIZE_M
-
-        current_row_offsets = block_start_row + tl.arange(0, BLOCK_SIZE_M)
-        row_mask = current_row_offsets < n_rows
-
-        x_ptrs = X_ptr + (current_row_offsets[:, None] * stride_x_row + col_offsets[None, :])
-
-        x = tl.load(x_ptrs, mask=row_mask[:, None] & col_mask[None, :], other=0.0).to(tl.float32)
-
-        ss_acc = tl.sum(x * x, axis=1)
-
-        ss_acc = tl.where(row_mask, ss_acc, 0)
-
-        mean_square = ss_acc / n_cols
-        _v = mean_square + eps
-        rrms = tl.rsqrt(_v)
-        if USE_FMA_NR:
-            rrms = rrms * tl.fma(-0.5 * _v, rrms * rrms, 1.5)
-
-        rrms = tl.where(row_mask, rrms, 0.0)
-
-        y_ptrs = Y_ptr + (current_row_offsets[:, None] * stride_y_row + col_offsets[None, :])
-
-        x_normalized = x * rrms[:, None]
-
-        y = x_normalized * w_f32[None, :]
-
-        tl.store(
-            y_ptrs,
-            y.to(Y_ptr.dtype.element_ty),
-            mask=row_mask[:, None] & col_mask[None, :],
-        )
-        
 
 def rmsnorm_infer_impl(
     x: torch.Tensor,
@@ -279,36 +328,43 @@ def rmsnorm_infer_impl(
     use_w_bf16 = bool(weight_bf16 and w.dtype != torch.bfloat16)
 
     y = torch.empty_like(X_2d)
+    if n_rows == 0:
+        return y.reshape(*shape)
 
-    if n_cols > COL_BLOCKING_THRESHOLD:
-        if n_cols * 8 <= 200000:
-            BLOCK_SIZE_N = n_cols # only load X for once
-        else:
-            BLOCK_SIZE_N = COL_BLOCKING_THRESHOLD # load X for twice
-    else:
-        BLOCK_SIZE_N = align(x, n_cols, VEC_ALIGN_BYTES)
-
-    num_programs = triton.runtime.driver.active.utils.get_device_properties("npu")["num_vectorcore"]
-
-    grid = (num_programs,)
-
+    num_programs = _rmsnorm_vectorcores()
+    max_single = _single_pass_fwd_max_cols(X_2d.element_size())
     use_fma_nr = _use_rmsnorm_fma_nr()
-    if BLOCK_SIZE_N < n_cols:
-        _rmsnorm_infer_kernel[grid](
-            x,
+
+    if n_cols <= max_single:
+        block_n = align(X_2d, n_cols, VEC_ALIGN_BYTES)
+        block_m, mb, ef = _select_rms_fwd_config(n_rows, n_cols, X_2d.element_size())
+        grid = (max(1, min(num_programs, ceil_div(n_rows, block_m))),)
+        _rmsnorm_single_pass_fwd_kernel[grid](
             y,
-            w,
-            X_2d.stride(0),
             y.stride(0),
+            X_2d,
+            X_2d.stride(0),
+            w,
+            y,
+            1,
             n_rows=n_rows,
             n_cols=n_cols,
             eps=eps,
+            offset=0.0,
+            casting_mode_int=1,
+            STORE_RSTD=False,
+            UNMASK_COLS=(block_n == n_cols),
+            BLOCK_SIZE_N=block_n,
+            BLOCK_SIZE_M=block_m,
             WEIGHT_BF16=use_w_bf16,
             USE_FMA_NR=use_fma_nr,
+            multibuffer=mb,
+            enable_vf_fusion=ef,
         )
     else:
-        _rmsnorm_infer_kernel_single[grid](
-            x,
+        grid = (max(1, min(num_programs, n_rows)),)
+        _rmsnorm_infer_kernel[grid](
+            X_2d,
             y,
             w,
             X_2d.stride(0),
@@ -316,7 +372,7 @@ def rmsnorm_infer_impl(
             n_rows=n_rows,
             n_cols=n_cols,
             eps=eps,
-            BLOCK_SIZE_N=n_cols,
+            BLOCK_SIZE_N=8192,
             WEIGHT_BF16=use_w_bf16,
             USE_FMA_NR=use_fma_nr,
         )
@@ -347,7 +403,6 @@ def _rmsnorm_fwd_kernel(
 ):
     pid = tl.program_id(axis=0)
     grid_size = tl.num_programs(axis=0)
-
     num_row_tasks = (n_rows + BLOCK_SIZE_M - 1) // BLOCK_SIZE_M
 
     for row_task_id in range(pid, num_row_tasks, grid_size):
@@ -404,7 +459,6 @@ def _rmsnorm_fwd_kernel(
 
 
 @libentry()
-@triton.heuristics({"BLOCK_SIZE_M": rms_norm_bwd_heuristics})
 @triton.jit
 def _rmsnorm_bwd_kernel(
     dY_ptr,
@@ -423,30 +477,36 @@ def _rmsnorm_bwd_kernel(
     offset,
     casting_mode_int: tl.constexpr,
     X_dtype: tl.constexpr,
+    UNMASK_COLS: tl.constexpr,
     BLOCK_SIZE_N: tl.constexpr,
     BLOCK_SIZE_M: tl.constexpr,
     WEIGHT_BF16: tl.constexpr = False,
+    USE_FMA_NR: tl.constexpr = False,
 ):
     pid = tl.program_id(axis=0)
     grid_size = tl.num_programs(axis=0)
-
     num_row_tasks = (n_rows + BLOCK_SIZE_M - 1) // BLOCK_SIZE_M
 
     dW_acc = tl.zeros((BLOCK_SIZE_N,), dtype=tl.float32)
-
     cols_off = tl.arange(0, BLOCK_SIZE_N)
-    cols_mask = cols_off < n_cols
-    W_row = tl.load(W_ptr + cols_off, mask=cols_mask, other=0.0)
+    if UNMASK_COLS:
+        W_row = tl.load(W_ptr + cols_off)
+    else:
+        cols_mask = cols_off < n_cols
+        W_row = tl.load(W_ptr + cols_off, mask=cols_mask, other=0.0)
     if WEIGHT_BF16:
         W_row = W_row.to(tl.bfloat16)
     W_row_offset = W_row + offset
+    if casting_mode_int == _CASTING_MODE_GEMMA:
+        W_row_offset = W_row_offset.to(tl.float32)
+
+    inv_cols = 1.0 / n_cols
 
     for row_task_id in range(pid, num_row_tasks, grid_size):
         block_start_row = row_task_id * BLOCK_SIZE_M
-
         rows_off = block_start_row + tl.arange(0, BLOCK_SIZE_M)
         rows_mask = rows_off < n_rows
-        block_mask = rows_mask[:, None] & cols_mask[None, :]
+        block_mask = rows_mask[:, None] if UNMASK_COLS else (rows_mask[:, None] & (cols_off[None, :] < n_cols))
 
         dY_block = tl.load(dY_ptr + rows_off[:, None] * dY_row_stride + cols_off[None, :], mask=block_mask, other=0.0)
         X_block = tl.load(X_ptr + rows_off[:, None] * X_row_stride + cols_off[None, :], mask=block_mask, other=0.0)
@@ -460,8 +520,6 @@ def _rmsnorm_bwd_kernel(
             dW_acc += tl.sum(dY_block * normed_X_block.to(tl.float32), axis=0)
         elif casting_mode_int == _CASTING_MODE_GEMMA:
             dY_block_f32 = dY_block.to(tl.float32)
-            W_row_offset = W_row_offset.to(tl.float32)
-
             m_block = dY_block_f32 * W_row_offset[None, :]
             dW_acc += tl.sum(dY_block_f32 * normed_X_block, axis=0)
         else:
@@ -469,17 +527,16 @@ def _rmsnorm_bwd_kernel(
             dW_acc += tl.sum(dY_block * normed_X_block, axis=0)
 
         dot_product_vec = tl.sum(m_block * X_block_f32, axis=1)
-        rstd_vec_sq = rstd_vec * rstd_vec
-
-        term1 = rstd_vec[:, None] * m_block
-        term2 = -(1 / n_cols) * rstd_vec_sq[:, None] * rstd_vec[:, None] * dot_product_vec[:, None] * X_block_f32
-
-        dX_block = term1 + term2
+        c2 = (-inv_cols) * (rstd_vec * rstd_vec * rstd_vec * dot_product_vec)
+        dX_block = rstd_vec[:, None] * m_block + c2[:, None] * X_block_f32
 
         tl.store(dX_ptr + rows_off[:, None] * dX_row_stride + cols_off[None, :], dX_block.to(X_dtype), mask=block_mask)
 
     dW_ptr_prog = dW_ptr + pid * dW_row_stride + cols_off
-    tl.store(dW_ptr_prog, dW_acc, mask=cols_mask)
+    if UNMASK_COLS:
+        tl.store(dW_ptr_prog, dW_acc)
+    else:
+        tl.store(dW_ptr_prog, dW_acc, mask=cols_off < n_cols)
 
 
 @libentry()
@@ -504,6 +561,7 @@ def _rmsnorm_bwd_large_cols_kernel(
     BLOCK_SIZE_N: tl.constexpr,
     BLOCK_SIZE_M: tl.constexpr,
     WEIGHT_BF16: tl.constexpr = False,
+    USE_FMA_NR: tl.constexpr = False,
 ):
     pid = tl.program_id(axis=0)
     grid_size = tl.num_programs(axis=0)
@@ -581,8 +639,6 @@ def _rmsnorm_bwd_large_cols_kernel(
                 dX_ptr + rows_off[:, None] * dX_row_stride + cols_off[None, :], dX_chunk.to(X_dtype), mask=block_mask
             )
 
-            # Each program owns one partial row. The first iteration starts at
-            # zero; subsequent iterations accumulate in a fixed row-task order.
             partial_ptr = dW_ptr + pid * dW_row_stride + cols_off
             dW_existing = tl.load(partial_ptr, mask=cols_mask & (row_task_id != pid), other=0.0)
             tl.store(partial_ptr, dW_existing + dW_chunk_sum, mask=cols_mask)
@@ -772,7 +828,7 @@ def _launch_strided_rmsnorm_fwd(
     Y = torch.empty(X.shape, dtype=X.dtype, device=X.device)
     RSTD = torch.empty(n_rows, dtype=torch.float32, device=X.device) if store_rstd else torch.empty(1, dtype=torch.float32, device=X.device)
     if n_rows > 0:
-        num_programs = triton.runtime.driver.active.utils.get_device_properties("npu")["num_vectorcore"]
+        num_programs = _rmsnorm_vectorcores()
         block_d = triton.next_power_of_2(D)
         block_m = _strided_block_m(block_d)
         _strided_rmsnorm_fwd_kernel[(num_programs,)](
@@ -817,40 +873,63 @@ def rmsnorm_fwd_impl(
     use_w_bf16 = bool(weight_bf16 and W.dtype != torch.bfloat16)
     use_fma_nr = _use_rmsnorm_fma_nr()
 
-    if n_cols > COL_BLOCKING_THRESHOLD:
-        BLOCK_SIZE_N = COL_BLOCKING_THRESHOLD
-    else:
-        BLOCK_SIZE_N = align(X, n_cols, VEC_ALIGN_BYTES)
-
-    num_programs = triton.runtime.driver.active.utils.get_device_properties("npu")["num_vectorcore"]
-
-    grid = (num_programs,)
     Y = torch.empty_like(X_2d)
-
     rstd_dtype = torch.float32 if casting_mode_int in (0, 1) else X.dtype
     RSTD = torch.empty(n_rows, dtype=rstd_dtype, device=X.device)
+    if n_rows == 0:
+        return Y.reshape(*shape), RSTD
 
-    _rmsnorm_fwd_kernel[grid](
-        Y,
-        Y.stride(0),
-        X_2d,
-        X_2d.stride(0),
-        W,
-        RSTD,
-        RSTD.stride(0),
-        n_rows,
-        n_cols,
-        eps,
-        offset,
-        casting_mode_int=casting_mode_int,
-        BLOCK_SIZE_N=BLOCK_SIZE_N,
-        WEIGHT_BF16=use_w_bf16,
-        USE_FMA_NR=use_fma_nr,
-    )
+    num_programs = _rmsnorm_vectorcores()
+    max_single = _single_pass_fwd_max_cols(X_2d.element_size())
 
-    Y = Y.reshape(*shape)
+    if n_cols <= max_single:
+        block_n = align(X_2d, n_cols, VEC_ALIGN_BYTES)
+        block_m, mb, ef = _select_rms_fwd_config(n_rows, n_cols, X_2d.element_size())
+        grid = (max(1, min(num_programs, ceil_div(n_rows, block_m))),)
+        _rmsnorm_single_pass_fwd_kernel[grid](
+            Y,
+            Y.stride(0),
+            X_2d,
+            X_2d.stride(0),
+            W,
+            RSTD,
+            RSTD.stride(0),
+            n_rows,
+            n_cols,
+            eps,
+            offset,
+            casting_mode_int=casting_mode_int,
+            STORE_RSTD=True,
+            UNMASK_COLS=(block_n == n_cols),
+            BLOCK_SIZE_N=block_n,
+            BLOCK_SIZE_M=block_m,
+            WEIGHT_BF16=use_w_bf16,
+            USE_FMA_NR=use_fma_nr,
+            multibuffer=mb,
+            enable_vf_fusion=ef,
+        )
+    else:
+        block_n = COL_BLOCKING_THRESHOLD if n_cols > COL_BLOCKING_THRESHOLD else align(X_2d, n_cols, VEC_ALIGN_BYTES)
+        grid = (max(1, min(num_programs, n_rows)),)
+        _rmsnorm_fwd_kernel[grid](
+            Y,
+            Y.stride(0),
+            X_2d,
+            X_2d.stride(0),
+            W,
+            RSTD,
+            RSTD.stride(0),
+            n_rows,
+            n_cols,
+            eps,
+            offset,
+            casting_mode_int=casting_mode_int,
+            BLOCK_SIZE_N=block_n,
+            WEIGHT_BF16=use_w_bf16,
+            USE_FMA_NR=use_fma_nr,
+        )
 
-    return Y, RSTD
+    return Y.reshape(*shape), RSTD
 
 
 def rmsnorm_bwd_impl(
@@ -871,17 +950,19 @@ def rmsnorm_bwd_impl(
     W = W.contiguous()
     RSTD = RSTD.reshape(-1).contiguous()
     n_rows, n_cols = dY_2d.shape
+    if n_rows == 0:
+        return torch.empty_like(X_2d).reshape(*shape), torch.zeros_like(W)
 
-    num_programs = triton.runtime.driver.active.utils.get_device_properties("npu")["num_vectorcore"]
+    num_cores = _rmsnorm_vectorcores()
     X_dtype_triton = torch_to_triton_dtype[X_dtype]
-
-    grid = (num_programs,)
-
     dX_2d = torch.empty_like(X_2d)
 
     if n_cols <= COL_BLOCKING_BWD_THRESHOLD:
-        _dW = torch.zeros((num_programs, n_cols), dtype=torch.float32, device=W.device)
-        _rmsnorm_bwd_kernel[grid](
+        block_n = align(X_2d, n_cols, VEC_ALIGN_BYTES)
+        block_m, mb, ef = _select_rms_bwd_config(n_rows, n_cols, X_2d.element_size())
+        num_partials = max(1, min(num_cores, ceil_div(n_rows, block_m)))
+        _dW = torch.empty((num_partials, n_cols), dtype=torch.float32, device=W.device)
+        _rmsnorm_bwd_kernel[(num_partials,)](
             dY_2d,
             dY_2d.stride(0),
             dX_2d,
@@ -898,17 +979,15 @@ def rmsnorm_bwd_impl(
             offset,
             casting_mode_int,
             X_dtype_triton,
-            BLOCK_SIZE_N=align(X_2d, n_cols, VEC_ALIGN_BYTES),
+            UNMASK_COLS=(block_n == n_cols),
+            BLOCK_SIZE_N=block_n,
+            BLOCK_SIZE_M=block_m,
+            multibuffer=mb,
+            enable_vf_fusion=ef,
         )
-        dW = _dW.sum(dim=0).to(W.dtype)
     else:
-        if n_rows == 0:
-            return dX_2d.reshape(*shape), torch.zeros_like(W)
-        # Bound scratch to one FP32 partial row per active vector-core program,
-        # independent of token count; every active program writes every column.
-        num_partials = min(num_programs, ceil_div(n_rows, 2))
+        num_partials = max(1, min(num_cores, ceil_div(n_rows, 2)))
         _dW = torch.empty((num_partials, n_cols), dtype=torch.float32, device=W.device)
-
         _rmsnorm_bwd_large_cols_kernel[(num_partials,)](
             dY_2d,
             dY_2d.stride(0),
@@ -926,23 +1005,12 @@ def rmsnorm_bwd_impl(
             offset,
             casting_mode_int,
             X_dtype_triton,
-            BLOCK_SIZE_N=COL_BLOCKING_BWD_THRESHOLD,
+            BLOCK_SIZE_N=2048,
             BLOCK_SIZE_M=2,
         )
 
-        dW = torch.empty_like(W)
-        _rmsnorm_reduce_dw_kernel[(triton.cdiv(n_cols, 128),)](
-            _dW,
-            dW,
-            n_cols,
-            num_partials,
-            BLOCK_PARTIALS=triton.next_power_of_2(num_partials),
-            BLOCK_SIZE_N=128,
-        )
-
-    dX = dX_2d.reshape(*shape)
-
-    return dX, dW
+    dW = rms_norm_dw_reduce(_dW, W.dtype)
+    return dX_2d.reshape(*shape), dW
 
 
 def rmsnorm_train_fwd_impl(
@@ -984,23 +1052,23 @@ def _rms_norm_fwd_fake(
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     del weight, eps, weight_bf16
     rows = x.numel() // x.shape[-1]
-    return (torch.empty_like(x, memory_format=torch.contiguous_format),
-            torch.empty(rows, dtype=torch.float32, device=x.device))
+    return (
+        torch.empty_like(x, memory_format=torch.contiguous_format),
+        torch.empty(rows, dtype=torch.float32, device=x.device),
+    )
 
 
 rms_norm_fwd.supports_weight_bf16 = True
 
 
-@torch._dynamo.assume_constant_result
-def _rmsnorm_vectorcores():
-    # Hardware metadata is a capture-time constant, never probed by fake kernels.
-    return int(triton.runtime.driver.active.utils.get_device_properties("npu")["num_vectorcore"])
-
-
 @torch.library.custom_op("mojo_npu_triton_a5::rms_norm_bwd_partial", mutates_args=())
 def rms_norm_bwd_partial(
-    grad_output: torch.Tensor, x: torch.Tensor, weight: torch.Tensor,
-    rstd: torch.Tensor, num_programs: int, weight_bf16: bool = False,
+    grad_output: torch.Tensor,
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    rstd: torch.Tensor,
+    num_programs: int,
+    weight_bf16: bool = False,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     rows, cols = x.shape
     grad_x = torch.empty_like(x)
@@ -1009,17 +1077,41 @@ def rms_norm_bwd_partial(
     partial = torch.empty((num_programs, cols), dtype=torch.float32, device=weight.device)
     use_w_bf16 = bool(weight_bf16 and weight.dtype != torch.bfloat16)
     args = (
-        grad_output, grad_output.stride(0), grad_x, grad_x.stride(0),
-        x, x.stride(0), weight, rstd, rstd.stride(0), partial, partial.stride(0),
-        rows, cols, 0.0, 1, torch_to_triton_dtype[x.dtype],
+        grad_output,
+        grad_output.stride(0),
+        grad_x,
+        grad_x.stride(0),
+        x,
+        x.stride(0),
+        weight,
+        rstd,
+        rstd.stride(0),
+        partial,
+        partial.stride(0),
+        rows,
+        cols,
+        0.0,
+        1,
+        torch_to_triton_dtype[x.dtype],
     )
     if cols <= COL_BLOCKING_BWD_THRESHOLD:
+        block_n = align(x, cols, VEC_ALIGN_BYTES)
+        block_m, mb, ef = _select_rms_bwd_config(rows, cols, x.element_size())
         _rmsnorm_bwd_kernel[(num_programs,)](
-            *args, BLOCK_SIZE_N=align(x, cols, VEC_ALIGN_BYTES), WEIGHT_BF16=use_w_bf16,
+            *args,
+            UNMASK_COLS=(block_n == cols),
+            BLOCK_SIZE_N=block_n,
+            BLOCK_SIZE_M=block_m,
+            WEIGHT_BF16=use_w_bf16,
+            multibuffer=mb,
+            enable_vf_fusion=ef,
         )
     else:
         _rmsnorm_bwd_large_cols_kernel[(num_programs,)](
-            *args, BLOCK_SIZE_N=COL_BLOCKING_BWD_THRESHOLD, BLOCK_SIZE_M=2, WEIGHT_BF16=use_w_bf16,
+            *args,
+            BLOCK_SIZE_N=2048,
+            BLOCK_SIZE_M=2,
+            WEIGHT_BF16=use_w_bf16,
         )
     return grad_x, partial
 
@@ -1036,10 +1128,17 @@ def _rms_norm_bwd_partial_fake(grad_output, x, weight, rstd, num_programs, weigh
 @torch.library.custom_op("mojo_npu_triton_a5::rms_norm_dw_reduce", mutates_args=())
 def rms_norm_dw_reduce(partial: torch.Tensor, output_dtype: torch.dtype) -> torch.Tensor:
     num_partials, cols = partial.shape
+    if num_partials == 1:
+        return partial[0].clone() if partial.dtype == output_dtype else partial[0].to(output_dtype)
     grad_weight = torch.empty(cols, dtype=output_dtype, device=partial.device)
-    _rmsnorm_reduce_dw_kernel[(triton.cdiv(cols, 128),)](
-        partial, grad_weight, cols, num_partials,
-        BLOCK_PARTIALS=triton.next_power_of_2(num_partials), BLOCK_SIZE_N=128,
+    block_n = min(128, max(16, triton.next_power_of_2(cols)))
+    _rmsnorm_reduce_dw_kernel[(triton.cdiv(cols, block_n),)](
+        partial,
+        grad_weight,
+        cols,
+        num_partials,
+        BLOCK_PARTIALS=triton.next_power_of_2(num_partials),
+        BLOCK_SIZE_N=block_n,
     )
     return grad_weight
 
@@ -1117,7 +1216,7 @@ def rms_norm_bwd(
     if rows == 0:
         return torch.empty(x.shape, dtype=x.dtype, device=x.device), torch.zeros_like(weight)
     rstd = rstd.reshape(-1).contiguous()
-    num_programs = _rmsnorm_vectorcores()
+    num_cores = _rmsnorm_vectorcores()
 
     if not x.is_contiguous():
         thd = _extract_outer_strided_thd(x)
@@ -1132,18 +1231,21 @@ def rms_norm_bwd(
                 else:
                     dy_in, stride_dyt, stride_dyh = grad_output.contiguous(), H * D, D
             grad_x, partial = strided_rms_norm_bwd_partial(
-                dy_in, x, weight, rstd, T, H, D, stride_xt, stride_xh, stride_dyt, stride_dyh, num_programs, weight_bf16
+                dy_in, x, weight, rstd, T, H, D, stride_xt, stride_xh, stride_dyt, stride_dyh, num_cores, weight_bf16
             )
-            grad_weight = partial.sum(dim=0).to(weight.dtype)
+            grad_weight = rms_norm_dw_reduce(partial, weight.dtype)
             return grad_x, grad_weight
 
     x_2d = x.reshape(-1, cols).contiguous()
     grad_2d = grad_output.reshape(-1, cols).contiguous()
-    large = cols > COL_BLOCKING_BWD_THRESHOLD
-    if large:
-        num_programs = min(num_programs, (rows + 1) // 2)
+    if cols <= COL_BLOCKING_BWD_THRESHOLD:
+        block_m, _, _ = _select_rms_bwd_config(rows, cols, x_2d.element_size())
+        num_programs = max(1, min(num_cores, ceil_div(rows, block_m)))
+    else:
+        num_programs = max(1, min(num_cores, (rows + 1) // 2))
+
     grad_x, partial = rms_norm_bwd_partial(grad_2d, x_2d, weight, rstd, num_programs, weight_bf16)
-    grad_weight = rms_norm_dw_reduce(partial, weight.dtype) if large else partial.sum(dim=0).to(weight.dtype)
+    grad_weight = rms_norm_dw_reduce(partial, weight.dtype)
     return grad_x.reshape(x.shape), grad_weight
 
 
@@ -1156,7 +1258,9 @@ def rms_norm_infer_fwd(
         if thd is not None:
             y, _ = _launch_strided_rmsnorm_fwd(x, weight, eps, thd, store_rstd=False, weight_bf16=weight_bf16)
             return y
-    return rmsnorm_infer_impl(x.contiguous(), weight.contiguous(), eps, weight_bf16=weight_bf16)
+    x_c = x if x.is_contiguous() else x.contiguous()
+    w_c = weight if weight.is_contiguous() else weight.contiguous()
+    return rmsnorm_infer_impl(x_c, w_c, eps, weight_bf16=weight_bf16)
 
 
 @rms_norm_infer_fwd.register_fake

@@ -16,6 +16,7 @@ OPS = {
     "n_gram_decode": "over_encoding.n_gram",
     "embedding_nf4_dequant": "over_encoding.embedding",
     "over_encoding_decode": "over_encoding.fused_over_encoding",
+    "indexed_gate_infer": "indexed_gate",
     "lightning_indexer": "lightning_indexer",
     "store_lowrank": "store_lowrank",
     "store_paged_kv_cache": "kv_cache",
@@ -33,6 +34,7 @@ OPS = {
     "apply_penalties_temperature": "sample",
     "group_gemm": "group_gemm",
     "hc_collapse": "hc_collapse",
+    "mhc_post": "mhc_post",
     "quant_gemm": "int8_gemm",
     "static_quant": "quant",
     "dequant": "quant",
@@ -40,6 +42,7 @@ OPS = {
     "causal_conv1d_update_state_infer": "convolution",
     "layer_norm_infer": "layernorm",
     "rms_norm_infer": "rmsnorm",
+    "rms_norm_indexed_scale_shift": "rms_norm_indexed_scale_shift",
     "group_rms_norm_infer": "group_rmsnorm",
     "residual_add_layer_norm_infer": "fused_add_layernorm",
     "residual_add_rms_norm_infer": "fused_add_rmsnorm",
@@ -54,6 +57,7 @@ OPS = {
     "rms_norm_gated": "rms_norm_gated",
     "swa": "swa",
     "rope": "rope",
+    "fill_short_context_topk": "fill_short_context_topk",
 }
 
 # Add only differences once specialized wrappers exist, for example:

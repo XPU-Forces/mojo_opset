@@ -544,6 +544,48 @@ operators:
             - tests/performance/modules/test_over_encoding.py
           950/performance:
             - tests/performance/modules/test_over_encoding.py
+  fill_short_context_topk:
+    rules:
+      - paths:
+          - mojo_opset/functions/fill_short_context_topk.py
+          - mojo_opset/kernels/torch/fill_short_context_topk.py
+        jobs:
+          910b/performance:
+            - tests/performance/functions/test_fill_short_context_topk.py
+          910b/triton:
+            - tests/functions/test_fill_short_context_topk.py
+          950/performance:
+            - tests/performance/functions/test_fill_short_context_topk.py
+          950/triton:
+            - tests/functions/test_fill_short_context_topk.py
+      - paths:
+          - mojo_opset/kernels/npu_a2_triton/fill_short_context_topk.py
+        jobs:
+          910b/performance:
+            - tests/performance/functions/test_fill_short_context_topk.py
+          910b/triton:
+            - tests/functions/test_fill_short_context_topk.py
+      - paths:
+          - mojo_opset/kernels/npu_a5_triton/fill_short_context_topk.py
+        jobs:
+          950/performance:
+            - tests/performance/functions/test_fill_short_context_topk.py
+          950/triton:
+            - tests/functions/test_fill_short_context_topk.py
+      - paths:
+          - tests/functions/test_fill_short_context_topk.py
+        jobs:
+          910b/triton:
+            - tests/functions/test_fill_short_context_topk.py
+          950/triton:
+            - tests/functions/test_fill_short_context_topk.py
+      - paths:
+          - tests/performance/functions/test_fill_short_context_topk.py
+        jobs:
+          910b/performance:
+            - tests/performance/functions/test_fill_short_context_topk.py
+          950/performance:
+            - tests/performance/functions/test_fill_short_context_topk.py
   flash_attention:
     rules:
       - paths:
@@ -1079,6 +1121,47 @@ operators:
             - tests/performance/modules/test_gemm.py
           950/performance:
             - tests/performance/modules/test_gemm.py
+  indexed_gate_infer:
+    rules:
+      - paths:
+          - mojo_opset/functions/indexed_gate.py
+          - mojo_opset/kernels/torch/indexed_gate.py
+          - mojo_opset/kernels/torch/__init__.py
+          - tests/functions/test_indexed_gate.py
+        jobs:
+          910b/triton:
+            - tests/functions/test_indexed_gate.py
+          950/triton:
+            - tests/functions/test_indexed_gate.py
+          910b/performance:
+            - tests/performance/functions/test_indexed_gate.py
+          950/performance:
+            - tests/performance/functions/test_indexed_gate.py
+      - paths:
+          - mojo_opset/config/npu_a2.yaml
+          - mojo_opset/kernels/npu_a2_triton/__init__.py
+          - mojo_opset/kernels/npu_a2_triton/indexed_gate.py
+        jobs:
+          910b/triton:
+            - tests/functions/test_indexed_gate.py
+          910b/performance:
+            - tests/performance/functions/test_indexed_gate.py
+      - paths:
+          - mojo_opset/config/npu_a5.yaml
+          - mojo_opset/kernels/npu_a5_triton/__init__.py
+          - mojo_opset/kernels/npu_a5_triton/indexed_gate.py
+        jobs:
+          950/triton:
+            - tests/functions/test_indexed_gate.py
+          950/performance:
+            - tests/performance/functions/test_indexed_gate.py
+      - paths:
+          - tests/performance/functions/test_indexed_gate.py
+        jobs:
+          910b/performance:
+            - tests/performance/functions/test_indexed_gate.py
+          950/performance:
+            - tests/performance/functions/test_indexed_gate.py
   group_rms_norm_infer:
     rules:
       - paths:
@@ -1537,6 +1620,49 @@ operators:
             - tests/performance/modules/test_indexer.py
           950/performance:
             - tests/performance/modules/test_indexer.py
+  mhc_post:
+    rules:
+      - paths:
+          - mojo_opset/functions/mhc_post.py
+          - mojo_opset/kernels/_npu_triton_utils.py
+          - mojo_opset/kernels/torch/mhc_post.py
+        jobs:
+          910b/performance:
+            - tests/performance/functions/test_mhc_post.py
+          910b/triton:
+            - tests/functions/test_mhc_post.py
+          950/performance:
+            - tests/performance/functions/test_mhc_post.py
+          950/triton:
+            - tests/functions/test_mhc_post.py
+      - paths:
+          - mojo_opset/kernels/npu_a2_triton/mhc_post.py
+        jobs:
+          910b/performance:
+            - tests/performance/functions/test_mhc_post.py
+          910b/triton:
+            - tests/functions/test_mhc_post.py
+      - paths:
+          - mojo_opset/kernels/npu_a5_triton/mhc_post.py
+        jobs:
+          950/performance:
+            - tests/performance/functions/test_mhc_post.py
+          950/triton:
+            - tests/functions/test_mhc_post.py
+      - paths:
+          - tests/functions/test_mhc_post.py
+        jobs:
+          910b/triton:
+            - tests/functions/test_mhc_post.py
+          950/triton:
+            - tests/functions/test_mhc_post.py
+      - paths:
+          - tests/performance/functions/test_mhc_post.py
+        jobs:
+          910b/performance:
+            - tests/performance/functions/test_mhc_post.py
+          950/performance:
+            - tests/performance/functions/test_mhc_post.py
   moe_dynamic_quant:
     rules:
       - paths:
@@ -3090,6 +3216,48 @@ operators:
             - tests/performance/functions/test_rms_norm_gated.py
           950/performance:
             - tests/performance/functions/test_rms_norm_gated.py
+  rms_norm_indexed_scale_shift:
+    rules:
+      - paths:
+          - mojo_opset/functions/rms_norm_indexed_scale_shift.py
+          - mojo_opset/kernels/_npu_triton_utils.py
+          - mojo_opset/kernels/torch/__init__.py
+          - mojo_opset/kernels/torch/rms_norm_indexed_scale_shift.py
+          - tests/functions/test_rms_norm_indexed_scale_shift.py
+        jobs:
+          910b/triton:
+            - tests/functions/test_rms_norm_indexed_scale_shift.py
+          950/triton:
+            - tests/functions/test_rms_norm_indexed_scale_shift.py
+          910b/performance:
+            - tests/performance/functions/test_rms_norm_indexed_scale_shift.py
+          950/performance:
+            - tests/performance/functions/test_rms_norm_indexed_scale_shift.py
+      - paths:
+          - mojo_opset/config/npu_a2.yaml
+          - mojo_opset/kernels/npu_a2_triton/__init__.py
+          - mojo_opset/kernels/npu_a2_triton/rms_norm_indexed_scale_shift.py
+        jobs:
+          910b/triton:
+            - tests/functions/test_rms_norm_indexed_scale_shift.py
+          910b/performance:
+            - tests/performance/functions/test_rms_norm_indexed_scale_shift.py
+      - paths:
+          - mojo_opset/config/npu_a5.yaml
+          - mojo_opset/kernels/npu_a5_triton/__init__.py
+          - mojo_opset/kernels/npu_a5_triton/rms_norm_indexed_scale_shift.py
+        jobs:
+          950/triton:
+            - tests/functions/test_rms_norm_indexed_scale_shift.py
+          950/performance:
+            - tests/performance/functions/test_rms_norm_indexed_scale_shift.py
+      - paths:
+          - tests/performance/functions/test_rms_norm_indexed_scale_shift.py
+        jobs:
+          910b/performance:
+            - tests/performance/functions/test_rms_norm_indexed_scale_shift.py
+          950/performance:
+            - tests/performance/functions/test_rms_norm_indexed_scale_shift.py
   rms_norm_infer:
     rules:
       - paths:
