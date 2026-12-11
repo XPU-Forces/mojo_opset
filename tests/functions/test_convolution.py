@@ -320,3 +320,114 @@ def test_final_state_history(accuracy_backend, lengths, with_history, dtype):
         prefix = history[i] if with_history else torch.zeros_like(history[i])
         expected.append(torch.cat((prefix, x[0, start:end].T), dim=-1)[:, -(width - 1) :])
     torch.testing.assert_close(final, torch.stack(expected), rtol=0, atol=0)
+
+
+INFER_CASES = [
+    # tokens, channels, width, activation, bias, residual
+    (64, 128, 4, None, False, False),
+    (31, 17, 3, "silu", True, True),
+    (500, 64, 3, "swish", True, False),
+    (1446, 256, 4, None, False, True),
+]
+
+
+@pytest.mark.api("functions.causal_conv1d_fwd")
+@pytest.mark.accuracy
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("state,varlen", [(False, False), (True, False), (False, True), (True, True)])
+@pytest.mark.parametrize("tokens,channels,width,activation,bias,residual", INFER_CASES)
+def test_causal_conv1d_fwd_accuracy(
+    accuracy_backend, dtype, state, varlen, tokens, channels, width, activation, bias, residual
+):
+    implementation, _, device = accuracy_backend
+    generator = torch.Generator().manual_seed(43)
+    batches = 1 if varlen else 2
+    # The first two packed sequences are shorter than every width above.
+    cu_seqlens = torch.tensor([0, 2, 5, tokens], device=device, dtype=torch.int32) if varlen else None
+
+    def tensor(*shape):
+        return torch.randn(shape, generator=generator).to(device=device, dtype=dtype)
+
+    options = dict(
+        bias=tensor(channels) if bias else None,
+        residual=tensor(batches, tokens, channels) if residual else None,
+        initial_state=tensor(batches if cu_seqlens is None else cu_seqlens.numel() - 1, channels, width) if state else None,
+        activation=activation,
+        cu_seqlens=cu_seqlens,
+    )
+    x, weight = tensor(batches, tokens, channels), tensor(channels, width)
+    # Forward-only op: outputs carry no gradient to check.
+    check_dual_reference(F.causal_conv1d_fwd, (x, weight), implementation=implementation, backward=False, **options)
+
+
+@pytest.mark.api("functions.causal_conv1d_fwd")
+@pytest.mark.accuracy
+def test_causal_conv1d_fwd_strided_input(accuracy_backend):
+    implementation, _, device = accuracy_backend
+    x = torch.randn(2, 64, 17, device=device).transpose(1, 2)
+    weight = torch.randn(64, 4, device=device)
+    actual = F.causal_conv1d_fwd(x, weight, activation="silu", implementation=implementation)
+    assert actual.is_contiguous()
+    check_dual_reference(F.causal_conv1d_fwd, (x, weight), implementation=implementation, activation="silu", backward=False)
+
+
+@pytest.mark.api("functions.causal_conv1d_fwd")
+@pytest.mark.accuracy
+def test_causal_conv1d_fwd_initial_state(accuracy_backend):
+    implementation, _, device = accuracy_backend
+    x = torch.randn(2, 16, 64, device=device)
+    weight = torch.randn(64, 4, device=device)
+    full = F.causal_conv1d_fwd(x, weight, implementation=implementation)
+
+    # Slots 1..width-1 hold the width-1 tokens before the second chunk; slot 0 is padding.
+    width = weight.shape[1]
+    state = torch.nn.functional.pad(x[:, 6 - (width - 1) : 6].transpose(1, 2), (1, 0))
+    state[:, :, 0] = 1e4
+    split = torch.cat(
+        (
+            F.causal_conv1d_fwd(x[:, :6], weight, implementation=implementation),
+            F.causal_conv1d_fwd(x[:, 6:], weight, initial_state=state, implementation=implementation),
+        ),
+        dim=1,
+    )
+    assert_close(split, full)
+
+
+@pytest.mark.api("functions.causal_conv1d_fwd")
+def test_causal_conv1d_fwd_compile_matches_eager(accuracy_backend):
+    implementation, _, device = accuracy_backend
+    preload("causal_conv1d_fwd", implementation=implementation)
+    x = torch.randn(2, 17, 64, device=device)
+    inputs = (x, torch.randn(64, 4, device=device), torch.randn(64, device=device), torch.randn_like(x), torch.randn(2, 64, 4, device=device))
+
+    def run(x, weight, bias, residual, state):
+        return functions.causal_conv1d_fwd(
+            x, weight, bias, residual=residual, initial_state=state, activation="silu", implementation=implementation
+        )
+
+    try:
+        assert_close(compile_fullgraph(run)(*inputs), run(*inputs), rtol=0, atol=0)
+    finally:
+        torch._dynamo.reset()
+
+
+@pytest.mark.api("functions.causal_conv1d_fwd")
+def test_causal_conv1d_fwd_rejects_invalid_inputs(accuracy_backend):
+    device = accuracy_backend[2]
+    x = torch.randn(2, 8, 16, device=device)
+    weight = torch.randn(16, 4, device=device)
+    cu = torch.tensor([0, 3, 8], device=device, dtype=torch.int32)
+    invalid = [
+        (x, weight[:8], {}),
+        (x, weight, dict(activation="relu")),
+        (x, weight, dict(bias=torch.randn(8, device=device))),
+        (x, weight, dict(residual=x[:, :4])),
+        (x, weight, dict(initial_state=torch.randn(2, 16, 3, device=device))),
+        (x, weight, dict(cu_seqlens=cu)),
+        (x[:1], weight, dict(cu_seqlens=cu, initial_state=torch.randn(3, 16, 4, device=device))),
+    ]
+    for call_x, call_weight, options in invalid:
+        with pytest.raises(ValueError):
+            F.causal_conv1d_fwd(call_x, call_weight, **options)
+    with pytest.raises(RuntimeError):
+        F.causal_conv1d_fwd(x.requires_grad_(), weight)
