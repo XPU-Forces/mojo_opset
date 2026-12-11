@@ -94,10 +94,18 @@ def flex_attention_kernel(
     pid = tl.program_id(0).to(tl.int32)
     num_core = tl.num_programs(0).to(tl.int32)
 
+    # Q block is the slowest dimension of the task walk and the heads are the
+    # fastest, so the tasks of one Q block land in the same round of cores and
+    # share what they read: the partial-mask tile is addressed by the Q block
+    # alone, and a K/V tile by off_hq // GQA_SHARED_HEADS, i.e. the heads of one
+    # GQA group read the very same bytes. With the Q block innermost those tasks
+    # were NUM_Q_BLOCKS apart and the reuse always missed L2 on long sequences.
+    num_zh = NUM_TASKS // NUM_Q_BLOCKS  # Z * Q_HEAD
     for task_id in range(pid, NUM_TASKS, num_core):
-        q_start = task_id % NUM_Q_BLOCKS
-        off_z = (task_id // NUM_Q_BLOCKS) // Q_HEAD
-        off_hq = (task_id // NUM_Q_BLOCKS) % Q_HEAD
+        q_start = task_id // num_zh
+        off_zh = task_id % num_zh
+        off_z = off_zh // Q_HEAD
+        off_hq = off_zh % Q_HEAD
         off_hkv = off_hq // GQA_SHARED_HEADS
 
         off_z = off_z.to(tl.int64)
