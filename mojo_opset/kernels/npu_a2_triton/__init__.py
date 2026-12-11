@@ -54,6 +54,7 @@ OPS = {
     "swiglu": "swiglu",
     "situ_and_mul": "situ_and_mul",
     "rms_norm": "rmsnorm",
+    "kpool_decode_update_and_maybe_write_cache_batched": "kpool_decode_update_and_maybe_write_cache_batched",
     "swa": "swa",
     "rope": "rope",
 }
