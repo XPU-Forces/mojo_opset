@@ -34,6 +34,7 @@ OPS = {
     "paged_decode_gqa_infer": "paged_attention",
     "paged_prefill_gqa_infer": "paged_attention",
     "paged_prefill_swa_infer": "paged_attention",
+    "prepare_indexer_indices": "prepare_indexer_indices",
     "paged_decode_swa_infer": "paged_attention",
     "prefill_gqa_infer": "paged_attention",
     "store_paged_kv_cache": "kv_cache",

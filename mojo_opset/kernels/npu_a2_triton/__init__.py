@@ -25,6 +25,7 @@ OPS = {
     "paged_decode_gqa_infer": "flash_attention",
     "paged_prefill_gqa_infer": "flash_attention",
     "paged_prefill_swa_infer": "swa",
+    "prepare_indexer_indices": "prepare_indexer_indices",
     "paged_decode_swa_infer": "swa",
     "top_k_sampling": "sample",
     "top_p_sampling": "sample",
