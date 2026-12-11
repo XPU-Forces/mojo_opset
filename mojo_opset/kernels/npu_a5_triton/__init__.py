@@ -41,6 +41,7 @@ OPS = {
     "dynamic_quant": "quant",
     "causal_conv1d_update_state_infer": "convolution",
     "layer_norm_infer": "layernorm",
+    "kimi_rms_norm": "kimi_rms_norm",
     "rms_norm_infer": "rmsnorm",
     "rms_norm_indexed_scale_shift": "rms_norm_indexed_scale_shift",
     "group_rms_norm_infer": "group_rmsnorm",
