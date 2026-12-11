@@ -1382,6 +1382,50 @@ operators:
             - tests/performance/modules/test_sampling.py
           950/performance:
             - tests/performance/modules/test_sampling.py
+  l2_norm:
+    rules:
+      - paths:
+          - mojo_opset/functions/l2_norm.py
+          - mojo_opset/kernels/_npu_triton_utils.py
+          - mojo_opset/kernels/_triton_utils.py
+          - mojo_opset/kernels/torch/l2_norm.py
+        jobs:
+          910b/performance:
+            - tests/performance/functions/test_l2_norm.py
+          910b/triton:
+            - tests/functions/test_l2_norm.py
+          950/performance:
+            - tests/performance/functions/test_l2_norm.py
+          950/triton:
+            - tests/functions/test_l2_norm.py
+      - paths:
+          - mojo_opset/kernels/npu_a2_triton/l2_norm.py
+        jobs:
+          910b/performance:
+            - tests/performance/functions/test_l2_norm.py
+          910b/triton:
+            - tests/functions/test_l2_norm.py
+      - paths:
+          - mojo_opset/kernels/npu_a5_triton/l2_norm.py
+        jobs:
+          950/performance:
+            - tests/performance/functions/test_l2_norm.py
+          950/triton:
+            - tests/functions/test_l2_norm.py
+      - paths:
+          - tests/functions/test_l2_norm.py
+        jobs:
+          910b/triton:
+            - tests/functions/test_l2_norm.py
+          950/triton:
+            - tests/functions/test_l2_norm.py
+      - paths:
+          - tests/performance/functions/test_l2_norm.py
+        jobs:
+          910b/performance:
+            - tests/performance/functions/test_l2_norm.py
+          950/performance:
+            - tests/performance/functions/test_l2_norm.py
   layer_norm_infer:
     rules:
       - paths:
