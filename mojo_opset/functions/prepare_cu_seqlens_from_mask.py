@@ -43,7 +43,8 @@ def prepare_cu_seqlens_from_mask(
     )
 
     if implementation == "torch":
-        return load_impl("prepare_cu_seqlens_from_mask", "torch")(mask, dtype)
+        forward, _ = load_impl("prepare_cu_seqlens_from_mask", "torch")
+        return forward(mask, dtype)
     if implementation == "triton":
         if mask.device.type != "npu":
             raise ValueError("implementation='triton' requires an NPU tensor")
@@ -52,8 +53,11 @@ def prepare_cu_seqlens_from_mask(
                 "triton path requires a 2-D mask with dtype in "
                 f"{_TRITON_DTYPES} and output dtype in {_TRITON_OUT_DTYPES}"
             )
-        return load_impl("prepare_cu_seqlens_from_mask", "triton")(mask, dtype)
+        forward, _ = load_impl("prepare_cu_seqlens_from_mask", "triton")
+        return forward(mask, dtype)
 
     if mask.device.type == "npu" and triton_ok:
-        return load_impl("prepare_cu_seqlens_from_mask")(mask, dtype)
-    return load_impl("prepare_cu_seqlens_from_mask", "torch")(mask, dtype)
+        forward, _ = load_impl("prepare_cu_seqlens_from_mask")
+        return forward(mask, dtype)
+    forward, _ = load_impl("prepare_cu_seqlens_from_mask", "torch")
+    return forward(mask, dtype)
