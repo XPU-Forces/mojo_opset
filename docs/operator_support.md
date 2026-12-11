@@ -29,6 +29,7 @@ supported shapes, dtypes and options.
 | `indexed_gate_infer` | triton | triton |
 | `indexer` | triton components | triton components |
 | `join_prob_reject_sampling` | triton | triton |
+| `kpool_compress_and_write_cache` | triton | triton |
 | `layer_norm_infer` | triton | triton |
 | `layer_norm_quant` | torch_npu | torch_npu |
 | `lightning_indexer` | triton | triton |

@@ -32,6 +32,7 @@ from .hc_collapse import hc_collapse
 from .indexed_gate import indexed_gate_infer
 from .indexer import indexer
 from .indexer import lightning_indexer
+from .kv_cache import kpool_compress_and_write_cache
 from .kv_cache import store_paged_kv_cache
 from .mhc_post import mhc_post
 from .multimodal_rope_infer import multimodal_rope_infer
@@ -101,6 +102,7 @@ __all__ = [
     "indexed_gate_infer",
     "indexer",
     "join_prob_reject_sampling",
+    "kpool_compress_and_write_cache",
     "layer_norm_infer",
     "layer_norm_quant",
     "lightning_indexer",
