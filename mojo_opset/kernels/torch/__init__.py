@@ -36,6 +36,8 @@ OPS = {
     "paged_prefill_swa_infer": "paged_attention",
     "paged_decode_swa_infer": "paged_attention",
     "prefill_gqa_infer": "paged_attention",
+    "prepare_lens_from_mask": "prepare_lens_from_mask",
+    "prepare_cu_seqlens_from_mask": "prepare_cu_seqlens_from_mask",
     "store_paged_kv_cache": "kv_cache",
     "quant_batch_gemm_reduce_sum": "gemm",
     "top_k_sampling": "sampling",

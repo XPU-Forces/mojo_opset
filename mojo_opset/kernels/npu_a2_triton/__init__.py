@@ -26,6 +26,8 @@ OPS = {
     "paged_prefill_gqa_infer": "flash_attention",
     "paged_prefill_swa_infer": "swa",
     "paged_decode_swa_infer": "swa",
+    "prepare_lens_from_mask": "prepare_lens_from_mask",
+    "prepare_cu_seqlens_from_mask": "prepare_cu_seqlens_from_mask",
     "top_k_sampling": "sample",
     "top_p_sampling": "sample",
     "top_p_filter": "sample",
