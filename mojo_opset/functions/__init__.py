@@ -30,6 +30,7 @@ from .gemm import quant_batch_gemm_reduce_sum
 from .gemm import quant_gemm
 from .hc_collapse import hc_collapse
 from .indexed_gate import indexed_gate_infer
+from .indexed_scale_shift_ import indexed_scale_shift_
 from .indexer import indexer
 from .indexer import lightning_indexer
 from .kv_cache import store_paged_kv_cache
@@ -75,6 +76,7 @@ from .swiglu import swiglu
 from .topk import topk_infer
 
 __all__ = [
+    "indexed_scale_shift_",
     "gemm",
     "mxfp8_dequant_gemm",
     "mxfp4_gemm",
