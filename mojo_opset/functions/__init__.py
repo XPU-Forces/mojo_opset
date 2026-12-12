@@ -34,6 +34,7 @@ from .indexer import indexer
 from .indexer import lightning_indexer
 from .kv_cache import store_paged_kv_cache
 from .mhc_post import mhc_post
+from .moe_router_topk import moe_router_topk
 from .multimodal_rope_infer import multimodal_rope_infer
 from .normalization import group_rms_norm_infer
 from .normalization import layer_norm_infer
@@ -106,6 +107,7 @@ __all__ = [
     "lightning_indexer",
     "mhc_post",
     "moe_dynamic_quant",
+    "moe_router_topk",
     "multimodal_rope_infer",
     "n_gram_decode",
     "n_gram_prefill",
