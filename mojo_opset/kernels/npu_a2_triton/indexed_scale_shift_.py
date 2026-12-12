@@ -1,10 +1,10 @@
 """GPU-equivalent indexed scale/shift with an A2 row-window schedule."""
-from functools import lru_cache
 
 import torch
 import triton
 import triton.language as tl
-from triton.runtime import driver
+
+from mojo_opset.kernels._npu_triton_utils import get_num_cores
 
 
 @triton.jit
@@ -127,15 +127,10 @@ def _indexed_scale_shift_kernel(
                                     SX, SS, SC, SI, BM, WIDE, False)
 
 
-@lru_cache(maxsize=None)
-def _vector_cores(device_index):
-    return driver.active.utils.get_device_properties(device_index)["num_vectorcore"]
-
-
 def _launch_config(x, shift, scale, indices, rows, hidden):
     # Evenly split the column domain, then align the segment for A2 DMA.
     # The same formula applies to narrow, model-sized, and arbitrary widths.
-    cores = _vector_cores(x.device.index)
+    cores = get_num_cores("vector")
     alignment = min(128, triton.next_power_of_2(hidden))
     splits = triton.cdiv(hidden, 2048)
     column_width = triton.cdiv(triton.cdiv(hidden, splits), alignment) * alignment
