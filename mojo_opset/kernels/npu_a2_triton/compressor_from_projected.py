@@ -36,14 +36,28 @@ def _pool_kernel(
     PAIR: tl.constexpr,
     CHUNK_PAIRS: tl.constexpr,
     GATHERED: tl.constexpr,
+    write_pages,
+    PLAN_REQUEST_TILE: tl.constexpr,
 ):
     cols = tl.arange(0, D)
     pid = tl.program_id(0)
     partition = pid % programs_per_request
+    if PLAN_REQUEST_TILE:
+        request_lanes = tl.arange(0, PLAN_REQUEST_TILE)
+        all_pages = tl.load(metadata + 4 * R + request_lanes, request_lanes < R, other=0)
     for request in range(pid // programs_per_request, R, tl.num_programs(0) // programs_per_request):
         page = tl.load(metadata + 4 * R + request)
         used = tl.load(metadata + R + request)
-        if (page > 0) & (page < B) & (used > 0):
+        valid_request = (page > 0) & (page < B) & (used > 0)
+        if PLAN_REQUEST_TILE:
+            if partition == 0:
+                # Encode shared pages as negative to keep the common K3 path
+                # free of a vector page-table scan.
+                later = (request_lanes > request) & (all_pages == page)
+                shared = tl.sum(later.to(tl.int32), 0) != 0
+                encoded = tl.where(shared, -page, page)
+                tl.store(write_pages + request, tl.where(valid_request, encoded, 0))
+        if valid_request:
             start = tl.load(metadata + request)
             base = tl.load(metadata + 3 * R + request).to(tl.int64) * D
             residual = start % PAIR
@@ -194,6 +208,8 @@ def compressor_from_projected_fwd(
         RATIO,
         pool_chunk,
         prev_rows is not None,
+        None,
+        0,
         enable_fp_fusion=False,
     )
     if prev_rows is None:
