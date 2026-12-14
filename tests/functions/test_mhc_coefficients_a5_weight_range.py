@@ -60,7 +60,33 @@ def test_mhc_coefficients_a5_weight_range(a5_triton, kind):
     )
 
 
-def test_mhc_coefficients_a5_graph_updates_weight_scale(a5_triton):
+@pytest.mark.parametrize(
+    "x_values,weights,gain",
+    [
+        pytest.param((1, 1, 1, 1), (2.0**33, -(2.0**32), -(2.0**32), 2.0**-10), 2.0**10, id="ordered_sum"),
+        pytest.param((2.0**-40, 1, 1, 0), (2.0**73, -(2.0**33), 2.0**-10, 0), 2.0**10, id="opposite_products"),
+        pytest.param((1, 1, 1, 1), (1, -1 + 2.0**-14, 0, 0), 2.0**14, id="mantissa"),
+    ],
+)
+def test_mhc_coefficients_a5_cancellation(a5_triton, x_values, weights, gain):
+    x = torch.tensor(x_values, dtype=torch.bfloat16).reshape(1, 4, 1)
+    phi = torch.zeros((24, 4), dtype=torch.float32)
+    phi[0] = torch.tensor(weights, dtype=torch.float32)
+    alpha = torch.tensor([gain, 1, 1], dtype=torch.float32)
+    bias = torch.zeros(24, dtype=torch.float32)
+    eps = 1e-6
+    check_dual_reference(
+        partial(F.mhc_coefficients, rms_norm_eps=eps),
+        tuple(t.to(a5_triton) for t in (x, phi, alpha, bias)),
+        implementation="triton",
+        tier=1,
+        golden_fn=partial(reference, rms_norm_eps=eps),
+        golden_dtype=torch.float64,
+        backward=False,
+    )
+
+
+def test_mhc_coefficients_a5_graph_updates_weights(a5_triton):
     cpu = make_overflow_inputs("mixed")
     x, phi, alpha, bias = (t.to(a5_triton) for t in cpu)
     stream = torch.npu.Stream()
