@@ -1,6 +1,21 @@
 import os
+import pwd
 
 from pathlib import Path
+
+_orig_getpwuid = pwd.getpwuid
+
+
+def _safe_getpwuid(uid: int) -> pwd.struct_passwd:
+    try:
+        return _orig_getpwuid(uid)
+    except KeyError:
+        name = os.environ.get("USER") or os.environ.get("LOGNAME") or f"uid_{uid}"
+        return pwd.struct_passwd((name, "x", uid, os.getgid(), "", "/tmp", "/bin/bash"))
+
+
+if getattr(pwd.getpwuid, "__name__", "") != "_safe_getpwuid":
+    pwd.getpwuid = _safe_getpwuid
 
 import pytest
 import torch

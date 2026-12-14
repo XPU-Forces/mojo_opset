@@ -932,3 +932,18 @@ def test_pytest_options_session_hooks_and_tensor_release(tmp_path):
         hook.send(SimpleNamespace(get_result=lambda: SimpleNamespace(failed=True, skipped=False)))
     assert all(ref() is None for ref in references)
     assert str(failure.value) == message and failure.value.__traceback__ is not None
+
+    import os
+    import pwd
+    import tests.conftest as root_conftest
+
+    entry = pwd.getpwuid(os.getuid())
+    assert entry.pw_uid == os.getuid()
+    missing_uid = 2_147_483_646
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setenv("USER", "mojo-opset")
+        fallback = root_conftest._safe_getpwuid(missing_uid)
+        assert (fallback.pw_name, fallback.pw_uid, fallback.pw_dir) == ("mojo-opset", missing_uid, "/tmp")
+        mp.delenv("USER", raising=False)
+        mp.delenv("LOGNAME", raising=False)
+        assert root_conftest._safe_getpwuid(missing_uid).pw_name == f"uid_{missing_uid}"
