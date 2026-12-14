@@ -40,7 +40,7 @@ def _pooled_blocked(
     RATIO: tl.constexpr,
     RATIO_PAD: tl.constexpr,
     CHUNK_ROWS: tl.constexpr,
-    HAS_RES,
+    HAS_RES: tl.constexpr,
     HAS_PREV_ROWS: tl.constexpr,
 ):
     """Pool one group in chunks with three passes: max, denominator, weighted sum.
