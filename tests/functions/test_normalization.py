@@ -306,19 +306,26 @@ def test_rms_norm_fake_metadata(accuracy_backend):
     x = torch.randn(17, 7, device=device, dtype=torch.bfloat16).T
     weight = torch.randn(34, device=device)[::2]
     torch.library.opcheck(ops.rms_norm_fwd.default, (x, weight, 1e-6), test_utils=("test_faketensor",))
-    # The backward wrapper normalizes inputs before invoking its two leaves.
     x, weight = x.contiguous(), weight.contiguous()
     rstd = torch.ones(x.shape[0], device=device)
-    torch.library.opcheck(
-        ops.rms_norm_bwd_partial.default,
-        (torch.randn_like(x), x, weight, rstd, 2),
-        test_utils=("test_faketensor",),
-    )
-    torch.library.opcheck(
-        ops.rms_norm_dw_reduce.default,
-        (torch.randn(2, x.shape[1], device=device), weight.dtype),
-        test_utils=("test_faketensor",),
-    )
+    if target.startswith("npu.a5"):
+        torch.library.opcheck(
+            ops.rms_norm_bwd_op.default,
+            (torch.randn_like(x), x, weight, rstd, 2),
+            test_utils=("test_faketensor",),
+        )
+    else:
+        # The A2 backward wrapper normalizes inputs before invoking its two leaves.
+        torch.library.opcheck(
+            ops.rms_norm_bwd_partial.default,
+            (torch.randn_like(x), x, weight, rstd, 2),
+            test_utils=("test_faketensor",),
+        )
+        torch.library.opcheck(
+            ops.rms_norm_dw_reduce.default,
+            (torch.randn(2, x.shape[1], device=device), weight.dtype),
+            test_utils=("test_faketensor",),
+        )
 
 
 @pytest.mark.reference

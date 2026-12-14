@@ -97,7 +97,9 @@ def _rmsnorm_vectorcores() -> int:
 
 
 def _single_pass_fwd_max_cols(elem_bytes: int) -> int:
-    return 8192 if elem_bytes <= 2 else 4096
+    del elem_bytes
+    # 25000 cols * 8B <= 200 KB UB budget with BM=1, multibuffer=False on A5 (256 KB UB).
+    return 25000
 
 
 def _select_rms_fwd_config(n_rows: int, n_cols: int, elem_bytes: int) -> Tuple[int, bool, bool]:
@@ -117,8 +119,10 @@ def _select_rms_fwd_config(n_rows: int, n_cols: int, elem_bytes: int) -> Tuple[i
             bm, mb, ef = 8, False, True
         elif n_cols <= 4096:
             bm, mb, ef = 4, True, True
+        elif n_cols <= 10240:
+            bm, mb, ef = 1, True, True
         else:
-            bm, mb, ef = 2, False, True
+            bm, mb, ef = 1, False, True
     else:
         if n_cols <= 128:
             bm, mb, ef = 32, True, True
@@ -130,11 +134,15 @@ def _select_rms_fwd_config(n_rows: int, n_cols: int, elem_bytes: int) -> Tuple[i
             bm, mb, ef = 8, True, True
         elif n_cols <= 2048:
             bm, mb, ef = 4, True, True
-        else:
+        elif n_cols <= 4096:
             bm, mb, ef = 2, True, True
+        elif n_cols <= 10240:
+            bm, mb, ef = 1, True, False
+        else:
+            bm, mb, ef = 1, False, True
 
-    if 0 < n_rows < bm:
-        bm = max(1, triton.next_power_of_2(n_rows))
+    if 0 < n_rows and bm > 1:
+        bm = min(bm, max(1, triton.next_power_of_2(ceil_div(n_rows, 12))))
     return bm, mb, ef
 
 
@@ -336,8 +344,8 @@ def rmsnorm_infer_impl(
     use_fma_nr = _use_rmsnorm_fma_nr()
 
     if n_cols <= max_single:
-        block_n = align(X_2d, n_cols, VEC_ALIGN_BYTES)
         block_m, mb, ef = _select_rms_fwd_config(n_rows, n_cols, X_2d.element_size())
+        block_n = align(X_2d, n_cols, VEC_ALIGN_BYTES)
         grid = (max(1, min(num_programs, ceil_div(n_rows, block_m))),)
         _rmsnorm_single_pass_fwd_kernel[grid](
             y,
@@ -372,7 +380,7 @@ def rmsnorm_infer_impl(
             n_rows=n_rows,
             n_cols=n_cols,
             eps=eps,
-            BLOCK_SIZE_N=8192,
+            BLOCK_SIZE_N=COL_BLOCKING_THRESHOLD,
             WEIGHT_BF16=use_w_bf16,
             USE_FMA_NR=use_fma_nr,
         )
@@ -533,10 +541,11 @@ def _rmsnorm_bwd_kernel(
         tl.store(dX_ptr + rows_off[:, None] * dX_row_stride + cols_off[None, :], dX_block.to(X_dtype), mask=block_mask)
 
     dW_ptr_prog = dW_ptr + pid * dW_row_stride + cols_off
+    out_dw = dW_acc.to(dW_ptr.dtype.element_ty)
     if UNMASK_COLS:
-        tl.store(dW_ptr_prog, dW_acc)
+        tl.store(dW_ptr_prog, out_dw)
     else:
-        tl.store(dW_ptr_prog, dW_acc, mask=cols_off < n_cols)
+        tl.store(dW_ptr_prog, out_dw, mask=cols_off < n_cols)
 
 
 @libentry()
@@ -883,8 +892,8 @@ def rmsnorm_fwd_impl(
     max_single = _single_pass_fwd_max_cols(X_2d.element_size())
 
     if n_cols <= max_single:
-        block_n = align(X_2d, n_cols, VEC_ALIGN_BYTES)
         block_m, mb, ef = _select_rms_fwd_config(n_rows, n_cols, X_2d.element_size())
+        block_n = align(X_2d, n_cols, VEC_ALIGN_BYTES)
         grid = (max(1, min(num_programs, ceil_div(n_rows, block_m))),)
         _rmsnorm_single_pass_fwd_kernel[grid](
             Y,
@@ -1009,7 +1018,7 @@ def rmsnorm_bwd_impl(
             BLOCK_SIZE_M=2,
         )
 
-    dW = rms_norm_dw_reduce(_dW, W.dtype)
+    dW = _launch_rmsnorm_dw_reduce(_dW, W.dtype)
     return dX_2d.reshape(*shape), dW
 
 
@@ -1061,20 +1070,18 @@ def _rms_norm_fwd_fake(
 rms_norm_fwd.supports_weight_bf16 = True
 
 
-@torch.library.custom_op("mojo_npu_triton_a5::rms_norm_bwd_partial", mutates_args=())
-def rms_norm_bwd_partial(
+def _launch_rmsnorm_bwd_kernel(
     grad_output: torch.Tensor,
     x: torch.Tensor,
     weight: torch.Tensor,
     rstd: torch.Tensor,
+    grad_x: torch.Tensor,
+    dw_out: torch.Tensor,
+    dw_stride: int,
     num_programs: int,
-    weight_bf16: bool = False,
-) -> Tuple[torch.Tensor, torch.Tensor]:
+    weight_bf16: bool,
+) -> None:
     rows, cols = x.shape
-    grad_x = torch.empty_like(x)
-    # Both kernels write every column of every partial row, including idle
-    # small-kernel programs. No zeroing or output-buffer copy is needed.
-    partial = torch.empty((num_programs, cols), dtype=torch.float32, device=weight.device)
     use_w_bf16 = bool(weight_bf16 and weight.dtype != torch.bfloat16)
     args = (
         grad_output,
@@ -1086,8 +1093,8 @@ def rms_norm_bwd_partial(
         weight,
         rstd,
         rstd.stride(0),
-        partial,
-        partial.stride(0),
+        dw_out,
+        dw_stride,
         rows,
         cols,
         0.0,
@@ -1097,6 +1104,8 @@ def rms_norm_bwd_partial(
     if cols <= COL_BLOCKING_BWD_THRESHOLD:
         block_n = align(x, cols, VEC_ALIGN_BYTES)
         block_m, mb, ef = _select_rms_bwd_config(rows, cols, x.element_size())
+        if num_programs > 1 and rows > 0 and block_m > 1:
+            block_m = min(block_m, max(1, triton.next_power_of_2(ceil_div(rows, 16))))
         _rmsnorm_bwd_kernel[(num_programs,)](
             *args,
             UNMASK_COLS=(block_n == cols),
@@ -1113,20 +1122,9 @@ def rms_norm_bwd_partial(
             BLOCK_SIZE_M=2,
             WEIGHT_BF16=use_w_bf16,
         )
-    return grad_x, partial
 
 
-@rms_norm_bwd_partial.register_fake
-def _rms_norm_bwd_partial_fake(grad_output, x, weight, rstd, num_programs, weight_bf16=False):
-    del grad_output, rstd, weight_bf16
-    return (
-        torch.empty_like(x, memory_format=torch.contiguous_format),
-        torch.empty((num_programs, x.shape[1]), dtype=torch.float32, device=weight.device),
-    )
-
-
-@torch.library.custom_op("mojo_npu_triton_a5::rms_norm_dw_reduce", mutates_args=())
-def rms_norm_dw_reduce(partial: torch.Tensor, output_dtype: torch.dtype) -> torch.Tensor:
+def _launch_rmsnorm_dw_reduce(partial: torch.Tensor, output_dtype: torch.dtype) -> torch.Tensor:
     num_partials, cols = partial.shape
     if num_partials == 1:
         return partial[0].clone() if partial.dtype == output_dtype else partial[0].to(output_dtype)
@@ -1143,13 +1141,39 @@ def rms_norm_dw_reduce(partial: torch.Tensor, output_dtype: torch.dtype) -> torc
     return grad_weight
 
 
-@rms_norm_dw_reduce.register_fake
-def _rms_norm_dw_reduce_fake(partial, output_dtype):
-    return torch.empty(partial.shape[1], dtype=output_dtype, device=partial.device)
+
+@torch.library.custom_op("mojo_npu_triton_a5::rms_norm_bwd_op", mutates_args=())
+def rms_norm_bwd_op(
+    grad_output: torch.Tensor,
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    rstd: torch.Tensor,
+    num_programs: int,
+    weight_bf16: bool = False,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    cols = x.shape[1]
+    grad_x = torch.empty_like(x)
+    single_prog = cols <= COL_BLOCKING_BWD_THRESHOLD and num_programs == 1
+    if single_prog:
+        grad_weight = torch.empty(cols, dtype=weight.dtype, device=weight.device)
+        _launch_rmsnorm_bwd_kernel(grad_output, x, weight, rstd, grad_x, grad_weight, cols, 1, weight_bf16)
+        return grad_x, grad_weight
+    partial = torch.empty((num_programs, cols), dtype=torch.float32, device=weight.device)
+    _launch_rmsnorm_bwd_kernel(grad_output, x, weight, rstd, grad_x, partial, partial.stride(0), num_programs, weight_bf16)
+    return grad_x, _launch_rmsnorm_dw_reduce(partial, weight.dtype)
 
 
-@torch.library.custom_op("mojo_npu_triton_a5::strided_rms_norm_bwd_partial", mutates_args=())
-def strided_rms_norm_bwd_partial(
+@rms_norm_bwd_op.register_fake
+def _rms_norm_bwd_op_fake(grad_output, x, weight, rstd, num_programs, weight_bf16=False):
+    del grad_output, rstd, num_programs, weight_bf16
+    return (
+        torch.empty_like(x, memory_format=torch.contiguous_format),
+        torch.empty(x.shape[1], dtype=weight.dtype, device=weight.device),
+    )
+
+
+@torch.library.custom_op("mojo_npu_triton_a5::strided_rms_norm_bwd_op", mutates_args=())
+def strided_rms_norm_bwd_op(
     grad_output: torch.Tensor,
     x: torch.Tensor,
     weight: torch.Tensor,
@@ -1187,17 +1211,17 @@ def strided_rms_norm_bwd_partial(
         BLOCK_M=block_m,
         WEIGHT_BF16=use_w_bf16,
     )
-    return grad_x, partial
+    return grad_x, _launch_rmsnorm_dw_reduce(partial, weight.dtype)
 
 
-@strided_rms_norm_bwd_partial.register_fake
-def _strided_rms_norm_bwd_partial_fake(
+@strided_rms_norm_bwd_op.register_fake
+def _strided_rms_norm_bwd_op_fake(
     grad_output, x, weight, rstd, T, H, D, stride_xt, stride_xh, stride_dyt, stride_dyh, num_programs, weight_bf16=False
 ):
-    del grad_output, rstd, T, H, stride_xt, stride_xh, stride_dyt, stride_dyh, weight_bf16
+    del grad_output, rstd, T, H, stride_xt, stride_xh, stride_dyt, stride_dyh, num_programs, weight_bf16
     return (
         torch.empty(x.shape, dtype=x.dtype, device=x.device),
-        torch.empty((num_programs, D), dtype=torch.float32, device=weight.device),
+        torch.empty(D, dtype=weight.dtype, device=weight.device),
     )
 
 
@@ -1230,22 +1254,37 @@ def rms_norm_bwd(
                     dy_in, stride_dyt, stride_dyh = grad_output, dy_thd[3], dy_thd[4]
                 else:
                     dy_in, stride_dyt, stride_dyh = grad_output.contiguous(), H * D, D
-            grad_x, partial = strided_rms_norm_bwd_partial(
-                dy_in, x, weight, rstd, T, H, D, stride_xt, stride_xh, stride_dyt, stride_dyh, num_cores, weight_bf16
+            num_strided_progs = max(1, min(num_cores, T))
+            return strided_rms_norm_bwd_op(
+                dy_in,
+                x,
+                weight,
+                rstd,
+                T,
+                H,
+                D,
+                stride_xt,
+                stride_xh,
+                stride_dyt,
+                stride_dyh,
+                num_strided_progs,
+                weight_bf16,
             )
-            grad_weight = rms_norm_dw_reduce(partial, weight.dtype)
-            return grad_x, grad_weight
 
     x_2d = x.reshape(-1, cols).contiguous()
     grad_2d = grad_output.reshape(-1, cols).contiguous()
     if cols <= COL_BLOCKING_BWD_THRESHOLD:
-        block_m, _, _ = _select_rms_bwd_config(rows, cols, x_2d.element_size())
-        num_programs = max(1, min(num_cores, ceil_div(rows, block_m)))
+        if rows <= 32 and rows * cols <= 32768:
+            num_programs = 1
+        else:
+            block_m, _, _ = _select_rms_bwd_config(rows, cols, x_2d.element_size())
+            if rows > 0 and block_m > 1:
+                block_m = min(block_m, max(1, triton.next_power_of_2(ceil_div(rows, 16))))
+            num_programs = max(1, min(num_cores, ceil_div(rows, block_m)))
     else:
         num_programs = max(1, min(num_cores, (rows + 1) // 2))
 
-    grad_x, partial = rms_norm_bwd_partial(grad_2d, x_2d, weight, rstd, num_programs, weight_bf16)
-    grad_weight = rms_norm_dw_reduce(partial, weight.dtype)
+    grad_x, grad_weight = rms_norm_bwd_op(grad_2d, x_2d, weight, rstd, num_programs, weight_bf16)
     return grad_x.reshape(x.shape), grad_weight
 
 

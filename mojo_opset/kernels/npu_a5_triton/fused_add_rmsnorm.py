@@ -34,7 +34,7 @@ def _select_add_fwd_config(n_rows: int, n_cols: int, res_bytes: int) -> Tuple[in
     """Return (BLOCK_SIZE_M, multibuffer, enable_vf_fusion) for A5 single-pass Add+RMSNorm forward."""
     if res_bytes <= 2:
         if n_cols <= 128:
-            bm, mb, ef = (64, False, True) if n_rows <= 2048 else (64, True, True)
+            bm, mb, ef = (32 if (0 < n_rows <= 1024) else 64), True, True
         elif n_cols <= 256:
             bm, mb, ef = (16, True, True) if n_rows <= 2048 else (32, True, True)
         elif n_cols <= 512:
@@ -47,9 +47,9 @@ def _select_add_fwd_config(n_rows: int, n_cols: int, res_bytes: int) -> Tuple[in
             bm, mb, ef = (2, True, True) if n_rows <= 2048 else (4, False, True)
     else:
         if n_cols <= 128:
-            bm, mb, ef = (64, False, True) if n_rows <= 2048 else (64, True, True)
+            bm, mb, ef = (32 if (0 < n_rows <= 1024) else 64), True, True
         elif n_cols <= 256:
-            bm, mb, ef = (64, False, True) if n_rows <= 2048 else (32, True, True)
+            bm, mb, ef = 32, True, True
         elif n_cols <= 512:
             bm, mb, ef = 16, True, True
         elif n_cols <= 1024:
@@ -59,8 +59,8 @@ def _select_add_fwd_config(n_rows: int, n_cols: int, res_bytes: int) -> Tuple[in
         else:
             bm, mb, ef = 2, True, True
 
-    if 0 < n_rows < bm:
-        bm = max(1, triton.next_power_of_2(n_rows))
+    if 0 < n_rows and bm > 1:
+        bm = min(bm, max(1, triton.next_power_of_2(ceil_div(n_rows, 12))))
     return bm, mb, ef
 
 
@@ -715,10 +715,11 @@ def _residual_add_rmsnorm_bwd_small_kernel(
             )
 
     dW_ptr_prog = dW_ptr + pid * dW_row_stride + cols_off
+    out_dw = dW_acc.to(dW_ptr.dtype.element_ty)
     if UNMASK_COLS:
-        tl.store(dW_ptr_prog, dW_acc)
+        tl.store(dW_ptr_prog, out_dw)
     else:
-        tl.store(dW_ptr_prog, dW_acc, mask=cols_off < n_cols)
+        tl.store(dW_ptr_prog, out_dw, mask=cols_off < n_cols)
 
 
 @libentry()
@@ -1047,8 +1048,25 @@ def _residual_add_rms_norm_fwd_fake(
     )
 
 
-@torch.library.custom_op("mojo_npu_triton_a5::residual_add_rms_norm_bwd_partial", mutates_args=())
-def residual_add_rms_norm_bwd_partial(
+def _launch_residual_add_rmsnorm_dw_reduce(partial: torch.Tensor, output_dtype: torch.dtype) -> torch.Tensor:
+    num_partials, cols = partial.shape
+    if num_partials == 1:
+        return partial[0].clone() if partial.dtype == output_dtype else partial[0].to(output_dtype)
+    grad_weight = torch.empty(cols, dtype=output_dtype, device=partial.device)
+    block_n = min(128, max(16, triton.next_power_of_2(cols)))
+    _residual_add_rmsnorm_reduce_dw_kernel[(triton.cdiv(cols, block_n),)](
+        partial,
+        grad_weight,
+        cols,
+        num_partials,
+        BLOCK_PARTIALS=triton.next_power_of_2(num_partials),
+        BLOCK_SIZE_N=block_n,
+    )
+    return grad_weight
+
+
+@torch.library.custom_op("mojo_npu_triton_a5::residual_add_rms_norm_bwd_op", mutates_args=())
+def residual_add_rms_norm_bwd_op(
     grad_normed: torch.Tensor,
     grad_residual: Optional[torch.Tensor],
     residual_out: torch.Tensor,
@@ -1067,10 +1085,16 @@ def residual_add_rms_norm_bwd_partial(
         if write_dx
         else grad_res.new_empty(0, dtype=resolved_x_dtype)
     )
-    partial = torch.empty((num_programs, cols), dtype=torch.float32, device=weight.device)
     has_ds_out = grad_residual is not None
     ds_ptr = grad_residual if has_ds_out else grad_normed
     dx_ptr = grad_x if write_dx else grad_res
+    single_prog = cols <= COL_BLOCKING_BWD_THRESHOLD and num_programs == 1
+    dw_buf = (
+        torch.empty(cols, dtype=weight.dtype, device=weight.device)
+        if single_prog
+        else torch.empty((num_programs, cols), dtype=torch.float32, device=weight.device)
+    )
+    dw_stride = cols if single_prog else dw_buf.stride(0)
     common_args = (
         grad_normed, grad_normed.stride(0),
         ds_ptr, grad_residual.stride(0) if has_ds_out else 0,
@@ -1078,7 +1102,7 @@ def residual_add_rms_norm_bwd_partial(
         dx_ptr, grad_x.stride(0) if write_dx else 0,
         residual_out, residual_out.stride(0),
         weight, rstd, rstd.stride(0),
-        partial, partial.stride(0),
+        dw_buf, dw_stride,
         rows, cols,
     )
     common_kw = dict(
@@ -1104,11 +1128,12 @@ def residual_add_rms_norm_bwd_partial(
         _residual_add_rmsnorm_bwd_large_kernel[(num_programs,)](
             *common_args, **common_kw, BLOCK_SIZE_N=2048, BLOCK_SIZE_M=2
         )
-    return grad_x, grad_res, partial
+    grad_weight = dw_buf if single_prog else _launch_residual_add_rmsnorm_dw_reduce(dw_buf, weight.dtype)
+    return grad_x, grad_res, grad_weight
 
 
-@residual_add_rms_norm_bwd_partial.register_fake
-def _residual_add_rms_norm_bwd_partial_fake(
+@residual_add_rms_norm_bwd_op.register_fake
+def _residual_add_rms_norm_bwd_op_fake(
     grad_normed: torch.Tensor,
     grad_residual: Optional[torch.Tensor],
     residual_out: torch.Tensor,
@@ -1119,7 +1144,7 @@ def _residual_add_rms_norm_bwd_partial_fake(
     write_dx: bool = False,
     x_dtype: Optional[torch.dtype] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    del grad_normed, grad_residual, rstd, weight_bf16
+    del grad_normed, grad_residual, rstd, num_programs, weight_bf16
     resolved_x_dtype = residual_out.dtype if x_dtype is None else x_dtype
     grad_res = torch.empty_like(residual_out, memory_format=torch.contiguous_format)
     grad_x = (
@@ -1130,31 +1155,8 @@ def _residual_add_rms_norm_bwd_partial_fake(
     return (
         grad_x,
         grad_res,
-        torch.empty((num_programs, residual_out.shape[1]), dtype=torch.float32, device=weight.device),
+        torch.empty(residual_out.shape[1], dtype=weight.dtype, device=weight.device),
     )
-
-
-@torch.library.custom_op("mojo_npu_triton_a5::residual_add_rms_norm_dw_reduce", mutates_args=())
-def residual_add_rms_norm_dw_reduce(partial: torch.Tensor, output_dtype: torch.dtype) -> torch.Tensor:
-    num_partials, cols = partial.shape
-    if num_partials == 1:
-        return partial[0].clone() if partial.dtype == output_dtype else partial[0].to(output_dtype)
-    grad_weight = torch.empty(cols, dtype=output_dtype, device=partial.device)
-    block_n = min(128, max(16, triton.next_power_of_2(cols)))
-    _residual_add_rmsnorm_reduce_dw_kernel[(triton.cdiv(cols, block_n),)](
-        partial,
-        grad_weight,
-        cols,
-        num_partials,
-        BLOCK_PARTIALS=triton.next_power_of_2(num_partials),
-        BLOCK_SIZE_N=block_n,
-    )
-    return grad_weight
-
-
-@residual_add_rms_norm_dw_reduce.register_fake
-def _residual_add_rms_norm_dw_reduce_fake(partial: torch.Tensor, output_dtype: torch.dtype) -> torch.Tensor:
-    return torch.empty(partial.shape[1], dtype=output_dtype, device=partial.device)
 
 
 def residual_add_rms_norm_bwd(
@@ -1195,18 +1197,20 @@ def residual_add_rms_norm_bwd(
 
     num_cores = _rmsnorm_vectorcores()
     if cols <= COL_BLOCKING_BWD_THRESHOLD:
-        block_m, _, _ = _select_add_bwd_config(rows, cols, s_2d.element_size())
-        num_programs = max(1, min(num_cores, ceil_div(rows, block_m)))
+        if rows <= 32 and rows * cols <= 32768:
+            num_programs = 1
+        else:
+            block_m, _, _ = _select_add_bwd_config(rows, cols, s_2d.element_size())
+            num_programs = max(1, min(num_cores, ceil_div(rows, block_m)))
     else:
         num_programs = max(1, min(num_cores, (rows + 1) // 2))
 
     write_dx = resolved_x_dtype != residual_out.dtype
-    d_x_2d, d_res_2d, partial = residual_add_rms_norm_bwd_partial(
+    d_x_2d, d_res_2d, grad_weight = residual_add_rms_norm_bwd_op(
         dy_2d, ds_2d, s_2d, w_1d, rstd_1d, num_programs, weight_bf16, write_dx, resolved_x_dtype
     )
     d_res = d_res_2d.reshape(shape)
     d_x = d_x_2d.reshape(shape) if write_dx else d_res
-    grad_weight = residual_add_rms_norm_dw_reduce(partial, w_1d.dtype)
     return d_x, d_res, grad_weight
 
 
