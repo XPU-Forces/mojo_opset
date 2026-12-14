@@ -20,10 +20,13 @@ def mhc_coefficients(
 
     Input x is contiguous BF16 or FP16 with shape [T, 4, H] or [B, S, 4, H].
     Contiguous FP32 phi, alpha and bias have shapes [24, 4*H], [3] and [24]
-    and share x's device. On A2, phi values must be representable within
-    the finite range of x's dtype. Outputs retain x's leading dimensions and end in [4], [4] and
-    [4, 4], respectively. The combination weights use 20 Sinkhorn rounds
-    with epsilon 1e-6. Empty token dimensions are supported.
+    and share x's device. Outputs retain x's leading dimensions and end in
+    [4], [4] and [4, 4], respectively. The combination weights use 20
+    Sinkhorn rounds with epsilon 1e-6. Empty token dimensions are supported.
+
+    On A2, phi must lie within the finite range of x's dtype. The projection
+    uses x before RMS normalization, so its products and partial sums must
+    fit in FP32 for both the high weights and the scaled residuals.
     """
     if x.ndim not in (3, 4) or x.shape[-2] != 4 or not 1 <= x.shape[-1] <= 8192:
         raise ValueError("x must have shape [T, 4, H] or [B, S, 4, H] with 1 <= H <= 8192")

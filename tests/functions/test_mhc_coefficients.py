@@ -8,6 +8,7 @@ import torch
 from mojo_opset import functions as F
 from mojo_opset import preload
 from mojo_opset.kernels.torch.mhc_coefficients import mhc_coefficients_fwd as reference
+from tests._checks import assert_dual_close
 from tests._checks import check_dual_reference
 from tests._compile import compile_fullgraph
 
@@ -120,3 +121,58 @@ def test_mhc_coefficients_fullgraph(provider):
         result = compiled(*inputs, rms_norm_eps=eps)
         for actual, expected in zip(result, eager, strict=True):
             torch.testing.assert_close(actual, expected, atol=0, rtol=0, check_stride=True)
+
+
+@pytest.mark.accuracy
+def test_mhc_coefficients_near_cancellation(provider):
+    implementation, device = provider
+    x = torch.ones((1, 4, 1), dtype=FP16)
+    phi = torch.zeros((24, 4), dtype=torch.float32)
+    phi[0, :2] = torch.tensor([4097.75, -4096.0])
+    alpha = torch.ones(3, dtype=torch.float32)
+    bias = torch.zeros(24, dtype=torch.float32)
+    inputs = tuple(t.to(device) for t in (x, phi, alpha, bias))
+    eps = 1e-6
+    check_dual_reference(
+        F.mhc_coefficients,
+        inputs,
+        implementation=implementation,
+        golden_fn=reference,
+        golden_dtype=torch.float64,
+        backward=False,
+        rms_norm_eps=eps,
+    )
+
+    # The first two weights cancel except for a residual of 1.75.
+    expected_pre = 1.0 / (1.0 + math.exp(-1.75 / math.sqrt(1.0 + eps))) + 1e-6
+    pre, _, _ = F.mhc_coefficients(*inputs, eps, implementation=implementation)
+    assert pre[0, 0].item() == pytest.approx(expected_pre, abs=2e-4)
+
+
+@pytest.mark.accuracy
+def test_mhc_coefficients_graph_updates_weights(provider):
+    implementation, device = provider
+    eps = 1e-5
+    cpu = make_inputs(((1, 4, 4096), BF16, 3911, eps, False))
+    run = partial(F.mhc_coefficients, rms_norm_eps=eps, implementation=implementation)
+    stream = torch.npu.Stream(device=device)
+    graph = torch.npu.NPUGraph()
+    with torch.npu.stream(stream):
+        x, phi, alpha, bias = (t.to(device) for t in cpu)
+        phi.zero_()
+        run(x, phi, alpha, bias)
+        stream.synchronize()
+        with torch.npu.graph(graph, stream=stream):
+            outputs = run(x, phi, alpha, bias)
+
+    cpu_x, original_phi, cpu_alpha, cpu_bias = cpu
+    for updated in (original_phi, original_phi * (-0.5), torch.zeros_like(original_phi)):
+        with torch.npu.stream(stream):
+            phi.copy_(updated)
+            graph.replay()
+        stream.synchronize()
+        cpu_inputs = (cpu_x, updated, cpu_alpha, cpu_bias)
+        same = reference(*cpu_inputs, eps)
+        golden = reference(*(t.double() for t in cpu_inputs), eps)
+        for name, actual, expected, truth in zip(("pre", "post", "comb"), outputs, same, golden, strict=True):
+            assert_dual_close(actual, expected, truth, BF16, name=name, tier=1)
