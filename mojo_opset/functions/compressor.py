@@ -47,8 +47,12 @@ def _validate_projected(
         raise ValueError("all compressor tensors must be contiguous")
     if not all(t.device == kv.device for t in tensors):
         raise ValueError("all compressor tensors must share one device")
-    if num_cores <= 0 or not 0 <= max_query_len <= tokens:
-        raise ValueError("num_cores must be positive and max_query_len must lie in [0, tokens]")
+    if isinstance(max_query_len, bool) or not isinstance(max_query_len, int):
+        raise ValueError("max_query_len must be an int")
+    if isinstance(num_cores, bool) or not isinstance(num_cores, int) or num_cores <= 0:
+        raise ValueError("num_cores must be a positive int")
+    if not 0 <= max_query_len <= tokens:
+        raise ValueError("max_query_len must lie in [0, tokens]")
     _require_inference("compressor_from_projected", *tensors)
 
 
