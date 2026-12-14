@@ -155,7 +155,7 @@ def run(args):
 def inspect_copy_bandwidth():
     # Call the very same calibration function as the supplied pytest fixture.
     # The fixture only consumes the target element of perf_environment.
-    return copy_bandwidth.__wrapped__((None, None, "npu.a2", None))
+    return copy_bandwidth.__wrapped__((None, None, "npu", None))
 
 
 def kernel_rows(path, names):
@@ -223,6 +223,16 @@ def summarize(args):
                 "torch": {**torch_times, "index_copy_us": index_copy_us},
             }
         )
+    if args.a2_report:
+        reference_cases = json.loads(args.a2_report.read_text())["cases"]
+        a2_by_shape = {case["configuration"]: case for case in reference_cases}
+        for row in summary:
+            a2 = a2_by_shape[row["configuration"]]
+            if (row["k2_bytes"], row["k3_bytes"]) != (a2["k2_bytes"], a2["k3_bytes"]):
+                raise ValueError(f"A2 workload byte counts differ for {row['configuration']}")
+            row["a2"] = {name: a2["mojo"][name] for name in ("k2_us", "k3_us")}
+            row["speedup_over_a2"] = {name: value / row["mojo"][name] for name, value in row["a2"].items()}
+
     report = {"copy_bytes_per_second": bandwidth, "warmup": WARMUP, "samples": REPEATS, "cases": summary}
     (args.output / "kernel-report.json").write_text(json.dumps(report, indent=2) + "\n")
     for row in summary:
@@ -236,6 +246,7 @@ def main():
     parser.add_argument("--device", default=0, type=int)
     parser.add_argument("--output", required=True, type=Path)
     parser.add_argument("--baseline-source", required=True, type=Path)
+    parser.add_argument("--a2-report", type=Path, help="Compare per-kernel times against the verified A2 report")
     args = parser.parse_args()
     args.output = args.output.resolve()
     args.baseline_source = args.baseline_source.resolve()
