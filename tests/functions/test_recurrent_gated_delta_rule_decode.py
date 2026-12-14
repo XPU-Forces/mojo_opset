@@ -230,8 +230,8 @@ def test_decode_fp16_beta_subnormal_fallback(accuracy_backend):
 @pytest.mark.api("functions.recurrent_gated_delta_rule_decode")
 def test_decode_fake_metadata(accuracy_backend):
     implementation, target, device = accuracy_backend
-    if implementation not in (None, "triton") or not target.startswith("npu.a5"):
-        pytest.skip("A5 Triton fake metadata")
+    if implementation not in (None, "triton") or not target.startswith(("npu.a2", "npu.a5")):
+        pytest.skip("NPU Triton fake metadata")
     preload("recurrent_gated_delta_rule_decode", implementation="triton", target=target)
     ops = getattr(torch.ops, f"mojo_npu_triton_{target.split('.')[1]}")
     inputs = _make_inputs(CASES[1], device)
