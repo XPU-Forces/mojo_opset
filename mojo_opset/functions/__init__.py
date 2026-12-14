@@ -8,6 +8,7 @@ from .attention import native_swa_infer
 from .attention import swa
 from .attention import swa_infer
 from .attention import varlen_fa_infer
+from .compressor import compressor_from_projected
 from .convolution import causal_conv1d
 from .convolution import causal_conv1d_update_state_infer
 from .fill_short_context_topk import fill_short_context_topk
@@ -75,6 +76,7 @@ from .swiglu import swiglu
 from .topk import topk_infer
 
 __all__ = [
+    "compressor_from_projected",
     "gemm",
     "mxfp8_dequant_gemm",
     "mxfp4_gemm",
