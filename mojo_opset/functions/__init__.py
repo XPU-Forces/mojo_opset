@@ -54,6 +54,7 @@ from .position_embedding import vision_rope_2d_infer
 from .quantization import dequant
 from .quantization import dynamic_quant
 from .quantization import static_quant
+from .recurrent_gated_delta_rule_decode import recurrent_gated_delta_rule_decode
 from .rms_norm import rms_norm
 from .rms_norm_indexed_scale_shift import rms_norm_indexed_scale_shift
 from .rope import rope
@@ -118,6 +119,7 @@ __all__ = [
     "prefill_gqa_infer",
     "quant_batch_gemm_reduce_sum",
     "quant_gemm",
+    "recurrent_gated_delta_rule_decode",
     "reject_sampling",
     "residual_add_layer_norm_infer",
     "residual_add_layer_norm_quant",

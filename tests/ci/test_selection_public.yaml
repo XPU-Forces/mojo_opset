@@ -2762,6 +2762,34 @@ operators:
             - tests/performance/modules/test_gemm.py
           950/performance:
             - tests/performance/modules/test_gemm.py
+  recurrent_gated_delta_rule_decode:
+    rules:
+      - paths:
+          - mojo_opset/functions/recurrent_gated_delta_rule_decode.py
+          - mojo_opset/kernels/_npu_triton_utils.py
+          - mojo_opset/kernels/torch/recurrent_gated_delta_rule_decode.py
+        jobs:
+          950/performance:
+            - tests/performance/functions/test_recurrent_gated_delta_rule_decode.py
+          950/triton:
+            - tests/functions/test_recurrent_gated_delta_rule_decode.py
+      - paths:
+          - mojo_opset/kernels/npu_a5_triton/recurrent_gated_delta_rule_decode.py
+        jobs:
+          950/performance:
+            - tests/performance/functions/test_recurrent_gated_delta_rule_decode.py
+          950/triton:
+            - tests/functions/test_recurrent_gated_delta_rule_decode.py
+      - paths:
+          - tests/functions/test_recurrent_gated_delta_rule_decode.py
+        jobs:
+          950/triton:
+            - tests/functions/test_recurrent_gated_delta_rule_decode.py
+      - paths:
+          - tests/performance/functions/test_recurrent_gated_delta_rule_decode.py
+        jobs:
+          950/performance:
+            - tests/performance/functions/test_recurrent_gated_delta_rule_decode.py
   reject_sampling:
     rules:
       - paths:

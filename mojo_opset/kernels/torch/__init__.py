@@ -46,6 +46,7 @@ OPS = {
     "apply_penalties_temperature": "sampling",
     "group_gemm": "gemm",
     "quant_gemm": "gemm",
+    "recurrent_gated_delta_rule_decode": "recurrent_gated_delta_rule_decode",
     "hc_collapse": "hc_collapse",
     "static_quant": "quantization",
     "dequant": "quantization",
