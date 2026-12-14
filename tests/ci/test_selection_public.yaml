@@ -1303,7 +1303,6 @@ operators:
       - paths:
           - mojo_opset/functions/indexed_gate_rms_norm_scale_shift.py
           - mojo_opset/kernels/torch/indexed_gate_rms_norm_scale_shift.py
-          - mojo_opset/kernels/torch/__init__.py
           - tests/functions/test_indexed_gate_rms_norm_scale_shift.py
         jobs:
           910b/triton:
@@ -1315,8 +1314,6 @@ operators:
           950/performance:
             - tests/performance/functions/test_indexed_gate_rms_norm_scale_shift.py
       - paths:
-          - mojo_opset/config/npu_a2.yaml
-          - mojo_opset/kernels/npu_a2_triton/__init__.py
           - mojo_opset/kernels/npu_a2_triton/indexed_gate_rms_norm_scale_shift.py
         jobs:
           910b/triton:
@@ -1324,8 +1321,6 @@ operators:
           910b/performance:
             - tests/performance/functions/test_indexed_gate_rms_norm_scale_shift.py
       - paths:
-          - mojo_opset/config/npu_a5.yaml
-          - mojo_opset/kernels/npu_a5_triton/__init__.py
           - mojo_opset/kernels/npu_a5_triton/indexed_gate_rms_norm_scale_shift.py
         jobs:
           950/triton:
