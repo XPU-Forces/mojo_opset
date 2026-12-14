@@ -192,4 +192,5 @@ kernel_meta*
 
 npu_profiling*
 /native/mojo_opset_lib/**/_build_info.json
+/native/mojo_opset_lib/**/*.bc
 /native/mojo_opset_lib/**/*_LICENSE.txt

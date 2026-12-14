@@ -58,7 +58,7 @@ class PrebuiltBuild(build_py):
                 or info.get("platform") != sysconfig.get_platform()):
             raise RuntimeError(f"Build interpreter/platform differs from wheel interpreter/platform; run bash native/build.sh {provider} with this Python")
         libraries = info.get("libraries", [])
-        actual = sorted(p.name for p in source.glob("*.so"))
+        actual = sorted(p.name for p in source.iterdir() if p.suffix in (".so", ".bc"))
         if expected not in libraries or sorted(libraries) != actual:
             raise RuntimeError(f"Missing or stale native libraries: expected {libraries}, found {actual}; run bash native/build.sh {provider}")
         notices = info.get("notices", [])
@@ -81,7 +81,7 @@ setup(
     packages=[PACKAGE],
     package_dir={PACKAGE: "mojo_opset_lib/" + PROVIDER},
     py_modules=[],
-    package_data={PACKAGE: ["*.so", "_build_info.json", "*_LICENSE.txt"]},
+    package_data={PACKAGE: ["*.so", "*.bc", "_build_info.json", "*_LICENSE.txt"]},
     include_package_data=False,
     distclass=BinaryDistribution,
     cmdclass={"build": ProviderBuild, "build_py": PrebuiltBuild, "sdist": NoSourceDistribution},

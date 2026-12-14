@@ -370,6 +370,8 @@ def prebuilt_libraries(tree, provider):
     directory = tree / "native/mojo_opset_lib" / provider
     extension = "_native" + sysconfig.get_config_var("EXT_SUFFIX")
     libraries = ["libdevice_kernel.so"]
+    if provider in ("npu_a2", "npu_a5/sku_950pr"):
+        libraries.append("vision_pos_embed_interp.bc")
     notices = ["CATLASS_LICENSE.txt"] if provider == "npu_a2" else []
     if (tree / "native/src" / provider / "dense_gemm/kernel").is_dir():
         libraries.append("libmojo_dense_gemm.so")
@@ -510,7 +512,7 @@ def test_provider_wheels_validation_and_offline_resolution(packaging_tree, tmp_p
         )
 
     _package(packaging_tree)
-    expected_so = {p: prebuilt_libraries(packaging_tree, p) for p in providers}
+    expected_libraries = {p: prebuilt_libraries(packaging_tree, p) for p in providers}
     installed_files = set()
     for provider in providers:
         _package(packaging_tree, provider=provider)
@@ -522,7 +524,7 @@ def test_provider_wheels_validation_and_offline_resolution(packaging_tree, tmp_p
             names = set(archive.namelist())
             assert not (installed_files & names)
             installed_files.update(names)
-            assert {n for n in names if n.endswith(".so")} == expected_so[provider]
+            assert {n for n in names if n.endswith((".so", ".bc"))} == expected_libraries[provider]
             assert f"mojo_opset_lib/{provider}/_build_info.json" in names
 
     for dep_name, dep_ver in (("base-fixture", "1.0"), ("compiler-fixture", "3.0")):
