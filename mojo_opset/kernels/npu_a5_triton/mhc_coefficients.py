@@ -25,7 +25,7 @@ def _project_part(X, Weight, first, inv, mi, T, start, K: tl.constexpr, KBLOCKS:
     return acc
 
 
-@triton.jit(do_not_specialize=["T", "norm_eps"], do_not_specialize_on_alignment=["T"])
+@triton.jit(do_not_specialize=["T", "t_pad", "norm_eps"], do_not_specialize_on_alignment=["T", "t_pad"])
 def _mhc_coefficients_kernel(
     X,
     Weight,
@@ -36,15 +36,14 @@ def _mhc_coefficients_kernel(
     K_PER_SPLIT: tl.constexpr,
     BM: tl.constexpr,
     BK: tl.constexpr,
-    M_BLOCKS: tl.constexpr,
-    T_PAD: tl.constexpr,
+    t_pad,
     norm_eps,
 ):
     # Each M tile computes a single row scale shared by all K partitions.
     k_blocks: tl.constexpr = triton.cdiv(K_PER_SPLIT, BK)
     ni = tl.arange(0, 32)
     lane = tl.arange(0, BK)
-    for tile in range(tl.program_id(0), M_BLOCKS, tl.num_programs(0)):
+    for tile in range(tl.program_id(0), tl.cdiv(T, BM), tl.num_programs(0)):
         mi = tile * BM + tl.arange(0, BM)
         valid = mi < T
         # Keep the leading tile alive across the sum of squares, then consume it first.
@@ -62,10 +61,10 @@ def _mhc_coefficients_kernel(
             k = start + lane
             head = tl.load(X + mi[:, None] * K + k[None, :], valid[:, None] & (k[None, :] < K), 0)
             acc = _project_part(X, Weight, head, inv, mi, T, start, K, k_blocks, BK)
-            tl.store(Projected + (part * T_PAD + mi[:, None]) * 32 + ni[None, :], acc, valid[:, None])
+            tl.store(Projected + (part * t_pad + mi[:, None]) * 32 + ni[None, :], acc, valid[:, None])
 
 
-@triton.jit(do_not_specialize=["T"], do_not_specialize_on_alignment=["T"])
+@triton.jit(do_not_specialize=["T", "t_pad"], do_not_specialize_on_alignment=["T", "t_pad"])
 def _coefficients(
     Projected,
     Alpha,
@@ -74,10 +73,9 @@ def _coefficients(
     Post,
     Comb,
     T,
-    K: tl.constexpr,
     SPLITS: tl.constexpr,
     BM: tl.constexpr,
-    T_PAD: tl.constexpr,
+    t_pad,
 ):
     alpha_pre = tl.load(Alpha)
     alpha_post = tl.load(Alpha + 1)
@@ -93,7 +91,7 @@ def _coefficients(
         valid = rows < T
         coeff = tl.full((BM, 32), 0, tl.float32)
         for part in range(SPLITS):
-            ptr = Projected + (part * T_PAD + rows[:, None]) * 32 + channels[None, :]
+            ptr = Projected + (part * t_pad + rows[:, None]) * 32 + channels[None, :]
             coeff = coeff + tl.load(ptr, valid[:, None], 0)
         logits = coeff * gain[None, :] + b[None, :]
 
@@ -155,7 +153,7 @@ def _forward(x, phi, alpha, bias, norm_eps):
     projected = torch.empty((splits, t_pad, 32), device=x.device, dtype=torch.float32)
     row_blocks = triton.cdiv(tokens, block_rows)
     _mhc_coefficients_kernel[(min(cube_cores, m_blocks),)](
-        x, phi, projected, tokens, width, splits, k_per_split, block_m, block_k, m_blocks, t_pad, norm_eps
+        x, phi, projected, tokens, width, splits, k_per_split, block_m, block_k, t_pad, norm_eps
     )
     _coefficients[(min(vector_cores, row_blocks),)](
         projected,
@@ -165,7 +163,6 @@ def _forward(x, phi, alpha, bias, norm_eps):
         post,
         comb,
         tokens,
-        width,
         splits,
         block_rows,
         t_pad,
