@@ -22,9 +22,9 @@ npu.a2:
   join_prob_reject_sampling: triton
   layer_norm_gated: triton
   layer_norm_infer: triton
-  mhc_coefficients: triton
   layer_norm_quant: torch_npu
   lightning_indexer: triton
+  mhc_coefficients: triton
   mhc_post: triton
   moe_dynamic_quant: triton
   moe_finalize_routing: triton

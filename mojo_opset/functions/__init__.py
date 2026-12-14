@@ -90,6 +90,7 @@ __all__ = [
     "gemm",
     "mxfp8_dequant_gemm",
     "mxfp4_gemm",
+
     "apply_penalties_temperature",
     "causal_conv1d",
     "causal_conv1d_update_state_infer",
@@ -117,9 +118,9 @@ __all__ = [
     "join_prob_reject_sampling",
     "layer_norm_gated",
     "layer_norm_infer",
-    "mhc_coefficients",
     "layer_norm_quant",
     "lightning_indexer",
+    "mhc_coefficients",
     "mhc_post",
     "moe_dynamic_quant",
     "moe_finalize_routing",
