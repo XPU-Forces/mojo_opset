@@ -45,6 +45,7 @@ OPS = {
     "join_prob_reject_sampling": "sampling",
     "apply_penalties_temperature": "sampling",
     "group_gemm": "gemm",
+    "group_gemm_wgrad": "gemm",
     "quant_gemm": "gemm",
     "hc_collapse": "hc_collapse",
     "static_quant": "quantization",

@@ -17,6 +17,7 @@ npu.a5:
   flex_attention_v2: triton
   gelu: triton
   group_gemm: triton
+  group_gemm_wgrad: triton
   group_rms_norm_infer: triton
   hc_collapse: triton
   indexed_gate_infer: triton

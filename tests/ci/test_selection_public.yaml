@@ -1121,6 +1121,103 @@ operators:
             - tests/performance/modules/test_gemm.py
           950/performance:
             - tests/performance/modules/test_gemm.py
+  group_gemm_wgrad:
+    rules:
+      - paths:
+          - mojo_opset/functions/gemm.py
+          - mojo_opset/kernels/_dense_gemm.py
+          - mojo_opset/kernels/torch/gemm.py
+        jobs:
+          910b/native:
+            - tests/functions/test_gemm.py
+          910b/performance:
+            - tests/performance/modules/test_gemm.py
+          910b/torch_npu:
+            - tests/functions/test_gemm.py
+          910b/triton:
+            - tests/functions/test_gemm.py
+          950/performance:
+            - tests/performance/modules/test_gemm.py
+          950/torch_npu:
+            - tests/functions/test_gemm.py
+          950/triton:
+            - tests/functions/test_gemm.py
+      - paths:
+          - mojo_opset/kernels/_npu_triton_utils.py
+        jobs:
+          910b/performance:
+            - tests/performance/modules/test_gemm.py
+          910b/triton:
+            - tests/functions/test_gemm.py
+          950/performance:
+            - tests/performance/modules/test_gemm.py
+          950/triton:
+            - tests/functions/test_gemm.py
+      - paths:
+          - mojo_opset/kernels/npu_a2_native/_extension.py
+          - mojo_opset/kernels/npu_a2_native/group_gemm.py
+          - native/src/common/npu.h
+          - native/src/npu_a2/common/common.h
+          - native/src/npu_a2/common/data_copy_utils.h
+          - native/src/npu_a2/common/group_gemm_host.h
+          - native/src/npu_a2/common/group_gemm_training.h
+          - native/src/npu_a2/common/group_gemm_training_epilogue.h
+          - native/src/npu_a2/common/group_gemm_training_main_loop.h
+          - native/src/npu_a2/common/group_gemm_training_utils.h
+          - native/src/npu_a2/common/group_tiling.h
+          - native/src/npu_a2/common/math_utils.h
+          - native/src/npu_a2/group_gemm_bwd/**
+          - native/src/npu_a2/group_gemm_fwd/**
+        jobs:
+          910b/native:
+            - tests/functions/test_gemm.py
+          910b/performance:
+            - tests/performance/modules/test_gemm.py
+      - paths:
+          - mojo_opset/kernels/npu_a2_triton/group_gemm.py
+        jobs:
+          910b/performance:
+            - tests/performance/modules/test_gemm.py
+          910b/triton:
+            - tests/functions/test_gemm.py
+      - paths:
+          - mojo_opset/kernels/npu_a5_triton/group_gemm.py
+        jobs:
+          950/performance:
+            - tests/performance/modules/test_gemm.py
+          950/triton:
+            - tests/functions/test_gemm.py
+      - paths:
+          - mojo_opset/kernels/npu_torch_npu/gemm.py
+        jobs:
+          910b/performance:
+            - tests/performance/modules/test_gemm.py
+          910b/torch_npu:
+            - tests/functions/test_gemm.py
+          950/performance:
+            - tests/performance/modules/test_gemm.py
+          950/torch_npu:
+            - tests/functions/test_gemm.py
+      - paths:
+          - tests/functions/test_gemm.py
+        jobs:
+          910b/native:
+            - tests/functions/test_gemm.py
+          910b/torch_npu:
+            - tests/functions/test_gemm.py
+          910b/triton:
+            - tests/functions/test_gemm.py
+          950/torch_npu:
+            - tests/functions/test_gemm.py
+          950/triton:
+            - tests/functions/test_gemm.py
+      - paths:
+          - tests/performance/modules/test_gemm.py
+        jobs:
+          910b/performance:
+            - tests/performance/modules/test_gemm.py
+          950/performance:
+            - tests/performance/modules/test_gemm.py
   indexed_gate_infer:
     rules:
       - paths:

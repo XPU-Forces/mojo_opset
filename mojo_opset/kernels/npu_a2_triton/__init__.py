@@ -33,6 +33,7 @@ OPS = {
     "join_prob_reject_sampling": "sample",
     "apply_penalties_temperature": "sample",
     "group_gemm": "group_gemm",
+    "group_gemm_wgrad": "group_gemm",
     "hc_collapse": "hc_collapse",
     "mhc_post": "mhc_post",
     "quant_gemm": "int8_gemm",

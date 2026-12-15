@@ -24,6 +24,7 @@ from .fused_quantization import rms_norm_quant
 from .gelu import gelu
 from .gemm import gemm
 from .gemm import group_gemm
+from .gemm import group_gemm_wgrad
 from .gemm import mxfp4_gemm
 from .gemm import mxfp8_dequant_gemm
 from .gemm import quant_batch_gemm_reduce_sum
@@ -96,6 +97,7 @@ __all__ = [
     "flex_attention_v2_fwd",
     "gelu",
     "group_gemm",
+    "group_gemm_wgrad",
     "group_rms_norm_infer",
     "hc_collapse",
     "indexed_gate_infer",
