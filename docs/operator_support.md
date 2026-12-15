@@ -22,6 +22,7 @@ supported shapes, dtypes and options.
 | `flex_attention_v2` | triton | triton |
 | `flex_attention_v2_fwd` | triton | triton |
 | `flex_attention_v2_bwd` | triton | triton |
+| `fold_indexer_cache_rows` | — | triton |
 | `gelu` | triton, torch_npu | triton, torch_npu |
 | `gemm`, `mxfp8_dequant_gemm`, `mxfp4_gemm` | — | native |
 | `group_gemm` | triton, torch_npu, native | triton, torch_npu |
@@ -80,3 +81,4 @@ supported shapes, dtypes and options.
 | `varlen_fa_infer` | native | — |
 | `vision_rope_2d_infer` | triton, torch_npu | triton, torch_npu |
 | `vision_rope_cos_sin_2d` | triton | triton |
+| `write_mxfp4_indexer_cache` | — | triton |

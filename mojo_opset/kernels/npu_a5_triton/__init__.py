@@ -62,6 +62,8 @@ OPS = {
     "swa": "swa",
     "rope": "rope",
     "fill_short_context_topk": "fill_short_context_topk",
+    "fold_indexer_cache_rows": "fold_indexer_cache_rows",
+    "write_mxfp4_indexer_cache": "write_mxfp4_indexer_cache",
 }
 
 # Add only differences once specialized wrappers exist, for example:

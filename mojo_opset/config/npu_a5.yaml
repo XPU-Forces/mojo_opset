@@ -16,6 +16,7 @@ npu.a5:
   flash_attention_infer: triton
   flex_attention: triton
   flex_attention_v2: triton
+  fold_indexer_cache_rows: triton
   gelu: triton
   group_gemm: triton
   group_gemm_wgrad: triton
@@ -72,3 +73,4 @@ npu.a5:
   top_p_sampling: triton
   vision_rope_2d_infer: triton
   vision_rope_cos_sin_2d: triton
+  write_mxfp4_indexer_cache: triton
