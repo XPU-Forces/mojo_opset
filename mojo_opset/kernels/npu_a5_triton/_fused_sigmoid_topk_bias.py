@@ -41,6 +41,14 @@ _TILE_BUDGET_PADDED = 8192
 # Rows per program ceiling for prefill-sized token counts.
 _MAX_BLOCK_T = 16
 
+# The expert axis is held as one row-wide tile, so the padded axis has a hard
+# UB limit.  Measured on Ascend950PR: BLOCK_E=8192 compiles up to 32 token rows
+# and overflows from 64 rows (1838080 bits required, 1769472 available), while
+# BLOCK_E>=16384 overflows even at one row.  Reject the unsupported envelope
+# explicitly instead of surfacing a BiShengIR "ub overflow" from the compiler.
+_MAX_BLOCK_E = 8192
+_MAX_ROWS_AT_ALIGNED_MAX_BLOCK_E = 32
+
 
 @triton.jit
 def _topk_rows(
@@ -221,6 +229,20 @@ def _choose_tiling(num_tokens: int, num_experts: int, is_fp32: bool):
     fits a decent tile and is faster; ``BLOCK_E=8192`` is score-keeping only.
     """
     block_e = triton.next_power_of_2(num_experts)
+    if block_e > _MAX_BLOCK_E:
+        raise ValueError(
+            "A5 fused_sigmoid_topk_bias keeps one expert row per tile and "
+            f"supports at most {_MAX_BLOCK_E} padded experts; got "
+            f"num_experts={num_experts} (BLOCK_E={block_e})"
+        )
+    if num_experts == _MAX_BLOCK_E and num_tokens > _MAX_ROWS_AT_ALIGNED_MAX_BLOCK_E:
+        raise ValueError(
+            "A5 fused_sigmoid_topk_bias supports the aligned "
+            f"{_MAX_BLOCK_E}-expert case only up to "
+            f"{_MAX_ROWS_AT_ALIGNED_MAX_BLOCK_E} token rows; got "
+            f"num_tokens={num_tokens}"
+        )
+
     is_padded = block_e != num_experts
     use_inline = 1024 <= block_e <= 4096 and (is_padded or block_e <= 2048)
 

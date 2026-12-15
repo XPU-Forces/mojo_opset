@@ -8,7 +8,7 @@ Coverage groups:
 
 * parity with the device ``torch`` provider (dtype x shape x renormalize),
 * token tails, non-power-of-two expert widths and non-contiguous layouts,
-* the two-stream chunked path used above the pipelining threshold,
+* the A2 three-route path and the A5 wide-expert-axis guards,
 * Tier 1 dual reference (CPU same-precision baseline + higher-precision golden),
 * pinned router contracts, the fp64 reference-only path, and rejected inputs.
 """
@@ -217,12 +217,35 @@ def test_fused_moe_gate_token_tails(accuracy_backend, num_tokens):
 @pytest.mark.parametrize("num_tokens,num_experts", NON_POT_EXPERTS)
 @pytest.mark.accuracy
 def test_fused_moe_gate_non_power_of_two_experts(accuracy_backend, num_tokens, num_experts):
-    """Any expert count is supported; router padding lanes must be masked."""
+    """Non-power-of-two expert counts are padded to a power of two and masked."""
     _, _, device = accuracy_backend
     hidden, weight, bias = _make_inputs(
         (num_tokens, KIMI_HIDDEN), device, num_experts=num_experts, seed=3
     )
     _check_against_torch(accuracy_backend, hidden, weight, bias, torch.float32)
+
+
+@pytest.mark.api("functions.fused_moe_gate")
+@pytest.mark.accuracy
+def test_fused_moe_gate_wide_expert_axis(accuracy_backend):
+    """A5 supports padded axes up to 8192 and rejects the UB-overflow range."""
+    implementation, target, device = accuracy_backend
+    if "a5" not in target:
+        pytest.skip("A5 expert-axis row-tile limit")
+
+    hidden, weight, bias = _make_inputs((8, 64), device, num_experts=6144, seed=16)
+    actual = _check_against_torch(
+        accuracy_backend, hidden, weight, bias, torch.float32
+    )
+    assert actual[0].shape == (8, KIMI_TOPK)
+
+    hidden, weight, bias = _make_inputs((64, 64), device, num_experts=8192, seed=17)
+    with pytest.raises(ValueError, match="only up to 32 token rows"):
+        _run(hidden, weight, bias, implementation=implementation)
+
+    hidden, weight, bias = _make_inputs((8, 64), device, num_experts=12288, seed=18)
+    with pytest.raises(ValueError, match="at most 8192 padded experts"):
+        _run(hidden, weight, bias, implementation=implementation)
 
 
 @pytest.mark.api("functions.fused_moe_gate")

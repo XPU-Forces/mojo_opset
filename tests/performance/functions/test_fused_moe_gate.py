@@ -4,8 +4,8 @@ Kimi-K3 fixes the gate at ``hidden_size=7168``, ``num_experts=896``,
 ``top_k=16``, ``renormalize=True`` and ``routed_scaling_factor=1.0``.  The case
 matrix varies the token count (decode through prefill) and the input dtype:
 bf16/fp16 use the shared Cube GEMM, fp32 the vendor ``linear``.  The top-k
-router stays Vector; the fused gate is expected to be Cube/MTE2 bound at the
-larger token counts.
+router stays Vector; the shared GEMM is ``aic_mte2`` bound from 128 token rows
+up and ``aic_mac`` bound on the launch-floor decode shapes.
 """
 
 import pytest
