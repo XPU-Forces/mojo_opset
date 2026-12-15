@@ -1,4 +1,5 @@
 npu.a5:
+  compressor_from_projected: triton
   gemm: native
   mxfp8_dequant_gemm: native
   mxfp4_gemm: native
