@@ -461,3 +461,43 @@ def test_fused_moe_gate_rejects_invalid_shapes_and_dtypes(accuracy_backend):
         _run(hidden.unsqueeze(0), weight.unsqueeze(0), bias, implementation="torch")
     with pytest.raises(TypeError):
         _run(hidden.tolist(), weight, bias, implementation="torch")
+
+
+@pytest.mark.api("functions.fused_moe_gate")
+@pytest.mark.accuracy
+def test_fused_moe_gate_rejects_empty_hidden_size(accuracy_backend):
+    """A zero-width hidden axis has no logits, so every provider rejects it."""
+    _, _, device = accuracy_backend
+    hidden = torch.zeros(4, 0, device=device)
+    weight = torch.zeros(KIMI_EXPERTS, 0, device=device)
+    bias = torch.zeros(KIMI_EXPERTS, device=device)
+
+    for implementation in ("torch", None):
+        with pytest.raises(ValueError):
+            _run(hidden, weight, bias, implementation=implementation)
+
+
+@pytest.mark.api("functions.fused_moe_gate")
+@pytest.mark.accuracy
+def test_fused_moe_gate_rejects_expert_axis_wider_than_ub(accuracy_backend):
+    """The A2 router tiles the whole expert axis; too wide must raise, not fail to compile."""
+    implementation, target, device = accuracy_backend
+    if implementation not in (None, "triton") or target != "npu.a2":
+        pytest.skip("A2 router UB limit")
+    hidden, weight, bias = _make_inputs((4, 64), device, num_experts=16384, seed=11)
+
+    with pytest.raises(NotImplementedError):
+        _run(hidden, weight, bias, implementation=implementation)
+
+
+@pytest.mark.api("functions.fused_moe_gate")
+@pytest.mark.accuracy
+def test_fused_moe_gate_wide_expert_axis_uses_scan_route(accuracy_backend):
+    """Above the epilogue UB limit the A2 router falls back to the scan route."""
+    implementation, target, device = accuracy_backend
+    if implementation not in (None, "triton") or target != "npu.a2":
+        pytest.skip("A2 router UB limit")
+    hidden, weight, bias = _make_inputs((1024, 64), device, num_experts=6144, seed=12)
+    weight = weight * 64**-0.5
+
+    _check_against_torch(accuracy_backend, hidden, weight, bias, torch.float32)

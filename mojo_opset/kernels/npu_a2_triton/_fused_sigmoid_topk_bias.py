@@ -25,6 +25,11 @@ picks the scan or the epilogue, and it casts the indices to int64 itself.
 Grouped routing (``num_expert_group > 1``) is not implemented; this provider
 covers only the Kimi-K3 ``num_expert_group == 1`` gate.  The thresholds below
 are pinned from msprof sweeps on 910B3.
+
+The expert axis is bounded by the UB: up to ``_EPILOGUE_MAX_WIDTH`` experts
+every route is available, up to ``_SCAN_MAX_WIDTH`` only the single-launch scan
+route fits, and a wider axis raises ``NotImplementedError`` instead of failing
+to compile.
 """
 
 from typing import Optional
@@ -44,6 +49,14 @@ _LOGIT_DTYPES = (torch.float32, torch.bfloat16, torch.float16)
 # Element budget of one row-wide fp32 tile in the UB: 896 x 16 fits, 896 x 24
 # overflows.
 _UB_TILE_ELEMS = 14336
+
+# Widest padded row each route's tiles fit in the 192 KB UB.  The scan keeps
+# about ``_SCAN_TILE_COPIES`` row-wide fp32 tiles alive, so it survives a wider
+# row than the epilogue, which broadcasts the bias row to ``(_EXIT_SUB, E)``.
+# Measured on 910B3: the scan compiles at 11264 experts and overflows at 12288;
+# the epilogue compiles at 5120 and overflows at 6144.
+_SCAN_MAX_WIDTH = 11264
+_EPILOGUE_MAX_WIDTH = 5120
 
 # Rows per program of the scan kernel (small route).  4 rows keeps 32 programs
 # at 128 tokens; 16 rows measured 77 us against 29.5 us.  The scan keeps about
@@ -491,18 +504,32 @@ def _select_route(num_tokens, num_experts, top_k, dtype=None):
     """Route name for this shape: the pinned thresholds, or ``_ROUTE_TABLE``.
 
     ``dtype`` is the logits dtype; the table may key on it.
+
+    Raises:
+        NotImplementedError: the expert axis is wider than any route's tiles fit
+            in the UB.
     """
+    width = _padded_width(num_experts)
+    if width > _SCAN_MAX_WIDTH:
+        raise NotImplementedError(
+            "A2 router needs num_experts <= %d, got %d"
+            % (_SCAN_MAX_WIDTH, num_experts)
+        )
     kind = None if dtype is None else str(dtype).split(".")[-1]
     for low, high, experts, wanted, cand in _ROUTE_TABLE:
         if (low < num_tokens <= high
                 and (experts is None or experts == num_experts)
                 and (wanted is None or wanted == kind)):
             return cand
-    width = _padded_width(num_experts)
     threshold = (_TWO_STAGE_MIN_TOKENS if num_experts % 64 == 0
                  else _TWO_STAGE_MIN_TOKENS_PADDED)
+    # ``_tile_block(width) is None`` cannot trigger below ``_SCAN_MAX_WIDTH``;
+    # it stays as a guard for a future UB budget change.
     if (num_tokens < threshold or _tile_block(width) is None
-            or width // _SEG_W < top_k):
+            or width // _SEG_W < top_k or width > _EPILOGUE_MAX_WIDTH):
+        # Above ``_EPILOGUE_MAX_WIDTH`` the ``scores`` and ``two`` routes cannot
+        # run: both end in the epilogue, whose bias tile overflows the UB.  The
+        # scan route is the only one that fits, at the cost of its top_k passes.
         return "small/4"
     if num_tokens <= _SCORES_TOPK_MAX_TOKENS:
         return "scores/16"

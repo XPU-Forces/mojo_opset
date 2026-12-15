@@ -28,6 +28,10 @@ def _check_inputs(hidden_states, weight, correction_bias, top_k):
             "hidden_states and weight disagree on hidden_size: "
             f"{hidden_states.shape[-1]} vs {weight.shape[1]}"
         )
+    if hidden_states.shape[-1] == 0:
+        # A zero-width hidden axis produces no logits, and the Triton providers
+        # cannot even flatten it (``reshape(-1, 0)`` is ambiguous).
+        raise ValueError("hidden_states must have a non-empty hidden_size")
     if hidden_states.dtype != weight.dtype:
         raise ValueError("hidden_states and weight must share a dtype")
     if hidden_states.device != weight.device or hidden_states.device != correction_bias.device:
