@@ -4,6 +4,7 @@ from mojo_opset.utils._exports import extend_bindings as _extend_bindings
 
 OPS = {
     "swa_infer": "swa",
+    "compressor_from_projected": "compressor",
     "moe_dynamic_quant": "quant",
     "flex_attention": "flex_attention",
     "flex_attention_v2": "flex_attention_v2",
