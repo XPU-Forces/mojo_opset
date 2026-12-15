@@ -32,6 +32,7 @@ from .hc_collapse import hc_collapse
 from .indexed_gate import indexed_gate_infer
 from .indexer import indexer
 from .indexer import lightning_indexer
+from .kv_cache import kpool_seed_tail_cache
 from .kv_cache import store_paged_kv_cache
 from .mhc_post import mhc_post
 from .multimodal_rope_infer import multimodal_rope_infer
@@ -136,6 +137,7 @@ __all__ = [
     "situ_and_mul",
     "static_quant",
     "store_lowrank",
+    "kpool_seed_tail_cache",
     "store_paged_kv_cache",
     "swa",
     "swa_infer",
