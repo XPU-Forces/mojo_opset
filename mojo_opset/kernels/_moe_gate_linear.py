@@ -41,6 +41,8 @@ import torch
 import triton
 import triton.language as tl
 
+from ._npu_triton_utils import get_num_cores
+
 _BLOCK_M = 128
 _BLOCK_N = 128
 _BLOCK_K = 256
@@ -131,7 +133,7 @@ def _grid_cap() -> int:
     there are more tiles than that; smaller shapes keep one program per tile.
     """
     try:
-        cube_cores = torch.npu.get_device_properties(0).cube_core_num
+        cube_cores = get_num_cores("cube")
     except Exception:  # no NPU visible at import time
         cube_cores = _FALLBACK_CUBE_CORES
     return _PERSISTENT_BLOCKS_PER_CORE * cube_cores
