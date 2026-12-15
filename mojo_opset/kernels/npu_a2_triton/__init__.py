@@ -7,6 +7,7 @@ OPS = {
     "moe_dynamic_quant": "quant",
     "flex_attention": "flex_attention",
     "flex_attention_v2": "flex_attention_v2",
+    "fused_moe_gate": "fused_moe_gate",
     "rope_cos_sin": "rope",
     "vision_rope_cos_sin_2d": "vision_rope",
     "multimodal_rope_infer": "multimodal_rope_infer",
