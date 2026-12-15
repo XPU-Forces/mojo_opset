@@ -537,11 +537,19 @@ def test_runner_sharding_selection_and_ref_device(monkeypatch):
         implementation="native",
     ) == ["tests/functions/test_gemm.py"]
     assert select_test_paths_for_changes(["docs/guide.md"], target="npu.a2", implementation="triton") is None
-    assert select_test_paths_for_changes(
-        ["mojo_opset/functions/__init__.py", "mojo_opset/kernels/npu_a2_triton/gelu.py"],
-        target="npu.a2",
-        implementation="triton",
-    ) == ["tests/functions/test_gelu.py", "tests/modules/test_activation.py"]
+    # Shared config and registration files must not pull in unrelated operator tests.
+    for arch in ("a2", "a5"):
+        assert select_test_paths_for_changes(
+            [
+                "mojo_opset/functions/__init__.py",
+                "mojo_opset/kernels/torch/__init__.py",
+                f"mojo_opset/config/npu_{arch}.yaml",
+                f"mojo_opset/kernels/npu_{arch}_triton/__init__.py",
+                f"mojo_opset/kernels/npu_{arch}_triton/gelu.py",
+            ],
+            target=f"npu.{arch}",
+            implementation="triton",
+        ) == ["tests/functions/test_gelu.py", "tests/modules/test_activation.py"]
     # Shared native headers and the common full-run triggers must run the full suite.
     assert select_test_paths_for_changes(
         ["native/src/npu_a2/common/torch_utils.h", "tests/functions/test_gemm.py"],
