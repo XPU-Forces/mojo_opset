@@ -28,6 +28,7 @@ from .gemm import mxfp4_gemm
 from .gemm import mxfp8_dequant_gemm
 from .gemm import quant_batch_gemm_reduce_sum
 from .gemm import quant_gemm
+from .get_compressed_slot_mapping import get_compressed_slot_mapping
 from .hc_collapse import hc_collapse
 from .indexed_gate import indexed_gate_infer
 from .indexer import indexer
@@ -95,6 +96,7 @@ __all__ = [
     "flex_attention_v2_bwd",
     "flex_attention_v2_fwd",
     "gelu",
+    "get_compressed_slot_mapping",
     "group_gemm",
     "group_rms_norm_infer",
     "hc_collapse",
