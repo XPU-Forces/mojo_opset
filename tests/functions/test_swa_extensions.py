@@ -350,6 +350,56 @@ def test_swa_extreme_softcap_overflow_free(accuracy_backend):
     assert_close(dv.detach().cpu().double(), exp_dv, rtol=2.5e-2, atol=2.5e-2, name="extreme_dv")
 
 
+@pytest.mark.api("functions.swa")
+@pytest.mark.accuracy
+@pytest.mark.parametrize("dim", [128, 256])
+@pytest.mark.parametrize("tokens", [65, 127, 129])
+def test_swa_backward_kv_tail_canary_no_oob(accuracy_backend, dim, tokens):
+    implementation, _, device = accuracy_backend
+    selected = check_swa_case(
+        accuracy_backend, dtype=torch.bfloat16, dim=dim, output_f32=True, windows=(128, 0)
+    )
+    _require_a5_or_torch(accuracy_backend, selected)
+
+    torch.manual_seed(2718 + dim + tokens)
+    q_heads, kv_heads = 4, 2
+    canary_rows = 128
+    cu = torch.tensor([0, tokens], dtype=torch.int32, device=device)
+
+    def _alloc_with_nan_canary(rows: int, heads: int, scale: float = 1.0, requires_grad: bool = True):
+        buf = torch.full(
+            (rows + canary_rows, heads, dim),
+            float("nan"),
+            device=device,
+            dtype=torch.bfloat16,
+        )
+        buf[:rows].copy_(torch.randn(rows, heads, dim, device=device, dtype=torch.bfloat16) * scale)
+        return buf.narrow(0, 0, rows).detach().requires_grad_(requires_grad)
+
+    q = _alloc_with_nan_canary(tokens, q_heads)
+    k = _alloc_with_nan_canary(tokens, kv_heads)
+    v = _alloc_with_nan_canary(tokens, kv_heads)
+    dout = _alloc_with_nan_canary(tokens, q_heads, requires_grad=False)
+
+    out = F.swa(
+        q, k, v, cu, cu,
+        local_window_size=128, global_window_size=0, output_f32=True, softcap=5.0,
+        implementation=implementation,
+    )
+    dq, dk, dv = torch.autograd.grad(out, (q, k, v), dout)
+    exp_out, exp_dq, exp_dk, exp_dv = _fp64_swa_oracle(
+        q, k, v, [(tokens, tokens)],
+        local_window=128, global_window=0, interleave=False,
+        softmax_scale=dim**-0.5, softcap=5.0, grad_out=dout,
+    )
+    assert torch.isfinite(out).all()
+    assert torch.isfinite(dq).all() and torch.isfinite(dk).all() and torch.isfinite(dv).all()
+    assert_close(out.detach().cpu().double(), exp_out, rtol=2.5e-2, atol=2.5e-2, name="canary_out")
+    assert_close(dq.detach().cpu().double(), exp_dq, rtol=2.5e-2, atol=2.5e-2, name="canary_dq")
+    assert_close(dk.detach().cpu().double(), exp_dk, rtol=2.5e-2, atol=2.5e-2, name="canary_dk")
+    assert_close(dv.detach().cpu().double(), exp_dv, rtol=2.5e-2, atol=2.5e-2, name="canary_dv")
+
+
 @pytest.mark.api("functions.swa", "functions.swa_infer")
 @pytest.mark.accuracy
 def test_swa_empty_tokens(accuracy_backend):
