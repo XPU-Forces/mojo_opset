@@ -57,6 +57,7 @@ OPS = {
     "swa": "swa",
     "rope": "rope",
     "fill_short_context_topk": "fill_short_context_topk",
+    "write_hash_cache": "write_hash_cache",
 }
 
 
