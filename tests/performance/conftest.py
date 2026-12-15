@@ -239,6 +239,16 @@ def pytest_runtest_makereport(item, call):
             gc.collect()
 
 
+@pytest.hookimpl(hookwrapper=True)
+def pytest_runtest_teardown(item):
+    yield
+    report = getattr(item.config, "_mojo_perf_report", None)
+    if report is not None and "performance" in Path(item.path).parts:
+        # Reclaim cyclic references left by passing benchmarks before the next
+        # case allocates inputs or snapshots allocator memory peaks.
+        gc.collect()
+
+
 def pytest_sessionfinish(session, exitstatus):
     report = getattr(session.config, "_mojo_perf_report", None)
     if report is None:
