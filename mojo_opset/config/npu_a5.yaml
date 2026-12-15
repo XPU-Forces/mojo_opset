@@ -67,3 +67,4 @@ npu.a5:
   top_p_sampling: triton
   vision_rope_2d_infer: triton
   vision_rope_cos_sin_2d: triton
+compressor_from_projected: triton
