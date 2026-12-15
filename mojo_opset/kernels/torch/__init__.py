@@ -37,6 +37,7 @@ OPS = {
     "paged_decode_swa_infer": "paged_attention",
     "prefill_gqa_infer": "paged_attention",
     "store_paged_kv_cache": "kv_cache",
+    "kpool_decode_update_and_maybe_write_cache_batched": "kpool_decode_update_and_maybe_write_cache_batched",
     "quant_batch_gemm_reduce_sum": "gemm",
     "top_k_sampling": "sampling",
     "top_p_sampling": "sampling",
