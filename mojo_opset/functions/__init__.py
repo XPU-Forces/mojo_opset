@@ -15,6 +15,7 @@ from .flex_attention import flex_attention
 from .flex_attention_v2 import flex_attention_v2
 from .flex_attention_v2 import flex_attention_v2_bwd
 from .flex_attention_v2 import flex_attention_v2_fwd
+from .fold_indexer_cache_rows import fold_indexer_cache_rows
 from .fused_quantization import dequant_swiglu_quant
 from .fused_quantization import layer_norm_quant
 from .fused_quantization import moe_dynamic_quant
@@ -73,6 +74,7 @@ from .situ_and_mul import situ_and_mul
 from .store_lowrank import store_lowrank
 from .swiglu import swiglu
 from .topk import topk_infer
+from .write_mxfp4_indexer_cache import write_mxfp4_indexer_cache
 
 __all__ = [
     "gemm",
@@ -94,6 +96,7 @@ __all__ = [
     "flex_attention_v2",
     "flex_attention_v2_bwd",
     "flex_attention_v2_fwd",
+    "fold_indexer_cache_rows",
     "gelu",
     "group_gemm",
     "group_rms_norm_infer",
@@ -147,6 +150,7 @@ __all__ = [
     "varlen_fa_infer",
     "vision_rope_2d_infer",
     "vision_rope_cos_sin_2d",
+    "write_mxfp4_indexer_cache",
 ]
 
 
