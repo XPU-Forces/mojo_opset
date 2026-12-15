@@ -65,5 +65,6 @@ npu.a5:
   topk_infer: native
   top_p_filter: triton
   top_p_sampling: triton
+  unpack_seq: triton
   vision_rope_2d_infer: triton
   vision_rope_cos_sin_2d: triton
