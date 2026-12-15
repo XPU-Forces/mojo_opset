@@ -7,8 +7,6 @@ import torch
 import triton
 import triton.language as tl
 
-from triton.language.extra.cann import extension as al
-
 # GLM-5.3-Flash text_config. The projection emits pre, post, and combination logits.
 _HC_MULT = tl.constexpr(4)
 _SINKHORN_ITERATIONS = tl.constexpr(20)
@@ -29,7 +27,6 @@ _PROJECTION_K_TILE = 1024
 _SQUARE_K_TILE = 512
 _COEFFICIENT_M_TILE = 256
 _CUBE_FIRST_CHANNEL_TILE = tl.constexpr(32)
-_VECTOR_SUBCORES_PER_CUBE = tl.constexpr(2)
 
 # The 910B3 schedule assigns a wave of 20 M tiles. Stagger the K start across
 # tiles and advance the phase between waves to spread concurrent GM reads.
@@ -65,45 +62,40 @@ def _mhc_coefficients_kernel(
     tile = tl.program_id(0)
     start = tile * BM
     offset_c = _K_PHASE_STRIDE * ((tile + tile // _CUBE_WAVE_SIZE) % _K_PHASE_COUNT)
-    with al.scope(core_mode="cube"):
-        m = start + tl.arange(0, BM)
-        SECOND_CHANNEL_TILE: tl.constexpr = _PACKED_CHANNELS - _CUBE_FIRST_CHANNEL_TILE
-        n0 = tl.arange(0, _CUBE_FIRST_CHANNEL_TILE)
-        n1 = tl.arange(0, SECOND_CHANNEL_TILE) + _CUBE_FIRST_CHANNEL_TILE
-        c_lane = tl.arange(0, BK)
-        projection0 = tl.full((_CUBE_FIRST_CHANNEL_TILE, BM), 0.0, tl.float32)
-        projection1 = tl.full((SECOND_CHANNEL_TILE, BM), 0.0, tl.float32)
-        for c_iter in range(CUBE_K_TILES):
-            c_tile = (c_iter + offset_c) % (tl.cdiv(K, BK))
-            k = c_tile * BK + c_lane
-            x_block = tl.make_block_ptr(
-                base=X,
-                shape=(T, K),
-                strides=(K, 1),
-                offsets=(start, c_tile * BK),
-                block_shape=(BM, BK),
-                order=(1, 0),
-            )
-            x = tl.load(x_block, boundary_check=(0, 1), padding_option="zero")
-            w0 = tl.load(Phi + n0[:, None] * K + k[None, :], k[None, :] < K, 0)
-            w1 = tl.load(Phi + n1[:, None] * K + k[None, :], k[None, :] < K, 0)
-            projection0 = tl.dot(w0, tl.trans(x), projection0)
-            projection1 = tl.dot(w1, tl.trans(x), projection1)
-        tl.store(Project + n0[:, None] * T + m[None, :], projection0, m[None, :] < T)
-        tl.store(Project + n1[:, None] * T + m[None, :], projection1, m[None, :] < T)
-    with al.scope(core_mode="vector"):
-        HALF: tl.constexpr = BM // _VECTOR_SUBCORES_PER_CUBE
-        v_rows = start + al.sub_vec_id().to(tl.int32) * HALF + tl.arange(0, HALF)
-        v_lane = tl.arange(0, VBK)
-        squares = tl.full((HALF, VBK), 0.0, tl.float32)
-        for v_iter in range(tl.cdiv(K, VBK)):
-            v_tile = (v_iter + offset_c * (BK // VBK)) % tl.cdiv(K, VBK)
-            v_k = v_tile * VBK + v_lane
-            xf = tl.load(X + v_rows[:, None] * K + v_k[None, :], (v_rows[:, None] < T) & (v_k[None, :] < K), 0).to(
-                tl.float32
-            )
-            squares += xf * xf
-        tl.store(Square + v_rows, tl.sum(squares, axis=1), v_rows < T)
+    m = start + tl.arange(0, BM)
+    SECOND_CHANNEL_TILE: tl.constexpr = _PACKED_CHANNELS - _CUBE_FIRST_CHANNEL_TILE
+    n0 = tl.arange(0, _CUBE_FIRST_CHANNEL_TILE)
+    n1 = tl.arange(0, SECOND_CHANNEL_TILE) + _CUBE_FIRST_CHANNEL_TILE
+    c_lane = tl.arange(0, BK)
+    projection0 = tl.full((_CUBE_FIRST_CHANNEL_TILE, BM), 0.0, tl.float32)
+    projection1 = tl.full((SECOND_CHANNEL_TILE, BM), 0.0, tl.float32)
+    for c_iter in range(CUBE_K_TILES):
+        c_tile = (c_iter + offset_c) % (tl.cdiv(K, BK))
+        k = c_tile * BK + c_lane
+        x_block = tl.make_block_ptr(
+            base=X,
+            shape=(T, K),
+            strides=(K, 1),
+            offsets=(start, c_tile * BK),
+            block_shape=(BM, BK),
+            order=(1, 0),
+        )
+        x = tl.load(x_block, boundary_check=(0, 1), padding_option="zero")
+        w0 = tl.load(Phi + n0[:, None] * K + k[None, :], k[None, :] < K, 0)
+        w1 = tl.load(Phi + n1[:, None] * K + k[None, :], k[None, :] < K, 0)
+        projection0 = tl.dot(w0, tl.trans(x), projection0)
+        projection1 = tl.dot(w1, tl.trans(x), projection1)
+    tl.store(Project + n0[:, None] * T + m[None, :], projection0, m[None, :] < T)
+    tl.store(Project + n1[:, None] * T + m[None, :], projection1, m[None, :] < T)
+
+    v_lane = tl.arange(0, VBK)
+    squares = tl.full((BM, VBK), 0.0, tl.float32)
+    for v_iter in range(tl.cdiv(K, VBK)):
+        v_tile = (v_iter + offset_c * (BK // VBK)) % tl.cdiv(K, VBK)
+        v_k = v_tile * VBK + v_lane
+        xf = tl.load(X + m[:, None] * K + v_k[None, :], (m[:, None] < T) & (v_k[None, :] < K), 0).to(tl.float32)
+        squares += xf * xf
+    tl.store(Square + m, tl.sum(squares, axis=1), m < T)
 
 
 @triton.jit
@@ -198,7 +190,6 @@ def _forward(x, phi, alpha, bias, rms_norm_eps):
             _PROJECTION_M_TILE,
             _PROJECTION_K_TILE,
             _SQUARE_K_TILE,
-            disable_auto_inject_block_sync=True,
         )
         _coefficients[(triton.cdiv(tokens, _COEFFICIENT_M_TILE),)](
             project,
