@@ -11,18 +11,36 @@ import triton.language as tl
 
 
 @triton.jit
-def _project_part(X, Weight, first, inv, mi, T, start, K: tl.constexpr, KBLOCKS: tl.constexpr, BK: tl.constexpr):
+def _project_and_prime(
+    X,
+    Weight,
+    Projected,
+    inv,
+    rows,
+    nxt,
+    T,
+    K: tl.constexpr,
+    SPLITS: tl.constexpr,
+    K_PER_SPLIT: tl.constexpr,
+    BK: tl.constexpr,
+    t_pad,
+    norm_eps,
+):
+    # Use the current row scales in Cube while Vector prepares the next set.
     ni = tl.arange(0, 32)
     lane = tl.arange(0, BK)
-    k = start + lane
-    w = tl.load(Weight + ni[None, :] * K + k[:, None], (ni[None, :] < 24) & (k[:, None] < K), 0)
-    acc = tl.dot(first.to(tl.float32) * inv[:, None], w, input_precision="ieee")
-    for index in range(1, KBLOCKS):
-        k = start + index * BK + lane
-        x = tl.load(X + mi[:, None] * K + k[None, :], (mi[:, None] < T) & (k[None, :] < K), 0)
-        w = tl.load(Weight + ni[None, :] * K + k[:, None], (ni[None, :] < 24) & (k[:, None] < K), 0)
-        acc = tl.dot(x.to(tl.float32) * inv[:, None], w, acc, input_precision="ieee")
-    return acc
+    square = tl.full((nxt.shape[0], BK), 0, tl.float32)
+    for part in range(SPLITS):
+        acc = tl.full((rows.shape[0], 32), 0, tl.float32)
+        for index in range(triton.cdiv(K_PER_SPLIT, BK)):
+            col = part * K_PER_SPLIT + index * BK + lane
+            x = tl.load(X + rows[:, None] * K + col[None, :], (rows[:, None] < T) & (col[None, :] < K), 0)
+            w = tl.load(Weight + ni[None, :] * K + col[:, None], (ni[None, :] < 24) & (col[:, None] < K), 0)
+            acc = tl.dot(x.to(tl.float32) * inv[:, None], w, acc, input_precision="ieee")
+            y = tl.load(X + nxt[:, None] * K + col[None, :], (nxt[:, None] < T) & (col[None, :] < K), 0).to(tl.float32)
+            square += y * y
+        tl.store(Projected + (part * t_pad + rows[:, None]) * 32 + ni[None, :], acc, rows[:, None] < T)
+    return tl.rsqrt(tl.sum(square, 1) / K + norm_eps)
 
 
 @triton.jit(do_not_specialize=["T", "t_pad", "norm_eps"], do_not_specialize_on_alignment=["T", "t_pad"])
@@ -38,79 +56,111 @@ def _mhc_coefficients_kernel(
     BK: tl.constexpr,
     t_pad,
     norm_eps,
+    LAST: tl.constexpr,
 ):
-    # Each M tile computes a single row scale shared by all K partitions.
-    k_blocks: tl.constexpr = triton.cdiv(K_PER_SPLIT, BK)
+    # Limit the initial RMS pass to 32 rows. While Cube projects a wave,
+    # Vector computes full-row RMS for the following wave.
+    first: tl.constexpr = min(BM, 32)
+    middle: tl.constexpr = min(BM, 64)
+    pid = tl.program_id(0)
+    stride = tl.num_programs(0)
+    rows = pid * first + tl.arange(0, first)
+    # Unroll the prime pass while keeping the same tile and reduction order.
+    square = tl.full((first, BK), 0, tl.float32)
+    for index in tl.range(0, triton.cdiv(K, BK), loop_unroll_factor=4):
+        col = index * BK + tl.arange(0, BK)
+        x = tl.load(X + rows[:, None] * K + col[None, :], (rows[:, None] < T) & (col[None, :] < K), 0).to(tl.float32)
+        square += x * x
+    initial = tl.rsqrt(tl.sum(square, 1) / K + norm_eps)
+    second = first * stride + pid * middle + tl.arange(0, middle)
+    scale = _project_and_prime(
+        X, Weight, Projected, initial, rows, second, T, K, SPLITS, K_PER_SPLIT, BK, t_pad, norm_eps
+    )
+    lo = first * stride
+    # Reserve a middle wave and a final projection-only wave.
+    rounds = tl.maximum(tl.cdiv(T, BM * stride) - 3, 0)
+    for wave in range(rounds):
+        mi = lo + (pid + wave * stride) * BM + tl.arange(0, BM)
+        nxt = mi + stride * BM
+        scale = _project_and_prime(X, Weight, Projected, scale, mi, nxt, T, K, SPLITS, K_PER_SPLIT, BK, t_pad, norm_eps)
+    mid = second + rounds * stride * BM
+    third = (first + middle + rounds * BM) * stride + pid * LAST + tl.arange(0, LAST)
+    scale_last = _project_and_prime(
+        X, Weight, Projected, scale, mid, third, T, K, SPLITS, K_PER_SPLIT, BK, t_pad, norm_eps
+    )
+    # Keep the last activation tile within 16K elements. Both K steps
+    # divide the 256-aligned partition, including the padded final part.
+    kb_last: tl.constexpr = 256 // ((LAST + 63) // 64)
     ni = tl.arange(0, 32)
-    lane = tl.arange(0, BK)
-    for tile in range(tl.program_id(0), tl.cdiv(T, BM), tl.num_programs(0)):
-        mi = tile * BM + tl.arange(0, BM)
-        valid = mi < T
-        # Keep the leading tile alive across the sum of squares, then consume it first.
-        first = tl.load(X + mi[:, None] * K + lane[None, :], valid[:, None] & (lane[None, :] < K), 0)
-        square = first.to(tl.float32) * first.to(tl.float32)
-        for index in range(1, triton.cdiv(K, BK)):
-            k = index * BK + lane
-            x = tl.load(X + mi[:, None] * K + k[None, :], valid[:, None] & (k[None, :] < K), 0).to(tl.float32)
-            square += x * x
-        inv = tl.rsqrt(tl.sum(square, 1) / K + norm_eps)
-        acc = _project_part(X, Weight, first, inv, mi, T, 0, K, k_blocks, BK)
-        tl.store(Projected + mi[:, None] * 32 + ni[None, :], acc, valid[:, None])
-        for part in range(1, SPLITS):
-            start = part * K_PER_SPLIT
-            k = start + lane
-            head = tl.load(X + mi[:, None] * K + k[None, :], valid[:, None] & (k[None, :] < K), 0)
-            acc = _project_part(X, Weight, head, inv, mi, T, start, K, k_blocks, BK)
-            tl.store(Projected + (part * t_pad + mi[:, None]) * 32 + ni[None, :], acc, valid[:, None])
+    for part in range(SPLITS):
+        acc = tl.full((LAST, 32), 0, tl.float32)
+        for index in range(triton.cdiv(K_PER_SPLIT, kb_last)):
+            col = part * K_PER_SPLIT + index * kb_last + tl.arange(0, kb_last)
+            x = tl.load(X + third[:, None] * K + col[None, :], (third[:, None] < T) & (col[None, :] < K), 0)
+            w = tl.load(Weight + ni[None, :] * K + col[:, None], (ni[None, :] < 24) & (col[:, None] < K), 0)
+            acc = tl.dot(x.to(tl.float32) * scale_last[:, None], w, acc, input_precision="ieee")
+        tl.store(Projected + (part * t_pad + third[:, None]) * 32 + ni[None, :], acc, third[:, None] < T)
+
+
+@triton.jit
+def _normalize_transpose(x, SOFTMAX: tl.constexpr):
+    # SOFTMAX selects the first normalization step at compile time.
+    eps: tl.constexpr = 1e-6
+    out = ()
+    for i in tl.static_range(4):
+        if SOFTMAX:
+            peak = x[i]
+            for j in tl.static_range(1, 4):
+                peak = tl.maximum(peak, x[i + 4 * j])
+        values = ()
+        for j in tl.static_range(4):
+            v = x[i + 4 * j]
+            if SOFTMAX:
+                v = tl.exp(v - peak)
+            values += (v,)
+        denom = values[0]
+        for j in tl.static_range(1, 4):
+            denom = denom + values[j]
+        if not SOFTMAX:
+            denom += eps
+        for j in tl.static_range(4):
+            v = values[j] / denom
+            if SOFTMAX:
+                v += eps
+            out += (v,)
+    return out
 
 
 @triton.jit(do_not_specialize=["T", "t_pad"], do_not_specialize_on_alignment=["T", "t_pad"])
-def _coefficients(
-    Projected,
-    Alpha,
-    Bias,
-    Pre,
-    Post,
-    Comb,
-    T,
-    SPLITS: tl.constexpr,
-    BM: tl.constexpr,
-    t_pad,
-):
-    alpha_pre = tl.load(Alpha)
-    alpha_post = tl.load(Alpha + 1)
-    alpha_comb = tl.load(Alpha + 2)
-    axis = tl.arange(0, 4)
-    channels = tl.arange(0, 32)
-    b = tl.load(Bias + channels, channels < 24, 0)
-    gain = tl.where(channels < 4, alpha_pre, tl.where(channels < 8, alpha_post, alpha_comb))
-    eps: tl.constexpr = 1e-6
-
-    for tile in range(tl.program_id(0), tl.cdiv(T, BM), tl.num_programs(0)):
-        rows = tile * BM + tl.arange(0, BM)
-        valid = rows < T
-        coeff = tl.full((BM, 32), 0, tl.float32)
+def _coefficients(Projected, Alpha, Bias, Pre, Post, Comb, T, SPLITS: tl.constexpr, BM: tl.constexpr, t_pad):
+    rows = tl.program_id(0) * BM + tl.arange(0, BM)
+    valid = rows < T
+    # Each SIMT lane owns one token. Keep all 16 mixing entries local.
+    matrix = ()
+    for c in tl.static_range(24):
+        z = tl.full((BM,), 0, tl.float32)
         for part in range(SPLITS):
-            ptr = Projected + (part * t_pad + rows[:, None]) * 32 + channels[None, :]
-            coeff = coeff + tl.load(ptr, valid[:, None], 0)
-        logits = coeff * gain[None, :] + b[None, :]
-
-        pre = tl.gather(logits, tl.broadcast_to(axis[None, :], (BM, 4)), axis=1)
-        post = tl.gather(logits, tl.broadcast_to((4 + axis)[None, :], (BM, 4)), axis=1)
-        channels_comb = tl.arange(0, 16)
-        comb = tl.gather(logits, tl.broadcast_to((8 + channels_comb)[None, :], (BM, 16)), axis=1)
-        comb = tl.reshape(comb, (BM, 4, 4))
-        comb = tl.softmax(comb, dim=2, keep_dims=True) + eps
-        comb = tl.permute(comb, (1, 2, 0))
-        comb = comb / (tl.sum(comb, axis=0, keep_dims=True) + eps)
-        for _ in range(19):
-            comb = comb / (tl.sum(comb, axis=1, keep_dims=True) + eps)
-            comb = comb / (tl.sum(comb, axis=0, keep_dims=True) + eps)
-        comb = tl.permute(comb, (2, 0, 1))
-
-        tl.store(Pre + rows[:, None] * 4 + axis[None, :], tl.sigmoid(pre) + eps, valid[:, None])
-        tl.store(Post + rows[:, None] * 4 + axis[None, :], 2 * tl.sigmoid(post), valid[:, None])
-        tl.store(Comb + rows[:, None] * 16 + channels_comb[None, :], tl.reshape(comb, (BM, 16)), valid[:, None])
+            z += tl.load(Projected + (part * t_pad + rows) * 32 + c, valid, 0)
+        if c < 4:
+            v = z * tl.load(Alpha) + tl.load(Bias + c)
+            tl.store(Pre + rows * 4 + c, tl.sigmoid(v) + 1e-6, valid)
+        elif c < 8:
+            v = z * tl.load(Alpha + 1) + tl.load(Bias + c)
+            tl.store(Post + rows * 4 + c - 4, 2 * tl.sigmoid(v), valid)
+        else:
+            matrix += (z * tl.load(Alpha + 2) + tl.load(Bias + c),)
+    # Each helper normalizes columns and returns the transpose. Begin with
+    # row softmax and undo the final transpose directly in the output indices.
+    transposed = ()
+    for j in tl.static_range(16):
+        transposed += (matrix[(j % 4) * 4 + j // 4],)
+    comb = _normalize_transpose(transposed, True)
+    comb = _normalize_transpose(comb, False)
+    for _ in range(19):
+        comb = _normalize_transpose(comb, False)
+        comb = _normalize_transpose(comb, False)
+    for j in tl.static_range(16):
+        tl.store(Comb + rows * 16 + (j % 4) * 4 + j // 4, comb[j], valid)
 
 
 @lru_cache(maxsize=None)
@@ -129,10 +179,10 @@ def _tile_sizes(tokens, width, cube_cores, vector_cores):
     splits = triton.cdiv(width, k_per_split)
     m_l1 = min(256, triton.cdiv(tokens, m_segments * 16) * 16)
 
-    # Bound the retained input and the FP32 square accumulator by the actual M tile.
+    # Bound the live activation and square tiles. K partitions are 256-aligned.
     block_m = min(64, 1 << (m_l1.bit_length() - 1))
     block_k = min(512, 16384 // block_m, k_per_split & -k_per_split)
-    block_rows = min(64, triton.next_power_of_2(triton.cdiv(tokens, vector_cores)))
+    block_rows = min(128, triton.next_power_of_2(triton.cdiv(tokens, vector_cores)))
     return splits, k_per_split, block_m, block_k, block_rows
 
 
@@ -149,13 +199,21 @@ def _forward(x, phi, alpha, bias, norm_eps):
     cube_cores, vector_cores = _core_counts(x.device.index)
     splits, k_per_split, block_m, block_k, block_rows = _tile_sizes(tokens, width, cube_cores, vector_cores)
     m_blocks = triton.cdiv(tokens, block_m)
+    programs = min(cube_cores, m_blocks)
+    # A program owns the same rows for every K part. Round the last wave
+    # to a 16-row multiple, or a 32-row multiple for the wider final tile.
+    rounds = max(0, (m_blocks + programs - 1) // programs - 3)
+    covered = min(32, block_m) + block_m * (1 + rounds)
+    remaining = max(1, (tokens + programs - 1) // programs - covered)
+    alignment = 16 * ((remaining + 63) // 64)
+    last = ((remaining + alignment - 1) // alignment) * alignment
     t_pad = m_blocks * block_m
     projected = torch.empty((splits, t_pad, 32), device=x.device, dtype=torch.float32)
     row_blocks = triton.cdiv(tokens, block_rows)
-    _mhc_coefficients_kernel[(min(cube_cores, m_blocks),)](
-        x, phi, projected, tokens, width, splits, k_per_split, block_m, block_k, t_pad, norm_eps
+    _mhc_coefficients_kernel[(programs,)](
+        x, phi, projected, tokens, width, splits, k_per_split, block_m, block_k, t_pad, norm_eps, last
     )
-    _coefficients[(min(vector_cores, row_blocks),)](
+    _coefficients[(row_blocks,)](
         projected,
         alpha,
         bias,
@@ -166,6 +224,8 @@ def _forward(x, phi, alpha, bias, norm_eps):
         splits,
         block_rows,
         t_pad,
+        compile_mode="simt_only",
+        num_warps=4,
     )
     return pre, post, comb
 
