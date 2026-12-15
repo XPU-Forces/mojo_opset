@@ -1,0 +1,201 @@
+# 950 / A5 CI.
+# TODO(customer): the 950 self-hosted runner and container image are not published yet.
+# Fill in the matrix `runner` labels and the repository variable MOJO_950_CI_IMAGE
+# (CANN >= 9.2 with a matching torch/torch_npu) before enabling this workflow.
+name: Mojo Opset 950 CI
+
+on:
+  workflow_dispatch:
+  pull_request:
+    branches: [master]
+    types: [opened, synchronize, reopened, ready_for_review, edited]
+  push:
+    branches: [master]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: npu-950-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  accuracy:
+    name: 950 / Accuracy / ${{ matrix.backend_name }} / ${{ matrix.cards }} ${{ matrix.cards == 1 && 'card' || 'cards' }}
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # A5 backends run in the same job layout; add one row per backend when it
+          # becomes available on 950 (for example triton, torch_npu or native).
+          # TODO(customer): replace with the real 950 runner labels, mirroring the
+          # linux-aarch64-a2-mojo-fed-* convention used by the 910B workflow.
+          - {implementation: catlass, backend_name: CATLASS, runner: linux-aarch64-a5-mojo-fed-1, cards: 1, offset: 0, shards: 1}
+    container:
+      # TODO(customer): set this repository variable to the 950 image (CANN >= 9.2).
+      image: ${{ vars.MOJO_950_CI_IMAGE }}
+    defaults:
+      run:
+        shell: bash --noprofile --norc -eo pipefail {0}
+    env:
+      TORCH_TRANSFER_TO_NPU: "0"
+      TORCHINDUCTOR_COMPILE_THREADS: "1"
+      IMPLEMENTATION: ${{ matrix.implementation }}
+      # ARC synchronizes RUNNER_TEMP between the runner and job pod.
+      # Keep the venv and compiler caches in the job container instead.
+      MOJO_CI_WORK_DIR: /tmp/mojo-ci
+      MOJO_CI_CARDS: ${{ matrix.cards }}
+      MOJO_CI_SHARD_OFFSET: ${{ matrix.offset }}
+      MOJO_CI_SHARD_COUNT: ${{ matrix.shards }}
+      MOJO_CI_RUNNER: ${{ matrix.runner }}
+      # Provider defaults can rewrite github.com URLs to an unrelated mirror.
+      GIT_CONFIG_NOSYSTEM: "1"
+      OMP_NUM_THREADS: "4"
+      MKL_NUM_THREADS: "4"
+      MOJO_ASCEND_ARCH: "a5"
+    steps:
+      - name: Configure Git
+        run: |
+          # The workspace is owned by the runner host user; git inside the job container
+          # needs an explicit safe.directory entry to read it.
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          python3 - <<'PY'
+          import subprocess
+
+          result = subprocess.run(
+              ["git", "config", "--global", "--null", "--get-regexp", r"^url\..*\.insteadof$"],
+              capture_output=True, text=True,
+          )
+          if result.returncode not in (0, 1):
+              raise RuntimeError("Cannot inspect the job container's Git URL rewrites")
+          for entry in result.stdout.split("\0"):
+              if not entry:
+                  continue
+              key, value = entry.split("\n", 1)
+              if value.startswith(("https://github.com/", "http://github.com/", "git@github.com:")):
+                  subprocess.run(["git", "config", "--global", "--fixed-value", "--unset-all", key, value], check=True)
+          PY
+
+      - name: Check out code
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+          submodules: ${{ matrix.implementation == 'native' && 'recursive' || 'false' }}
+
+      - name: Install dependencies
+        timeout-minutes: 10
+        run: |
+          source /usr/local/Ascend/ascend-toolkit/set_env.sh
+          python3 -m venv --system-site-packages "$MOJO_CI_WORK_DIR/venv"
+          source "$MOJO_CI_WORK_DIR/venv/bin/activate"
+          python -m pip install --disable-pip-version-check --timeout 30 --retries 2 'pytest>=8.3.2,<9' einops pyyaml
+          python -m pip install --no-build-isolation --no-deps -e .
+
+      - name: Install CATLASS
+        if: matrix.implementation == 'catlass'
+        timeout-minutes: 20
+        run: |
+          source /usr/local/Ascend/ascend-toolkit/set_env.sh
+          source "$MOJO_CI_WORK_DIR/venv/bin/activate"
+          python -m pip install --disable-pip-version-check --timeout 30 --retries 2 'ascend-catlass==2.3.0'
+          python - <<'PY'
+          import importlib.metadata
+          import catlass.tla
+          print("ascend-catlass:", importlib.metadata.version("ascend-catlass"))
+          PY
+
+      - name: Check environment
+        timeout-minutes: 5
+        run: |
+          source /usr/local/Ascend/ascend-toolkit/set_env.sh
+          source "$MOJO_CI_WORK_DIR/venv/bin/activate"
+          mkdir -p test-results
+          npu-smi info
+          python - <<'PY' | tee test-results/environment.txt
+          import importlib.metadata
+          import os
+          import platform
+
+          import torch
+          import torch_npu
+          from mojo_opset.utils.target import detect_target
+
+          print("Python:", platform.python_version(), "CPU:", platform.machine())
+          print("Torch:", torch.__version__, "torch_npu:", torch_npu.__version__)
+          if os.environ["IMPLEMENTATION"] == "catlass":
+              import catlass.tla
+              catlass_version = importlib.metadata.version("ascend-catlass")
+              print("ascend-catlass:", catlass_version)
+              assert catlass_version == "2.3.0"
+          assert platform.machine() == "aarch64"
+          assert torch.npu.is_available()
+          assert torch.npu.device_count() >= int(os.environ["MOJO_CI_CARDS"])
+          name = torch.npu.get_device_name(0)
+          target = detect_target()
+          print("Device:", name, "Mojo target:", target.key)
+          assert name.startswith("Ascend950")
+          assert target.key.startswith("npu.a5")
+          x = torch.arange(16, device="npu", dtype=torch.float32)
+          torch.testing.assert_close((x + 1).cpu(), torch.arange(16, dtype=torch.float32) + 1)
+          PY
+
+      - name: Run accuracy and bitwise tests
+        timeout-minutes: 95
+        run: |
+          source /usr/local/Ascend/ascend-toolkit/set_env.sh
+          source "$MOJO_CI_WORK_DIR/venv/bin/activate"
+          BASE_REF_ARGS=()
+          if [ "${{ github.event_name }}" = "pull_request" ] && [ -n "${{ github.base_ref }}" ]; then
+            # A full fetch keeps merge-base intact; a depth=1 fetch would graft a shallow
+            # boundary into the complete clone and break git diff base...HEAD.
+            git fetch --no-tags origin "${{ github.base_ref }}" || true
+            BASE_REF_ARGS=(--base-ref "origin/${{ github.base_ref }}")
+          fi
+          timeout --signal=TERM --kill-after=60s 90m \
+            python .github/scripts/npu_pytest.py \
+            --target npu.a5 \
+            --implementation "$IMPLEMENTATION" --cards "$MOJO_CI_CARDS" \
+            --shard-offset "$MOJO_CI_SHARD_OFFSET" --shard-count "$MOJO_CI_SHARD_COUNT" \
+            "${BASE_REF_ARGS[@]}" \
+            2>&1 | tee test-results/pytest.log
+
+      - name: Summarize test results
+        if: always()
+        timeout-minutes: 2
+        run: |
+          python3 - <<'PY'
+          import os
+          from collections import Counter
+          from pathlib import Path
+          from xml.etree import ElementTree
+
+          reports = sorted(Path("test-results").glob("worker-*.xml"))
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as summary:
+              summary.write(f"### 950 / {os.environ['IMPLEMENTATION']}\n\n")
+              summary.write(f"Runner: {os.environ['MOJO_CI_RUNNER']}\n\n")
+              summary.write(f"Global shards: {os.environ['MOJO_CI_SHARD_OFFSET']} + {os.environ['MOJO_CI_CARDS']} / {os.environ['MOJO_CI_SHARD_COUNT']}\n\n")
+              summary.write(f"Worker reports: {len(reports)}/{os.environ['MOJO_CI_CARDS']}\n\n")
+              if reports:
+                  counts = Counter(
+                      next((state for state in ("failure", "error", "skipped") if case.find(state) is not None), "passed")
+                      for report in reports for case in ElementTree.parse(report).iter("testcase")
+                  )
+                  summary.write("| Passed | Failed | Errors | Skipped |\n| --- | --- | --- | --- |\n")
+                  summary.write(f"| {counts['passed']} | {counts['failure']} | {counts['error']} | {counts['skipped']} |\n")
+              else:
+                  summary.write("No JUnit report was produced. Check the earlier steps and test log.\n")
+          PY
+
+      - name: Upload test results
+        if: always()
+        timeout-minutes: 5
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: npu-950-${{ matrix.implementation }}-${{ matrix.runner }}-${{ github.run_attempt }}
+          path: test-results/
+          if-no-files-found: warn
+          retention-days: 14
