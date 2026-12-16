@@ -21,10 +21,11 @@ _KERNEL_CACHE: dict = {}
 def _zero_bf16_kernel(out_ptr, n_elems, BLOCK: tl.constexpr):
     pid = tl.program_id(0).to(tl.int64)
     num_progs = tl.num_programs(0).to(tl.int64)
-    per_core = tl.cdiv(n_elems, num_progs)
+    n_total = n_elems.to(tl.int64)
+    per_core = tl.cdiv(n_total, num_progs)
     per_core = ((per_core + BLOCK - 1) // BLOCK) * BLOCK
     s0 = pid * per_core
-    s1 = tl.minimum(s0 + per_core, n_elems)
+    s1 = tl.minimum(s0 + per_core, n_total)
     zeros = tl.zeros((BLOCK,), dtype=tl.bfloat16)
     offs = tl.arange(0, BLOCK).to(tl.int64)
     for off in range(s0, s1, BLOCK):
@@ -40,6 +41,7 @@ def _zero_bf16_kernel(out_ptr, n_elems, BLOCK: tl.constexpr):
         "slices_per_batch",
         "num_batches",
         "num_cache_blocks",
+        "num_prev_rows",
     ]
 )
 def _pool_kernel(
@@ -53,6 +55,7 @@ def _pool_kernel(
     slices_per_batch,
     num_batches,
     num_cache_blocks,
+    num_prev_rows,
     HEAD_DIM: tl.constexpr,
     CACHE_SIZE: tl.constexpr,
     GROUPS_TILE: tl.constexpr,
@@ -78,7 +81,7 @@ def _pool_kernel(
         prev_s = tl.zeros((HEAD_DIM,), dtype=tl.float32)
         if HAS_PREV_ROWS:
             prev_idx = tl.load(prev_row_indices_ptr + batch_idx).to(tl.int64)
-            if prev_idx >= 0:
+            if (prev_idx >= 0) & (prev_idx < num_prev_rows):
                 used_ring = False
                 prev_base = prev_idx * (2 * HEAD_DIM)
                 prev_k = tl.load(prev_rows_ptr + prev_base + d_offs)
@@ -346,6 +349,7 @@ def _compressor_from_projected_op(
     has_prev_rows = prev_rows is not None
     prev_rows_arg = prev_rows if has_prev_rows else kv
     prev_indices_arg = prev_row_indices if has_prev_rows else metadata
+    num_prev_rows = prev_rows.shape[0] if has_prev_rows else 0
 
     n_out_elems = tokens * head_dim
     zero_grid_x = min(max(num_cores, 1), triton.cdiv(n_out_elems, _ZERO_BLOCK))
@@ -354,7 +358,7 @@ def _compressor_from_projected_op(
     ck_zero = _get_compiled(
         ("zero", dev_idx, _ZERO_BLOCK, _align_sig(out)),
         _zero_bf16_kernel,
-        (out, 3),
+        (out, 1 << 31),
         {"BLOCK": _ZERO_BLOCK},
         (1,),
     )
@@ -368,7 +372,7 @@ def _compressor_from_projected_op(
             _align_sig(kv, scores, state_cache, metadata, out, prev_rows_arg, prev_indices_arg),
         ),
         _pool_kernel,
-        (kv, scores, state_cache, metadata, out, prev_rows_arg, prev_indices_arg, 3, 5, 7),
+        (kv, scores, state_cache, metadata, out, prev_rows_arg, prev_indices_arg, 3, 5, 7, 1),
         {
             "HEAD_DIM": head_dim,
             "CACHE_SIZE": _CACHE_SIZE,
@@ -420,6 +424,7 @@ def _compressor_from_projected_op(
                 slices_per_batch,
                 num_batches,
                 num_cache_blocks,
+                num_prev_rows,
             ),
             (head_dim, _CACHE_SIZE, groups_tile, has_prev_rows),
         )
@@ -435,6 +440,7 @@ def _compressor_from_projected_op(
             slices_per_batch,
             num_batches,
             num_cache_blocks,
+            num_prev_rows,
             HEAD_DIM=head_dim,
             CACHE_SIZE=_CACHE_SIZE,
             GROUPS_TILE=groups_tile,
