@@ -243,7 +243,7 @@ def _expand_pools_and_append_tail_impl(pool_ids, seq_lens, pool_size, out):
         BLOCK_COLS = 1024
     else:
         BLOCK_COLS = 2048 if (topk >= 2048 and topk % 2048 == 0) else 256
-    n_full = out_cols // BLOCK_COLS
+    n_full = topk // BLOCK_COLS  # tiles fully inside the history region
     # Fold the tail into the last full tile only when the history region is
     # exactly whole tiles; otherwise keep the grid (cdiv) and its border tile.
     tail_fold = rows < 1024 and n_full > 0 and topk % BLOCK_COLS == 0
