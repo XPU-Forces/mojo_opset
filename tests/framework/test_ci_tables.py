@@ -13,7 +13,8 @@ import yaml
 ROOT = Path(__file__).resolve().parents[2]
 HARDWARE = ("910b", "950")
 IMPLEMENTATIONS = ("triton", "torch_npu", "native", "unic")
-VALID_JOBS = {f"{hw}/{impl}" for hw in HARDWARE for impl in (*IMPLEMENTATIONS, "performance")}
+DISTRIBUTED_IMPLEMENTATIONS = ("dist", "hccl")
+VALID_JOBS = {f"{hw}/{impl}" for hw in HARDWARE for impl in (*IMPLEMENTATIONS, "distributed", "performance")}
 TEST_PREFIXES = {
     "accuracy": ("tests/functions/", "tests/modules/"),
     "performance": ("tests/performance/functions/", "tests/performance/modules/"),
@@ -207,7 +208,7 @@ def test_ci_tables_cover_all_npu_operator_bindings():
         if not arch.startswith("npu."):
             continue
         hw = "910b" if arch.startswith("npu.a2") else "950"
-        acc_job = f"{hw}/{impl}"
+        acc_job = f"{hw}/distributed" if impl in DISTRIBUTED_IMPLEMENTATIONS else f"{hw}/{impl}"
         perf_job = f"{hw}/performance"
         provider = import_module(package)
         extension = additions(package)

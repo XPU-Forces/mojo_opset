@@ -20,6 +20,7 @@ OPS = {
     "prefill_gqa_infer": "paged_attention",
     "store_paged_kv_cache": "kv_cache",
     "group_gemm": "gemm",
+    "group_gemm_wgrad": "gemm",
     "quant_gemm": "gemm",
     "quant_batch_gemm_reduce_sum": "gemm",
     "dynamic_quant": "quantization",

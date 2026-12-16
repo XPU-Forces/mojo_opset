@@ -9,6 +9,7 @@ supported shapes, dtypes and options.
 | `apply_penalties_temperature` | triton | triton |
 | `causal_conv1d` | triton | triton |
 | `causal_conv1d_update_state_infer` | triton | triton |
+| `combine_topk_swa_indices` | triton | triton |
 | `compressor_from_projected` | triton | triton |
 | `dequant` | triton | triton |
 | `dequant_swiglu_quant` | torch_npu | torch_npu |
@@ -25,16 +26,19 @@ supported shapes, dtypes and options.
 | `gelu` | triton, torch_npu | triton, torch_npu |
 | `gemm`, `mxfp8_dequant_gemm`, `mxfp4_gemm` | — | native |
 | `group_gemm` | triton, torch_npu, native | triton, torch_npu |
+| `group_gemm_wgrad` | triton, torch_npu, native | triton, torch_npu |
 | `group_rms_norm_infer` | triton, torch_npu | triton, torch_npu |
 | `hc_collapse` | triton | triton |
 | `indexed_gate_infer` | triton | triton |
 | `indexer` | triton components | triton components |
+| `indexer_k_norm_rope_store` | — | triton |
 | `join_prob_reject_sampling` | triton | triton |
 | `layer_norm_infer` | triton | triton |
 | `layer_norm_quant` | torch_npu | torch_npu |
 | `lightning_indexer` | triton | triton |
 | `mhc_post` | triton | triton |
 | `moe_dynamic_quant` | triton, torch_npu | triton, torch_npu |
+| `moe_finalize_routing` | triton | triton |
 | `multimodal_rope_infer` | triton | triton |
 | `n_gram_decode` | triton | triton |
 | `n_gram_prefill` | triton | triton |
@@ -59,6 +63,7 @@ supported shapes, dtypes and options.
 | `rope` | triton, native | triton |
 | `rope_cos_sin` | triton | triton |
 | `rope_infer` | triton, torch_npu | triton, torch_npu |
+| `rope_quant_insert` | triton | triton |
 | `rotate_activation` | torch | torch |
 | `sdpa_infer` | triton | triton |
 | `silu` | triton, torch_npu | triton, torch_npu |

@@ -160,6 +160,10 @@ def test_native_build_help_and_invalid_selection():
         ["npu_a2", "swa"],
         ["../npu_a5", "swa"],
         ["npu_a2", "../swa"],
+        ["npu_a2", "rope_fwd,../rope_bwd"],
+        ["npu_a2", "rope_fwd,,rope_bwd"],
+        ["npu_a2", "all,rope_bwd"],
+        ["npu_a2", "rope_fwd,missing"],
         ["npu_a2", "varlen_fa", "extra"],
         ["npu_a5/950pr", "swa"],
         ["npu_a5/sku_950dt", "swa"],
@@ -212,6 +216,16 @@ def test_native_build_selection_retention_and_non_npu_isolation(mocked_native_bu
         assert f"-DMOJO_NATIVE_OP={operator}" in result.stdout
         assert "-DMOJO_NATIVE_PROVIDER=npu_a2" in result.stdout
 
+    (script.parent / "src/npu_a2/second").mkdir()
+    (script.parent / "src/npu_a2/second/CMakeLists.txt").touch()
+    subset = subprocess.run(["bash", str(script), "npu_a2", "varlen_fa,second"], capture_output=True, text=True)
+    assert subset.returncode == 0 and "-DMOJO_NATIVE_OP=varlen_fa,second" in subset.stdout
+    partial_wheel = subprocess.run(
+        ["bash", str(ROOT / "build.sh"), "npu_a2", "--ops", "rope_fwd,rope_bwd", "--wheel"],
+        capture_output=True, text=True,
+    )
+    assert partial_wheel.returncode == 2 and "complete provider" in partial_wheel.stderr
+
     # Successful builds clean up temporary directories unless MOJO_NATIVE_KEEP_BUILD=1.
     run_swa = lambda: subprocess.run(["bash", str(script), "npu_a5/sku_950pr", "swa"], capture_output=True, text=True)
     res = run_swa()
@@ -258,7 +272,8 @@ def test_native_build_selection_retention_and_non_npu_isolation(mocked_native_bu
     shutil.which("cmake") is None or (shutil.which("c++") is None and shutil.which("g++") is None),
     reason="CMake and C++ compiler are required",
 )
-def test_cmake_configures_non_npu_provider(tmp_path, monkeypatch):
+@pytest.mark.parametrize("ops", ["all", "other,example,other"])
+def test_cmake_configures_non_npu_provider(tmp_path, monkeypatch, ops):
     provider = "cpu_test/sku_sample"
     native = tmp_path / "native"
     operator = native / "src" / provider / "example"
@@ -268,6 +283,11 @@ def test_cmake_configures_non_npu_provider(tmp_path, monkeypatch):
     (native / "src" / provider / "bindings.cpp").write_text("// mock binding\n")
     (operator / "host.cpp").write_text("// mock host\n")
     (operator / "CMakeLists.txt").write_text("mojo_native_operator(example)\n")
+    for name in ("other", "unrelated"):
+        directory = operator.parent / name
+        directory.mkdir()
+        (directory / "host.cpp").write_text("// mock host\n")
+        (directory / "CMakeLists.txt").write_text(f"mojo_native_operator({name})\n")
     (native / "cmake" / "cpu.cmake").write_text(
         'file(GENERATE OUTPUT "${CMAKE_BINARY_DIR}/includes.txt" '
         'CONTENT "$<TARGET_PROPERTY:_native,INCLUDE_DIRECTORIES>")\n'
@@ -282,12 +302,18 @@ def test_cmake_configures_non_npu_provider(tmp_path, monkeypatch):
             "-B",
             str(build),
             f"-DMOJO_NATIVE_PROVIDER={provider}",
+            f"-DMOJO_NATIVE_OP={ops}",
+            "-DCMAKE_EXPORT_COMPILE_COMMANDS=ON",
             f"-DPython3_EXECUTABLE={sys.executable}",
         ],
         capture_output=True,
         text=True,
     )
     assert result.returncode == 0, result.stdout + result.stderr
+    sources = [Path(item["file"]) for item in json.loads((build / "compile_commands.json").read_text())]
+    recipes = sorted(path.parent.name for path in sources if path.name == "host.cpp")
+    assert recipes == (["example", "other", "unrelated"] if ops == "all" else ["example", "other"])
+    assert json.loads((build / "_build_info.json").read_text())["operator"] == ops
     includes = (build / "includes.txt").read_text()
     assert str(native / "src" / provider) in includes
     assert "torch_npu" not in includes and "Ascend" not in includes
@@ -488,6 +514,10 @@ def test_provider_wheels_validation_and_offline_resolution(packaging_tree, tmp_p
     assert "native/build.sh" in _package(packaging_tree, provider="npu_a2", success=False).stderr
     prebuilt_libraries(packaging_tree, "npu_a2")
     receipt = json.loads((a2_dir / "_build_info.json").read_text())
+    receipt["operator"] = "rope_fwd,rope_bwd"
+    (a2_dir / "_build_info.json").write_text(json.dumps(receipt))
+    assert "native/build.sh" in _package(packaging_tree, provider="npu_a2", success=False).stderr
+    receipt["operator"] = "all"
     receipt["python_soabi"] = "incorrect"
     (a2_dir / "_build_info.json").write_text(json.dumps(receipt))
     assert "native/build.sh" in _package(packaging_tree, provider="npu_a2", success=False).stderr

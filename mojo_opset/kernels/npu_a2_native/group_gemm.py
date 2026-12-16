@@ -23,6 +23,32 @@ group_gemm_fwd = register_lazy("group_gemm")
 _wgrad = register_lazy("group_gemm_wgrad")
 
 
+def group_gemm_wgrad_fwd(
+    input,
+    grad_output,
+    group_list,
+    trans_weight=False,
+    group_list_type="counts",
+    out=None,
+    accumulate=False,
+    output_dtype=None,
+):
+    if (
+        group_list_type != "counts"
+        or out is not None
+        or accumulate
+        or (output_dtype is not None and output_dtype != input.dtype)
+    ):
+        raise NotImplementedError(
+            "npu_a2_native group_gemm_wgrad only supports group_list_type='counts', "
+            "out=None, accumulate=False, and output_dtype=input.dtype"
+        )
+    dw = _wgrad(grad_output.contiguous(), input, group_list)
+    if not trans_weight:
+        dw = dw.transpose(1, 2).contiguous()
+    return dw
+
+
 def group_gemm_bwd(dy, x, weight, counts, trans_weight, need_input, need_weight):
     dy = dy.contiguous()
     dx = group_gemm_fwd(dy, weight, counts, not trans_weight) if need_input else None

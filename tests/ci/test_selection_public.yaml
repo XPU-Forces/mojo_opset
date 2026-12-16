@@ -5,7 +5,9 @@
 
 common:
   - paths:
-      - native/cmake/npu.cmake
+      - native/CMakeLists.txt
+      - native/cmake/**
+      - native/build.sh
     jobs:
       910b/native: full
       950/native: full
@@ -18,7 +20,6 @@ common:
       - .github/scripts/npu_pytest.py
       - .github/workflows/npu-910b.yml
       - build.sh
-      - native/CMakeLists.txt
       - pyproject.toml
       - pytest.ini
       - setup.py
@@ -214,6 +215,48 @@ operators:
             - tests/performance/modules/test_convolution.py
           950/performance:
             - tests/performance/modules/test_convolution.py
+  combine_topk_swa_indices:
+    rules:
+      - paths:
+          - mojo_opset/functions/combine_topk_swa_indices.py
+          - mojo_opset/kernels/torch/combine_topk_swa_indices.py
+        jobs:
+          910b/performance:
+            - tests/performance/functions/test_combine_topk_swa_indices.py
+          910b/triton:
+            - tests/functions/test_combine_topk_swa_indices.py
+          950/performance:
+            - tests/performance/functions/test_combine_topk_swa_indices.py
+          950/triton:
+            - tests/functions/test_combine_topk_swa_indices.py
+      - paths:
+          - mojo_opset/kernels/npu_a2_triton/combine_topk_swa_indices.py
+        jobs:
+          910b/performance:
+            - tests/performance/functions/test_combine_topk_swa_indices.py
+          910b/triton:
+            - tests/functions/test_combine_topk_swa_indices.py
+      - paths:
+          - mojo_opset/kernels/npu_a5_triton/combine_topk_swa_indices.py
+        jobs:
+          950/performance:
+            - tests/performance/functions/test_combine_topk_swa_indices.py
+          950/triton:
+            - tests/functions/test_combine_topk_swa_indices.py
+      - paths:
+          - tests/functions/test_combine_topk_swa_indices.py
+        jobs:
+          910b/triton:
+            - tests/functions/test_combine_topk_swa_indices.py
+          950/triton:
+            - tests/functions/test_combine_topk_swa_indices.py
+      - paths:
+          - tests/performance/functions/test_combine_topk_swa_indices.py
+        jobs:
+          910b/performance:
+            - tests/performance/functions/test_combine_topk_swa_indices.py
+          950/performance:
+            - tests/performance/functions/test_combine_topk_swa_indices.py
   compressor_from_projected:
     rules:
       - paths:
@@ -1163,12 +1206,108 @@ operators:
             - tests/performance/modules/test_gemm.py
           950/performance:
             - tests/performance/modules/test_gemm.py
+  group_gemm_wgrad:
+    rules:
+      - paths:
+          - mojo_opset/functions/gemm.py
+          - mojo_opset/kernels/_dense_gemm.py
+          - mojo_opset/kernels/torch/gemm.py
+        jobs:
+          910b/native:
+            - tests/functions/test_gemm.py
+          910b/performance:
+            - tests/performance/modules/test_gemm.py
+          910b/torch_npu:
+            - tests/functions/test_gemm.py
+          910b/triton:
+            - tests/functions/test_gemm.py
+          950/performance:
+            - tests/performance/modules/test_gemm.py
+          950/torch_npu:
+            - tests/functions/test_gemm.py
+          950/triton:
+            - tests/functions/test_gemm.py
+      - paths:
+          - mojo_opset/kernels/_npu_triton_utils.py
+        jobs:
+          910b/performance:
+            - tests/performance/modules/test_gemm.py
+          910b/triton:
+            - tests/functions/test_gemm.py
+          950/performance:
+            - tests/performance/modules/test_gemm.py
+          950/triton:
+            - tests/functions/test_gemm.py
+      - paths:
+          - mojo_opset/kernels/npu_a2_native/_extension.py
+          - mojo_opset/kernels/npu_a2_native/group_gemm.py
+          - native/src/common/npu.h
+          - native/src/npu_a2/common/common.h
+          - native/src/npu_a2/common/data_copy_utils.h
+          - native/src/npu_a2/common/group_gemm_host.h
+          - native/src/npu_a2/common/group_gemm_training.h
+          - native/src/npu_a2/common/group_gemm_training_epilogue.h
+          - native/src/npu_a2/common/group_gemm_training_main_loop.h
+          - native/src/npu_a2/common/group_gemm_training_utils.h
+          - native/src/npu_a2/common/group_tiling.h
+          - native/src/npu_a2/common/math_utils.h
+          - native/src/npu_a2/group_gemm_bwd/**
+          - native/src/npu_a2/group_gemm_fwd/**
+        jobs:
+          910b/native:
+            - tests/functions/test_gemm.py
+          910b/performance:
+            - tests/performance/modules/test_gemm.py
+      - paths:
+          - mojo_opset/kernels/npu_a2_triton/group_gemm.py
+        jobs:
+          910b/performance:
+            - tests/performance/modules/test_gemm.py
+          910b/triton:
+            - tests/functions/test_gemm.py
+      - paths:
+          - mojo_opset/kernels/npu_a5_triton/group_gemm.py
+        jobs:
+          950/performance:
+            - tests/performance/modules/test_gemm.py
+          950/triton:
+            - tests/functions/test_gemm.py
+      - paths:
+          - mojo_opset/kernels/npu_torch_npu/gemm.py
+        jobs:
+          910b/performance:
+            - tests/performance/modules/test_gemm.py
+          910b/torch_npu:
+            - tests/functions/test_gemm.py
+          950/performance:
+            - tests/performance/modules/test_gemm.py
+          950/torch_npu:
+            - tests/functions/test_gemm.py
+      - paths:
+          - tests/functions/test_gemm.py
+        jobs:
+          910b/native:
+            - tests/functions/test_gemm.py
+          910b/torch_npu:
+            - tests/functions/test_gemm.py
+          910b/triton:
+            - tests/functions/test_gemm.py
+          950/torch_npu:
+            - tests/functions/test_gemm.py
+          950/triton:
+            - tests/functions/test_gemm.py
+      - paths:
+          - tests/performance/modules/test_gemm.py
+        jobs:
+          910b/performance:
+            - tests/performance/modules/test_gemm.py
+          950/performance:
+            - tests/performance/modules/test_gemm.py
   indexed_gate_infer:
     rules:
       - paths:
           - mojo_opset/functions/indexed_gate.py
           - mojo_opset/kernels/torch/indexed_gate.py
-          - mojo_opset/kernels/torch/__init__.py
           - tests/functions/test_indexed_gate.py
         jobs:
           910b/triton:
@@ -1180,8 +1319,6 @@ operators:
           950/performance:
             - tests/performance/functions/test_indexed_gate.py
       - paths:
-          - mojo_opset/config/npu_a2.yaml
-          - mojo_opset/kernels/npu_a2_triton/__init__.py
           - mojo_opset/kernels/npu_a2_triton/indexed_gate.py
         jobs:
           910b/triton:
@@ -1189,8 +1326,6 @@ operators:
           910b/performance:
             - tests/performance/functions/test_indexed_gate.py
       - paths:
-          - mojo_opset/config/npu_a5.yaml
-          - mojo_opset/kernels/npu_a5_triton/__init__.py
           - mojo_opset/kernels/npu_a5_triton/indexed_gate.py
         jobs:
           950/triton:
@@ -1359,6 +1494,33 @@ operators:
             - tests/performance/functions/test_hc_collapse.py
           950/performance:
             - tests/performance/functions/test_hc_collapse.py
+  indexer_k_norm_rope_store:
+    rules:
+      - paths:
+          - mojo_opset/functions/indexer_k_norm_rope_store.py
+          - mojo_opset/kernels/torch/indexer_k_norm_rope_store.py
+        jobs:
+          950/performance:
+            - tests/performance/functions/test_indexer_k_norm_rope_store.py
+          950/triton:
+            - tests/functions/test_indexer_k_norm_rope_store.py
+      - paths:
+          - mojo_opset/kernels/npu_a5_triton/indexer_k_norm_rope_store.py
+        jobs:
+          950/performance:
+            - tests/performance/functions/test_indexer_k_norm_rope_store.py
+          950/triton:
+            - tests/functions/test_indexer_k_norm_rope_store.py
+      - paths:
+          - tests/functions/test_indexer_k_norm_rope_store.py
+        jobs:
+          950/triton:
+            - tests/functions/test_indexer_k_norm_rope_store.py
+      - paths:
+          - tests/performance/functions/test_indexer_k_norm_rope_store.py
+        jobs:
+          950/performance:
+            - tests/performance/functions/test_indexer_k_norm_rope_store.py
   join_prob_reject_sampling:
     rules:
       - paths:
@@ -1800,6 +1962,49 @@ operators:
             - tests/performance/functions/test_quantization.py
           950/performance:
             - tests/performance/functions/test_quantization.py
+  moe_finalize_routing:
+    rules:
+      - paths:
+          - mojo_opset/functions/moe_finalize_routing.py
+          - mojo_opset/kernels/_npu_triton_utils.py
+          - mojo_opset/kernels/torch/moe_finalize_routing.py
+        jobs:
+          910b/performance:
+            - tests/performance/functions/test_moe_finalize_routing.py
+          910b/triton:
+            - tests/functions/test_moe_finalize_routing.py
+          950/performance:
+            - tests/performance/functions/test_moe_finalize_routing.py
+          950/triton:
+            - tests/functions/test_moe_finalize_routing.py
+      - paths:
+          - mojo_opset/kernels/npu_a2_triton/moe_finalize_routing.py
+        jobs:
+          910b/performance:
+            - tests/performance/functions/test_moe_finalize_routing.py
+          910b/triton:
+            - tests/functions/test_moe_finalize_routing.py
+      - paths:
+          - mojo_opset/kernels/npu_a5_triton/moe_finalize_routing.py
+        jobs:
+          950/performance:
+            - tests/performance/functions/test_moe_finalize_routing.py
+          950/triton:
+            - tests/functions/test_moe_finalize_routing.py
+      - paths:
+          - tests/functions/test_moe_finalize_routing.py
+        jobs:
+          910b/triton:
+            - tests/functions/test_moe_finalize_routing.py
+          950/triton:
+            - tests/functions/test_moe_finalize_routing.py
+      - paths:
+          - tests/performance/functions/test_moe_finalize_routing.py
+        jobs:
+          910b/performance:
+            - tests/performance/functions/test_moe_finalize_routing.py
+          950/performance:
+            - tests/performance/functions/test_moe_finalize_routing.py
   multimodal_rope_infer:
     rules:
       - paths:
@@ -3209,7 +3414,6 @@ operators:
       - paths:
           - mojo_opset/functions/rms_norm_indexed_scale_shift.py
           - mojo_opset/kernels/_npu_triton_utils.py
-          - mojo_opset/kernels/torch/__init__.py
           - mojo_opset/kernels/torch/rms_norm_indexed_scale_shift.py
           - tests/functions/test_rms_norm_indexed_scale_shift.py
         jobs:
@@ -3222,8 +3426,6 @@ operators:
           950/performance:
             - tests/performance/functions/test_rms_norm_indexed_scale_shift.py
       - paths:
-          - mojo_opset/config/npu_a2.yaml
-          - mojo_opset/kernels/npu_a2_triton/__init__.py
           - mojo_opset/kernels/npu_a2_triton/rms_norm_indexed_scale_shift.py
         jobs:
           910b/triton:
@@ -3231,8 +3433,6 @@ operators:
           910b/performance:
             - tests/performance/functions/test_rms_norm_indexed_scale_shift.py
       - paths:
-          - mojo_opset/config/npu_a5.yaml
-          - mojo_opset/kernels/npu_a5_triton/__init__.py
           - mojo_opset/kernels/npu_a5_triton/rms_norm_indexed_scale_shift.py
         jobs:
           950/triton:
@@ -3710,6 +3910,48 @@ operators:
             - tests/modules/test_position_embedding_infer.py
           950/triton:
             - tests/modules/test_position_embedding_infer.py
+  rope_quant_insert:
+    rules:
+      - paths:
+          - mojo_opset/functions/rope_quant_insert.py
+          - mojo_opset/kernels/torch/rope_quant_insert.py
+        jobs:
+          910b/performance:
+            - tests/performance/functions/test_rope_quant_insert.py
+          910b/triton:
+            - tests/functions/test_rope_quant_insert.py
+          950/performance:
+            - tests/performance/functions/test_rope_quant_insert.py
+          950/triton:
+            - tests/functions/test_rope_quant_insert.py
+      - paths:
+          - mojo_opset/kernels/npu_a2_triton/rope_quant_insert.py
+        jobs:
+          910b/performance:
+            - tests/performance/functions/test_rope_quant_insert.py
+          910b/triton:
+            - tests/functions/test_rope_quant_insert.py
+      - paths:
+          - mojo_opset/kernels/npu_a5_triton/rope_quant_insert.py
+        jobs:
+          950/performance:
+            - tests/performance/functions/test_rope_quant_insert.py
+          950/triton:
+            - tests/functions/test_rope_quant_insert.py
+      - paths:
+          - tests/functions/test_rope_quant_insert.py
+        jobs:
+          910b/triton:
+            - tests/functions/test_rope_quant_insert.py
+          950/triton:
+            - tests/functions/test_rope_quant_insert.py
+      - paths:
+          - tests/performance/functions/test_rope_quant_insert.py
+        jobs:
+          910b/performance:
+            - tests/performance/functions/test_rope_quant_insert.py
+          950/performance:
+            - tests/performance/functions/test_rope_quant_insert.py
   sdpa_infer:
     rules:
       - paths:

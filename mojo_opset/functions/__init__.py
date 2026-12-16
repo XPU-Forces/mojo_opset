@@ -8,6 +8,7 @@ from .attention import native_swa_infer
 from .attention import swa
 from .attention import swa_infer
 from .attention import varlen_fa_infer
+from .combine_topk_swa_indices import combine_topk_swa_indices
 from .compressor import compressor_from_projected
 from .convolution import causal_conv1d
 from .convolution import causal_conv1d_update_state_infer
@@ -25,6 +26,7 @@ from .fused_quantization import rms_norm_quant
 from .gelu import gelu
 from .gemm import gemm
 from .gemm import group_gemm
+from .gemm import group_gemm_wgrad
 from .gemm import mxfp4_gemm
 from .gemm import mxfp8_dequant_gemm
 from .gemm import quant_batch_gemm_reduce_sum
@@ -33,8 +35,10 @@ from .hc_collapse import hc_collapse
 from .indexed_gate import indexed_gate_infer
 from .indexer import indexer
 from .indexer import lightning_indexer
+from .indexer_k_norm_rope_store import indexer_k_norm_rope_store
 from .kv_cache import store_paged_kv_cache
 from .mhc_post import mhc_post
+from .moe_finalize_routing import moe_finalize_routing
 from .multimodal_rope_infer import multimodal_rope_infer
 from .normalization import group_rms_norm_infer
 from .normalization import layer_norm_infer
@@ -60,6 +64,7 @@ from .rms_norm_indexed_scale_shift import rms_norm_indexed_scale_shift
 from .rope import rope
 from .rope_cos_sin import rope_cos_sin
 from .rope_cos_sin import vision_rope_cos_sin_2d
+from .rope_quant_insert import rope_quant_insert
 from .rotate_activation import rotate_activation
 from .sampling import apply_penalties_temperature
 from .sampling import join_prob_reject_sampling
@@ -83,6 +88,7 @@ __all__ = [
     "apply_penalties_temperature",
     "causal_conv1d",
     "causal_conv1d_update_state_infer",
+    "combine_topk_swa_indices",
     "compressor_from_projected",
     "dequant",
     "dequant_swiglu_quant",
@@ -98,16 +104,19 @@ __all__ = [
     "flex_attention_v2_fwd",
     "gelu",
     "group_gemm",
+    "group_gemm_wgrad",
     "group_rms_norm_infer",
     "hc_collapse",
     "indexed_gate_infer",
     "indexer",
+    "indexer_k_norm_rope_store",
     "join_prob_reject_sampling",
     "layer_norm_infer",
     "layer_norm_quant",
     "lightning_indexer",
     "mhc_post",
     "moe_dynamic_quant",
+    "moe_finalize_routing",
     "multimodal_rope_infer",
     "n_gram_decode",
     "n_gram_prefill",
@@ -132,6 +141,7 @@ __all__ = [
     "rope",
     "rope_cos_sin",
     "rope_infer",
+    "rope_quant_insert",
     "rotate_activation",
     "sdpa_infer",
     "silu",

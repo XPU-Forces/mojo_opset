@@ -12,6 +12,7 @@ OPS = {
     "residual_add_rms_norm_quant": "fused_quantization",
     "residual_add_layer_norm_quant": "fused_quantization",
     "moe_dynamic_quant": "fused_quantization",
+    "moe_finalize_routing": "moe_finalize_routing",
     "dequant_swiglu_quant": "fused_quantization",
     "rotate_activation": "rotate_activation",
     "flex_attention": "flex_attention",
@@ -28,6 +29,7 @@ OPS = {
     "indexed_gate_infer": "indexed_gate",
     "lightning_indexer": "indexer",
     "mhc_post": "mhc_post",
+    "indexer_k_norm_rope_store": "indexer_k_norm_rope_store",
     "store_lowrank": "store_lowrank",
     "rope_infer": "position_embedding",
     "vision_rope_2d_infer": "position_embedding",
@@ -45,6 +47,7 @@ OPS = {
     "join_prob_reject_sampling": "sampling",
     "apply_penalties_temperature": "sampling",
     "group_gemm": "gemm",
+    "group_gemm_wgrad": "gemm",
     "quant_gemm": "gemm",
     "hc_collapse": "hc_collapse",
     "static_quant": "quantization",
@@ -53,6 +56,7 @@ OPS = {
     "fill_short_context_topk": "fill_short_context_topk",
     "varlen_fa_infer": "varlen_fa",
     "causal_conv1d_update_state_infer": "convolution",
+    "combine_topk_swa_indices": "combine_topk_swa_indices",
     "layer_norm_infer": "normalization",
     "rms_norm_infer": "normalization",
     "rms_norm_indexed_scale_shift": "rms_norm_indexed_scale_shift",
@@ -72,6 +76,7 @@ OPS = {
     "swa_infer": "attention",
     "native_swa_infer": "attention",
     "rope": "rope",
+    "rope_quant_insert": "rope_quant_insert",
 }
 
 

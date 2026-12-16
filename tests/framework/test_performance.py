@@ -2,6 +2,7 @@
 
 import ast
 import copy
+import gc
 import json
 import subprocess
 import sys
@@ -161,6 +162,7 @@ raise SystemExit(status)
 
 
 def test_benchmark_declaration_and_unregistered_provider_checks(monkeypatch):
+    from mojo_opset import config
     from tests.performance.conftest import benchmark
 
     for declared in ([], [pytest.mark.api("functions.gelu").mark]):
@@ -178,6 +180,24 @@ def test_benchmark_declaration_and_unregistered_provider_checks(monkeypatch):
     )
     with pytest.raises(pytest.skip.Exception, match="no provider"):
         benchmark.__wrapped__(skip_req, (None, "cpu", "npu.a5.950pr", "native"), monkeypatch)
+
+    a5_native_mark = pytest.mark.api(
+        "functions.expert_mlp",
+        ops=["group_gemm"],
+        targets=["npu.a5"],
+        required_implementation="native",
+    ).mark
+    constrained_req = SimpleNamespace(
+        node=SimpleNamespace(nodeid="bf16_moe", iter_markers=lambda _: iter([a5_native_mark])),
+        config=SimpleNamespace(_mojo_perf_report={"cases": []}),
+    )
+    with pytest.raises(pytest.skip.Exception, match="requires target"):
+        benchmark.__wrapped__(constrained_req, (None, "cpu", "npu.a2.910b2", None), monkeypatch)
+    with pytest.raises(pytest.skip.Exception, match="requires implementation='native'"):
+        benchmark.__wrapped__(constrained_req, (None, "cpu", "npu.a5.950pr", "triton"), monkeypatch)
+    benchmark.__wrapped__(constrained_req, (None, "cpu", "npu.a5.950pr", None), monkeypatch)
+    assert config.get_config()["npu.a5"]["group_gemm"] == "native"
+    benchmark.__wrapped__(constrained_req, (None, "cpu", "npu.a2.910b2", "torch"), monkeypatch)
 
 
 def test_trace_span_precision_and_selector_matching():
@@ -832,6 +852,39 @@ def test_memory_measurement_and_report_comparison(tmp_path):
     assert calls == ["sync", ("reset", "fake:1"), "run", "sync", "free", "run", "sync", "free"]
     assert measured == _memory_report()["cases"][0]["memory"]
 
+    allocated_bytes = [100]
+
+    class CyclicTensor:
+        def __init__(self, size):
+            self.size = size
+            self.peer = None
+            allocated_bytes[0] += size
+
+        def __del__(self):
+            allocated_bytes[0] -= self.size
+
+    def leak_cycle():
+        left, right = CyclicTensor(64), CyclicTensor(64)
+        left.peer = right
+        right.peer = left
+
+    was_gc_enabled = gc.isenabled()
+    gc.disable()
+    try:
+        leak_cycle()
+        assert allocated_bytes[0] == 228
+        cyclic_runtime = SimpleNamespace(
+            synchronize=lambda: None,
+            memory_allocated=lambda device: allocated_bytes[0],
+            max_memory_allocated=lambda device: allocated_bytes[0] + 50,
+            reset_peak_memory_stats=lambda device: None,
+        )
+        cleaned = measure_memory(lambda: None, SimpleNamespace(runtime=cyclic_runtime), "fake:0")
+    finally:
+        if was_gc_enabled:
+            gc.enable()
+    assert cleaned == _memory_report()["cases"][0]["memory"]
+
     with pytest.raises(RuntimeError, match="memory_allocated"):
         measure_memory(lambda: None, SimpleNamespace(runtime=SimpleNamespace()), "fake")
 
@@ -871,6 +924,7 @@ def test_pytest_options_session_hooks_and_tensor_release(tmp_path):
     from tests.conftest import pytest_addoption
     from tests.performance.conftest import pytest_configure
     from tests.performance.conftest import pytest_runtest_makereport
+    from tests.performance.conftest import pytest_runtest_teardown
     from tests.performance.conftest import pytest_sessionfinish
 
     option_defs = {}
@@ -932,3 +986,40 @@ def test_pytest_options_session_hooks_and_tensor_release(tmp_path):
         hook.send(SimpleNamespace(get_result=lambda: SimpleNamespace(failed=True, skipped=False)))
     assert all(ref() is None for ref in references)
     assert str(failure.value) == message and failure.value.__traceback__ is not None
+
+    class CyclicNode:
+        pass
+
+    was_gc_enabled = gc.isenabled()
+    gc.disable()
+    try:
+        def make_cycle():
+            left, right = CyclicNode(), CyclicNode()
+            left.peer, right.peer = right, left
+            return weakref.ref(left)
+
+        cycle_ref = make_cycle()
+        assert cycle_ref() is not None
+        teardown = pytest_runtest_teardown(item)
+        next(teardown)
+        with pytest.raises(StopIteration):
+            teardown.send(None)
+        assert cycle_ref() is None
+    finally:
+        if was_gc_enabled:
+            gc.enable()
+
+    import os
+    import pwd
+    import tests.conftest as root_conftest
+
+    entry = pwd.getpwuid(os.getuid())
+    assert entry.pw_uid == os.getuid()
+    missing_uid = 2_147_483_646
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setenv("USER", "mojo-opset")
+        fallback = root_conftest._safe_getpwuid(missing_uid)
+        assert (fallback.pw_name, fallback.pw_uid, fallback.pw_dir) == ("mojo-opset", missing_uid, "/tmp")
+        mp.delenv("USER", raising=False)
+        mp.delenv("LOGNAME", raising=False)
+        assert root_conftest._safe_getpwuid(missing_uid).pw_name == f"uid_{missing_uid}"
