@@ -17,6 +17,7 @@ import torch
 
 from mojo_opset import Target
 from mojo_opset import config
+from mojo_opset.config import _config as config_state
 from mojo_opset.utils import target as target_utils
 from mojo_opset.utils._exports import additions
 from tests._fixtures import check_implementation
@@ -129,11 +130,46 @@ def perf_environment(pytestconfig, request):
 @pytest.fixture
 def benchmark(request, perf_environment, monkeypatch):
     adapter, device, target, implementation = perf_environment
-    for marker in request.node.iter_markers("api"):
+    parsed_target = Target.parse(target)
+    markers = list(request.node.iter_markers("api"))
+    target_sets = [
+        {Target.parse(t).key for t in marker.kwargs["targets"]}
+        for marker in markers
+        if marker.kwargs.get("targets") is not None
+    ]
+    if target_sets and implementation != "torch":
+        allowed = set.intersection(*target_sets)
+        if not any(parsed_target.key == p or parsed_target.key.startswith(p + ".") for p in allowed):
+            pytest.skip(f"{request.node.nodeid} requires target in {sorted(allowed)} (current: {parsed_target.key})")
+    req_impls = {
+        marker.kwargs["required_implementation"]
+        for marker in markers
+        if marker.kwargs.get("required_implementation") is not None
+    }
+    if len(req_impls) > 1:
+        raise ValueError(f"{request.node.nodeid}: conflicting required_implementation markers: {sorted(req_impls)}")
+    required_impl = next(iter(req_impls), None)
+    if required_impl is not None and implementation is not None and implementation not in ("torch", required_impl):
+        pytest.skip(
+            f"{request.node.nodeid} requires implementation={required_impl!r} (current: {implementation!r})"
+        )
+    effective_impl = implementation or required_impl
+    if implementation is None and required_impl is not None:
+        declared_ops = {
+            name
+            for marker in markers
+            for name in marker.kwargs.get("ops", (api.removeprefix("functions.") for api in marker.args))
+        }
+        overridden = config.get_config()
+        overridden.setdefault(parsed_target.arch_key, {}).update(dict.fromkeys(declared_ops, required_impl))
+        if parsed_target.key in overridden:
+            overridden[parsed_target.key].update(dict.fromkeys(declared_ops, required_impl))
+        monkeypatch.setattr(config_state, "_CONFIG", overridden)
+    for marker in markers:
         op_ids = set(marker.kwargs.get("ops", (api.removeprefix("functions.") for api in marker.args)))
-        check_implementation(op_ids, implementation, target)
+        check_implementation(op_ids, effective_impl, target)
     private = additions("tests")
-    monkeypatch.setattr(target_utils, "_AUTO_TARGET", Target.parse(target))
+    monkeypatch.setattr(target_utils, "_AUTO_TARGET", parsed_target)
     torch.manual_seed(42)
     report = request.config._mojo_perf_report
 
@@ -149,7 +185,7 @@ def benchmark(request, perf_environment, monkeypatch):
             raise ValueError(f"{request.node.nodeid}: benchmark op {op!r} is missing from its api mark")
         if any(row["id"] == request.node.nodeid for row in report["cases"]):
             raise ValueError("Call benchmark once per test; parametrize separate workloads")
-        selections = check_implementation(dependencies, implementation, target)
+        selections = check_implementation(dependencies, effective_impl, target)
         if private is not None:
             private.check_case(request, selections)
         # Composites have independently dispatched dependencies, not a provider

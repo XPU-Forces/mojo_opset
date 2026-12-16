@@ -161,6 +161,7 @@ raise SystemExit(status)
 
 
 def test_benchmark_declaration_and_unregistered_provider_checks(monkeypatch):
+    from mojo_opset import config
     from tests.performance.conftest import benchmark
 
     for declared in ([], [pytest.mark.api("functions.gelu").mark]):
@@ -178,6 +179,24 @@ def test_benchmark_declaration_and_unregistered_provider_checks(monkeypatch):
     )
     with pytest.raises(pytest.skip.Exception, match="no provider"):
         benchmark.__wrapped__(skip_req, (None, "cpu", "npu.a5.950pr", "native"), monkeypatch)
+
+    a5_native_mark = pytest.mark.api(
+        "functions.expert_mlp",
+        ops=["group_gemm"],
+        targets=["npu.a5"],
+        required_implementation="native",
+    ).mark
+    constrained_req = SimpleNamespace(
+        node=SimpleNamespace(nodeid="bf16_moe", iter_markers=lambda _: iter([a5_native_mark])),
+        config=SimpleNamespace(_mojo_perf_report={"cases": []}),
+    )
+    with pytest.raises(pytest.skip.Exception, match="requires target"):
+        benchmark.__wrapped__(constrained_req, (None, "cpu", "npu.a2.910b2", None), monkeypatch)
+    with pytest.raises(pytest.skip.Exception, match="requires implementation='native'"):
+        benchmark.__wrapped__(constrained_req, (None, "cpu", "npu.a5.950pr", "triton"), monkeypatch)
+    benchmark.__wrapped__(constrained_req, (None, "cpu", "npu.a5.950pr", None), monkeypatch)
+    assert config.get_config()["npu.a5"]["group_gemm"] == "native"
+    benchmark.__wrapped__(constrained_req, (None, "cpu", "npu.a2.910b2", "torch"), monkeypatch)
 
 
 def test_trace_span_precision_and_selector_matching():
