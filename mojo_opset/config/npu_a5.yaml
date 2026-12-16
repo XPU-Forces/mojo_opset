@@ -28,6 +28,8 @@ npu.a5:
   layer_norm_quant: torch_npu
   lightning_indexer: triton
   mhc_post: triton
+  matmul: catlass
+  mm: catlass
   moe_dynamic_quant: triton
   moe_finalize_routing: triton
   multimodal_rope_infer: triton
@@ -43,6 +45,7 @@ npu.a5:
   # Retained selection: original NPU tests skipped this path; the wrapper raises NotImplementedError.
   quant_batch_gemm_reduce_sum: torch_npu
   quant_gemm: triton
+  reduce_mean: catlass
   reject_sampling: triton
   residual_add_layer_norm_infer: triton
   residual_add_layer_norm_quant: torch_npu

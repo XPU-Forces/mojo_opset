@@ -36,6 +36,8 @@ supported shapes, dtypes and options.
 | `layer_norm_quant` | torch_npu | torch_npu |
 | `lightning_indexer` | triton | triton |
 | `mhc_post` | triton | triton |
+| `matmul` | — | catlass |
+| `mm` | — | catlass |
 | `moe_dynamic_quant` | triton, torch_npu | triton, torch_npu |
 | `moe_finalize_routing` | triton | triton |
 | `multimodal_rope_infer` | triton | triton |
@@ -50,6 +52,7 @@ supported shapes, dtypes and options.
 | `prefill_gqa_infer` | torch_npu | torch_npu |
 | `quant_batch_gemm_reduce_sum` | — | — |
 | `quant_gemm` | triton, torch_npu | triton, torch_npu |
+| `reduce_mean` | — | catlass |
 | `reject_sampling` | triton | triton |
 | `residual_add_layer_norm_infer` | triton | triton |
 | `residual_add_layer_norm_quant` | torch_npu | torch_npu |
