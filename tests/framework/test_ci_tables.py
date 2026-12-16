@@ -12,7 +12,7 @@ import yaml
 
 ROOT = Path(__file__).resolve().parents[2]
 HARDWARE = ("910b", "950")
-IMPLEMENTATIONS = ("triton", "torch_npu", "native", "unic")
+IMPLEMENTATIONS = ("triton", "torch_npu", "native", "unic", "catlass")
 DISTRIBUTED_IMPLEMENTATIONS = ("dist", "hccl")
 VALID_JOBS = {f"{hw}/{impl}" for hw in HARDWARE for impl in (*IMPLEMENTATIONS, "distributed", "performance")}
 TEST_PREFIXES = {
