@@ -262,12 +262,16 @@ for NPU providers when `ASCEND_HOME_PATH` is unset.
 python -m pip install -e .
 bash build.sh npu_a5/sku_950pr
 
-# For a selected operator instead of the complete provider:
+# Build selected operators and install the editable lib
+bash build.sh npu_a2 --ops rope_fwd,rope_bwd
+
 bash native/build.sh npu_a5/sku_950pr swa        # selected operator
 
 pytest -q tests/functions/test_attention.py --check accuracy -k native_swa_infer \
   --mojo-target npu.a5.950pr --mojo-implementation native
 ```
+
+Cover all required native directories in the existing selection table **paths**, including backward and cross-operator dependencies. **--ops** accepts comma-separated directory names. Each build replaces the extension for that provider. Wheel builds require a complete provider and reject **--ops**.
 
 Root `build.sh <provider>` compiles one provider and installs its lib package
 in editable mode. This makes its artifacts importable alongside an editable

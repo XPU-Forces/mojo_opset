@@ -5,7 +5,9 @@
 
 common:
   - paths:
-      - native/cmake/npu.cmake
+      - native/CMakeLists.txt
+      - native/cmake/**
+      - native/build.sh
     jobs:
       910b/native: full
       950/native: full
@@ -18,7 +20,6 @@ common:
       - .github/scripts/npu_pytest.py
       - .github/workflows/npu-910b.yml
       - build.sh
-      - native/CMakeLists.txt
       - pyproject.toml
       - pytest.ini
       - setup.py

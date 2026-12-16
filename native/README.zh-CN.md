@@ -131,12 +131,16 @@ example_fwd = register_lazy("example")
 python -m pip install -e .
 bash build.sh npu_a5/sku_950pr
 
-# 仅编译选定的单个算子而非完整 provider：
+# 编译指定算子并以 editable 模式安装
+bash build.sh npu_a2 --ops rope_fwd,rope_bwd
+
 bash native/build.sh npu_a5/sku_950pr swa        # selected operator
 
 pytest -q tests/functions/test_attention.py --check accuracy -k native_swa_infer \
   --mojo-target npu.a5.950pr --mojo-implementation native
 ```
+
+在选例表原有的 **paths** 中覆盖当前算子用到的所有 native 目录，包括反向和跨算子依赖。**--ops** 接受逗号分隔的目录名，每次编译会替换该 provider 的扩展。生成 wheel 时必须完整构建，不能指定 **--ops**。
 
 根目录的 **build.sh &lt;provider&gt;** 会编译单个 provider 并以 editable 模式安装其二进制库包，使编译产物可与 editable 安装的主包配合导入（包括在代码仓目录之外导入），同时保持 **dist/** 目录不变。修改 C/C++ 代码后需重新编译并启动新的 Python 进程；修改 Python/Triton 代码则无需重新编译。
 

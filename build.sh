@@ -3,14 +3,22 @@
 set -euo pipefail
 
 usage() {
-    printf 'Usage: bash build.sh <provider> [--wheel]\n       bash build.sh --wheel\nWithout --wheel, compile and install one editable lib package.\nWith --wheel, build only the selected lib wheel, or the Python main wheel if no provider is given.\nNative builds require a configured Python/vendor toolchain and source dependencies.\n'
+    printf 'Usage: bash build.sh <provider> [--ops op1,op2 | --wheel]\n       bash build.sh --wheel\nWithout --wheel, compile and install one editable lib package.\nWith --wheel, build only the selected lib wheel, or the Python main wheel if no provider is given.\nNative builds require a configured Python/vendor toolchain and source dependencies.\n'
 }
 build_wheel=0
 provider=""
-for arg in "$@"; do
+ops=""
+while (($#)); do
+    arg="$1"
+    shift
     case "$arg" in
         --help|-h) usage; exit 0 ;;
         --wheel) build_wheel=1 ;;
+        --ops)
+            if [[ -n "$ops" || -z "${1:-}" || "$1" == -* ]]; then usage >&2; exit 2; fi
+            ops="$1"
+            shift
+            ;;
         *)
             if [[ -n "$provider" || "$arg" == -* ]]; then usage >&2; exit 2; fi
             provider="$arg"
@@ -18,6 +26,10 @@ for arg in "$@"; do
     esac
 done
 if [[ -z "$provider" ]] && ((!build_wheel)); then usage >&2; exit 2; fi
+if ((build_wheel)) && [[ -n "$ops" ]]; then
+    printf 'Release wheels require a complete provider. Omit --ops.\n' >&2
+    exit 2
+fi
 cd "$(dirname "$0")"
 
 # The publishing service uploads every artifact in dist/. Do not mix releases.
@@ -38,7 +50,7 @@ from _packaging import native_provider
 
 native_provider(Path.cwd())
 PY
-    bash native/build.sh "$provider"
+    bash native/build.sh "$provider" ${ops:+"$ops"}
     if ((build_wheel)); then
         python -m pip wheel ./native --no-build-isolation --no-deps -w dist
     else
