@@ -66,16 +66,22 @@ OPS = {
     "causal_conv1d": "convolution",
     "flash_attention": "attention",
     "flash_attention_infer": "attention",
+    "flash_attention_score": "flash_attention_score",
+    "flash_attention_score_grad": "flash_attention_score_grad",
     "silu": "silu",
     "gelu": "gelu",
     "swiglu": "swiglu",
     "situ_and_mul": "situ_and_mul",
     "rms_norm": "rms_norm",
+    "log_softmax": "log_softmax",
     "swa": "attention",
     "swa_infer": "attention",
     "native_swa_infer": "attention",
     "rope": "rope",
     "rope_quant_insert": "rope_quant_insert",
+    "matmul": "matmul",
+    "mm": "mm",
+    "reduce_mean": "reduce_mean",
 }
 
 

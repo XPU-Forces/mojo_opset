@@ -780,6 +780,54 @@ operators:
             - tests/performance/functions/test_attention.py
           950/performance:
             - tests/performance/functions/test_attention.py
+  flash_attention_score:
+    rules:
+      - paths:
+          - mojo_opset/functions/flash_attention_score.py
+          - mojo_opset/kernels/npu_a5_catlass/_fa_fwd_host.py
+          - mojo_opset/kernels/npu_a5_catlass/_fa_fwd_kernels.py
+          - mojo_opset/kernels/npu_a5_catlass/flash_attention_score.py
+          - mojo_opset/kernels/torch/flash_attention_score.py
+        jobs:
+          950/catlass:
+            - tests/functions/test_flash_attention_score.py
+          950/performance:
+            - tests/performance/functions/test_flash_attention_score.py
+      - paths:
+          - tests/functions/test_flash_attention_score.py
+        jobs:
+          950/catlass:
+            - tests/functions/test_flash_attention_score.py
+      - paths:
+          - tests/performance/functions/test_flash_attention_score.py
+        jobs:
+          950/performance:
+            - tests/performance/functions/test_flash_attention_score.py
+  flash_attention_score_grad:
+    rules:
+      - paths:
+          - mojo_opset/functions/flash_attention_score_grad.py
+          - mojo_opset/functions/flash_attention_score.py
+          - mojo_opset/kernels/npu_a5_catlass/_fa_bwd_host.py
+          - mojo_opset/kernels/npu_a5_catlass/_fa_bwd_kernels.py
+          - mojo_opset/kernels/npu_a5_catlass/flash_attention_score_grad.py
+          - mojo_opset/kernels/torch/flash_attention_score_grad.py
+        jobs:
+          950/catlass:
+            - tests/functions/test_flash_attention_score_grad.py
+            - tests/functions/test_flash_attention_score.py
+          950/performance:
+            - tests/performance/functions/test_flash_attention_score.py
+      - paths:
+          - tests/functions/test_flash_attention_score_grad.py
+        jobs:
+          950/catlass:
+            - tests/functions/test_flash_attention_score_grad.py
+      - paths:
+          - tests/performance/functions/test_flash_attention_score.py
+        jobs:
+          950/performance:
+            - tests/performance/functions/test_flash_attention_score.py
   flex_attention:
     rules:
       - paths:
@@ -1826,6 +1874,81 @@ operators:
             - tests/performance/functions/test_mhc_post.py
           950/performance:
             - tests/performance/functions/test_mhc_post.py
+  log_softmax:
+    rules:
+      - paths:
+          - mojo_opset/functions/log_softmax.py
+          - mojo_opset/kernels/torch/log_softmax.py
+        jobs:
+          950/catlass:
+            - tests/functions/test_log_softmax.py
+          950/performance:
+            - tests/performance/functions/test_log_softmax.py
+      - paths:
+          - mojo_opset/kernels/npu_a5_catlass/_log_softmax_kernels.py
+          - mojo_opset/kernels/npu_a5_catlass/_log_softmax_tiling.py
+          - mojo_opset/kernels/npu_a5_catlass/log_softmax.py
+        jobs:
+          950/catlass:
+            - tests/functions/test_log_softmax.py
+          950/performance:
+            - tests/performance/functions/test_log_softmax.py
+      - paths:
+          - tests/functions/test_log_softmax.py
+        jobs:
+          950/catlass:
+            - tests/functions/test_log_softmax.py
+      - paths:
+          - tests/performance/functions/test_log_softmax.py
+        jobs:
+          950/performance:
+            - tests/performance/functions/test_log_softmax.py
+  matmul:
+    rules:
+      - paths:
+          - mojo_opset/functions/matmul.py
+          - mojo_opset/kernels/npu_a5_catlass/matmul.py
+          - mojo_opset/kernels/torch/matmul.py
+        jobs:
+          950/catlass:
+            - tests/functions/test_matmul.py
+          950/performance:
+            - tests/performance/functions/test_matmul.py
+      - paths:
+          - tests/functions/test_matmul.py
+        jobs:
+          950/catlass:
+            - tests/functions/test_matmul.py
+      - paths:
+          - tests/performance/functions/test_matmul.py
+        jobs:
+          950/performance:
+            - tests/performance/functions/test_matmul.py
+  mm:
+    rules:
+      - paths:
+          - mojo_opset/functions/mm.py
+          - mojo_opset/kernels/npu_a5_catlass/_host.py
+          - mojo_opset/kernels/npu_a5_catlass/_kernels.py
+          - mojo_opset/kernels/npu_a5_catlass/_tiling.py
+          - mojo_opset/kernels/npu_a5_catlass/_toolchain.py
+          - mojo_opset/kernels/npu_a5_catlass/mm.py
+          - mojo_opset/kernels/torch/mm.py
+        jobs:
+          950/catlass:
+            - tests/functions/test_mm.py
+          950/performance:
+            - tests/performance/functions/test_mm.py
+      - paths:
+          - tests/functions/test_mm.py
+        jobs:
+          950/catlass:
+            - tests/functions/test_mm.py
+      - paths:
+          - tests/performance/functions/test_mm.py
+        jobs:
+          950/performance:
+            - tests/performance/functions/test_mm.py
   moe_dynamic_quant:
     rules:
       - paths:
@@ -2968,6 +3091,37 @@ operators:
             - tests/performance/modules/test_gemm.py
           950/performance:
             - tests/performance/modules/test_gemm.py
+  reduce_mean:
+    rules:
+      - paths:
+          - mojo_opset/functions/reduce_mean.py
+          - mojo_opset/kernels/torch/reduce_mean.py
+        jobs:
+          950/catlass:
+            - tests/functions/test_reduce_mean.py
+          950/performance:
+            - tests/performance/functions/test_reduce_mean.py
+      - paths:
+          - mojo_opset/kernels/npu_a5_catlass/reduce_mean.py
+          - mojo_opset/kernels/npu_a5_catlass/_reduce_mean_host.py
+          - mojo_opset/kernels/npu_a5_catlass/_reduce_mean_kernels.py
+        jobs:
+          950/catlass:
+            - tests/functions/test_reduce_mean.py
+          950/performance:
+            - tests/performance/functions/test_reduce_mean.py
+      - paths:
+          - tests/functions/test_reduce_mean.py
+        jobs:
+          950/catlass:
+            - tests/functions/test_reduce_mean.py
+          950/performance:
+            - tests/performance/functions/test_reduce_mean.py
+      - paths:
+          - tests/performance/functions/test_reduce_mean.py
+        jobs:
+          950/performance:
+            - tests/performance/functions/test_reduce_mean.py
   reject_sampling:
     rules:
       - paths:
