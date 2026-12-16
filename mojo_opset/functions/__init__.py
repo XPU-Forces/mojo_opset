@@ -37,6 +37,9 @@ from .indexer import lightning_indexer
 from .indexer_k_norm_rope_store import indexer_k_norm_rope_store
 from .kv_cache import store_paged_kv_cache
 from .mhc_post import mhc_post
+from .log_softmax import log_softmax
+from .matmul import matmul
+from .mm import mm
 from .moe_finalize_routing import moe_finalize_routing
 from .multimodal_rope_infer import multimodal_rope_infer
 from .normalization import group_rms_norm_infer
@@ -58,6 +61,7 @@ from .position_embedding import vision_rope_2d_infer
 from .quantization import dequant
 from .quantization import dynamic_quant
 from .quantization import static_quant
+from .reduce_mean import reduce_mean
 from .rms_norm import rms_norm
 from .rms_norm_indexed_scale_shift import rms_norm_indexed_scale_shift
 from .rope import rope
@@ -113,6 +117,9 @@ __all__ = [
     "layer_norm_quant",
     "lightning_indexer",
     "mhc_post",
+    "log_softmax",
+    "matmul",
+    "mm",
     "moe_dynamic_quant",
     "moe_finalize_routing",
     "multimodal_rope_infer",
@@ -127,6 +134,7 @@ __all__ = [
     "prefill_gqa_infer",
     "quant_batch_gemm_reduce_sum",
     "quant_gemm",
+    "reduce_mean",
     "reject_sampling",
     "residual_add_layer_norm_infer",
     "residual_add_layer_norm_quant",
