@@ -97,6 +97,18 @@ CASES = [
     # --- dtype / degenerate pool size
     ("ids-int32-small", 64, 64, 32, dict(seed=11, dtype=torch.int32), "random", 11),
     ("pool-size-1-degenerate", 32, 64, 1, dict(seed=12), "random", 12),
+    # --- non-power-of-two pool size: only reachable through the per-lane gather
+    # (`WIN=False`), the `%` offset paths (`AND_PS=False`/`OFLAT=False`) and, at
+    # rows >= 1024, the narrow border tile (`BSPLIT=True`). out_cols = 1538 puts
+    # six full 256-wide tiles in front of the tail fold.
+    ("pool3-rows64-gather", 64, 512, 3, dict(seed=13), "random", 13),
+    # rows >= 1024 with out_cols < BLOCK_COLS: n_full == 0 keeps this on the 2D
+    # kernel with BSPLIT=True (a border tile that is the whole row).
+    ("pool4-rows1024-border-only", 1024, 64, 4, dict(seed=14), "random", 14),
+    # rows >= 1024 and a non-power-of-two pool: n_full == 1 forces the 2D kernel
+    # (the 1D one needs use_win) so tile 0 takes the gather fallback and tile 1
+    # the narrow border tile.
+    ("pool3-rows1024-border-gather", 1024, 384, 3, dict(seed=15), "random", 15),
 ]
 
 
