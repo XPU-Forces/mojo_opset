@@ -1,4 +1,6 @@
+from contextlib import nullcontext
 from functools import partial
+from unittest.mock import patch
 
 import pytest
 import torch
@@ -71,6 +73,107 @@ def test_rms_norm_accuracy(accuracy_backend, dtype, shape, weight_dtype):
         torch.randn(shape[-1], device=device, dtype=weight_dtype or dtype, requires_grad=True),
     )
     check_dual_reference(F.rms_norm, inputs, implementation=implementation)
+
+
+@pytest.mark.api("functions.rms_norm")
+@pytest.mark.accuracy
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
+def test_rms_norm_a2_large_128_training(accuracy_backend, operator_test, dtype):
+    _, target, device = accuracy_backend
+    if not target.startswith("npu.a2") or operator_test["rms_norm"] != "triton":
+        pytest.skip("requires A2 Triton RMSNorm")
+    import torch_npu
+
+    from mojo_opset.kernels.npu_a2_triton import rmsnorm
+
+    rows = 866304
+    x = torch.randn(2, rows // 2, 128, dtype=dtype, device=device)
+    x[0, 0, :2] = 1.0
+    x[0, 1, :2] = -1.0
+    weight = torch.randn(128, dtype=torch.bfloat16, device=device)
+    weight[0] = -0.0
+    weight[1] = 0.0
+
+    with patch.object(torch_npu, "npu_rms_norm", wraps=torch_npu.npu_rms_norm) as vendor_forward:
+        rmsnorm.rms_norm_fwd(x.view(rows, 128)[:-1], weight, 1e-6)
+        vendor_forward.assert_not_called()
+        y, rstd = rmsnorm.rms_norm_fwd(x, weight, 1e-6)
+        vendor_forward.assert_called_once()
+    ref_y, ref_rstd = rmsnorm.rmsnorm_fwd_impl(x, weight, 1e-6, offset=0.0, casting_mode_int=1)
+    assert y.shape == x.shape and y.dtype == dtype
+    assert torch.equal(y.view(torch.uint8), ref_y.view(torch.uint8))  # Includes the signs of zero outputs.
+    assert rstd.shape == (rows,) and rstd.dtype == torch.float32
+    assert torch.equal(rstd, ref_rstd)
+
+    dy = torch.randn_like(x)
+    dx, dw = rmsnorm.rms_norm_bwd(dy, x, weight, rstd)
+    ref_dx, ref_dw = rmsnorm.rmsnorm_train_bwd_impl(dy, x, weight, ref_rstd)
+    assert dx.dtype == x.dtype and torch.equal(dx, ref_dx)
+    assert dw.dtype == weight.dtype and torch.equal(dw, ref_dw)
+
+
+@pytest.mark.api("functions.rms_norm")
+@pytest.mark.accuracy
+def test_rms_norm_a2_dynamic_rows(accuracy_backend, operator_test):
+    implementation, target, device = accuracy_backend
+    if not target.startswith("npu.a2") or operator_test["rms_norm"] != "triton":
+        pytest.skip("requires A2 Triton RMSNorm")
+    from mojo_opset.kernels.npu_a2_triton import rmsnorm
+
+    caches = getattr(rmsnorm._rmsnorm_bwd_kernel, "kernel_cache", None)
+    cache = caches[torch.npu.current_device()] if caches is not None else None
+    x = torch.randn(4096, 128, dtype=torch.float32, device=device, requires_grad=True)
+    weight = torch.randn(128, dtype=torch.float32, device=device, requires_grad=True)
+    dy = torch.randn_like(x)
+
+    def gradients_in_order(order):
+        gradients = {}
+        with patch.dict(cache, clear=True) if cache is not None else nullcontext():
+            # 1 row has its own tile. 97 and 4096 rows share the 32-row tile.
+            for rows, expected_entries in zip(order, (1, 2, 2)):
+                x_rows = x[:rows]
+                y = F.rms_norm(x_rows, weight, implementation=implementation)
+                gradients[rows] = torch.autograd.grad(y, (x_rows, weight), dy[:rows])
+                if cache is not None:
+                    assert len(cache) == expected_entries
+        return gradients
+
+    small_first = gradients_in_order((1, 4096, 97))
+    large_first = gradients_in_order((4096, 1, 97))
+    for rows in small_first:
+        for actual, expected in zip(small_first[rows], large_first[rows]):
+            torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    check_dual_reference(F.rms_norm, (x[:97], weight), implementation=implementation)
+
+
+@pytest.mark.api("functions.rms_norm", "functions.rms_norm_infer")
+@pytest.mark.accuracy
+@pytest.mark.parametrize("cols", [128, 4096])
+def test_rms_norm_a2_zero_rows(accuracy_backend, operator_test, cols, monkeypatch):
+    _, target, device = accuracy_backend
+    if not target.startswith("npu.a2") or operator_test["rms_norm"] != "triton":
+        pytest.skip("requires A2 Triton RMSNorm")
+    from mojo_opset.kernels.npu_a2_triton import rmsnorm
+
+    # Empty tensors must return before reaching either width's kernel launch.
+    for name in (
+        "_rmsnorm_infer_small_cols_kernel",
+        "_rmsnorm_infer_kernel",
+        "_rmsnorm_fwd_kernel",
+        "_rmsnorm_bwd_kernel",
+        "_rmsnorm_bwd_large_cols_kernel",
+    ):
+        monkeypatch.setattr(rmsnorm, name, None)
+
+    x = torch.empty(2, 0, cols, dtype=torch.bfloat16, device=device)
+    weight = x.new_ones((cols,))
+    infer_y = rmsnorm.rms_norm_infer_fwd(x, weight, 1e-6)
+    y, rstd = rmsnorm.rms_norm_fwd(x, weight, 1e-6)
+    dx, dw = rmsnorm.rmsnorm_train_bwd_impl(torch.empty_like(x), x, weight, rstd)
+    for empty in (infer_y, y, dx):
+        assert empty.shape == x.shape and empty.dtype == x.dtype and empty.device == x.device
+    assert rstd.shape == (0,) and rstd.dtype == torch.float32 and rstd.device == x.device
+    torch.testing.assert_close(dw, torch.zeros_like(weight), rtol=0, atol=0)
 
 
 @pytest.mark.accuracy
