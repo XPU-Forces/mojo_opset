@@ -64,6 +64,8 @@ CASES = [
     _case("fp16-nonpow2-both", torch.float16, 2, 2, 2, 95, 31, 16),
     _case("bf16-all-dims-one", torch.bfloat16, 1, 1, 1, 1, 1, 17),
     _case("fp16-all-dims-one", torch.float16, 1, 1, 1, 1, 1, 18),
+    _case("bf16-gqa-repeat3", torch.bfloat16, 2, 2, 6, 64, 64, 19),
+    _case("fp16-odd-num-v-heads", torch.float16, 2, 1, 3, 64, 64, 20),
 ]
 
 

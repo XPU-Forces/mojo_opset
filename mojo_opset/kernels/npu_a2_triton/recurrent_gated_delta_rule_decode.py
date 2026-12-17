@@ -662,6 +662,7 @@ def recurrent_gated_delta_rule_decode_fwd(
         raise ValueError(
             f"padded state tile {block_k}x{block_v} exceeds the 8192 element budget"
         )
+    gqa_ratio = num_v_heads // num_k_heads
     merge_heads = 1
     if (
         block_k == 64
@@ -670,12 +671,21 @@ def recurrent_gated_delta_rule_decode_fwd(
         and batch * num_v_heads >= 4096
     ):
         merge_heads = 5
-    elif block_k == 64 and block_v == 64 and num_v_heads >= 2 * num_k_heads:
+    elif (
+        block_k == 64
+        and block_v == 64
+        and num_v_heads >= 2 * num_k_heads
+        and gqa_ratio % 2 == 0
+    ):
+        # MERGE_HEADS=2 shares one scalar q/k across two adjacent value heads,
+        # which is only valid when both heads map to the same key head:
+        # an even gqa_ratio guarantees that (and also makes num_v_heads even).
         merge_heads = 2
     elif num_v_heads % 2 == 0:
         if block_k == 64 and block_v == 64:
             # MHA 64x64（gqa_ratio=1，上一分支已排除 GQA 101）：复用 MERGE_HEADS=3，
-            # 每个 program 合并相邻 2 个 value_head。
+            # 每个 program 合并相邻 2 个 value_head；奇数 gqa_ratio 也落在这里，
+            # 因为该分支按 value_head 向量加载 q/k，不假设两个 head 同组。
             merge_heads = 3
         elif block_k == 64 and block_v == 128:
             merge_heads = 3
@@ -713,7 +723,7 @@ def recurrent_gated_delta_rule_decode_fwd(
         num_v_heads,
         head_k_dim,
         head_v_dim,
-        num_v_heads // num_k_heads,
+        gqa_ratio,
         Q_NORM_SCALE=float(head_k_dim**0.5),
         BLOCK_K=block_k,
         BLOCK_V=block_v,
