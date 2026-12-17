@@ -1,5 +1,6 @@
 import hashlib
-import json
+import time
+from functools import partial
 from pathlib import Path
 
 import pytest
@@ -9,111 +10,128 @@ from mojo_opset import functions
 from tests._fixtures import check_implementation
 from tests.functions.test_indexed_scale_shift_ import MODEL_CASES
 from tests.functions.test_indexed_scale_shift_ import make_model_inputs
-from tests.performance.timing import SAMPLE_PREFIX
-from tests.performance.timing import kernel_spans
+from tests.performance.memory import measure_memory
+from tests.performance.timing import measure
 from tests.performance.timing import summarize
 
 
 OP = "indexed_scale_shift_"
 KERNEL = "_indexed_scale_shift_kernel"
-FLUSH_BYTES = 1024**3
 
 
-@pytest.fixture(scope="module")
-def cold_l2_cases(pytestconfig, perf_environment):
-    # The session report can also contain other operators with a different
-    # timer or eviction policy. This file describes only the six cold cases.
-    common = pytestconfig._mojo_perf_report
-    output = Path(pytestconfig.getoption("--perf-output"))
-    output = output.with_name(f"{output.stem}.indexed-scale-shift-cold-l2.json")
-    output.parent.mkdir(parents=True, exist_ok=True)
-    report = {
-        "schema_version": 2,
-        "created_at": common["created_at"],
-        "revision": common["revision"],
-        "host": common["host"],
-        "environment": common["environment"],
-        "measurement": {
-            "timers": ["profiler"],
-            "profiler_timer": common["measurement"]["profiler_timer"],
-            "batch": 1,
-            "reduction": "span",
-            "cache": {"profiler": {"instances": 1, "flush_bytes": FLUSH_BYTES, "restore_input_each_sample": True}},
-            "warmup": pytestconfig.getoption("--perf-warmup"),
-            "repeats": pytestconfig.getoption("--perf-repeats"),
-            "harness_sha256": common["measurement"]["harness_sha256"],
-        },
-        "exitstatus": int(pytest.ExitCode.TESTS_FAILED),
-        "cases": [],
-        "skipped": [],
-    }
+class _RestoreAndFlush:
+    """Restore the in-place input before measure() evicts L2 and opens its profiler range."""
 
-    def write_report():
-        staging = output.with_suffix(".json.tmp")
-        staging.write_text(json.dumps(report, indent=2, allow_nan=False) + "\n", encoding="utf-8")
-        staging.replace(output)
+    def __init__(self, original, x, eviction):
+        self.original = original
+        self.x = x
+        self.eviction = eviction
+        self.prepared = False
 
-    # Replace any previous successful report before collecting new samples.
-    write_report()
-    yield report["cases"]
-    if len(report["cases"]) == len(MODEL_CASES):
-        report["exitstatus"] = int(pytest.ExitCode.OK)
-    write_report()
+    def fill_(self, value):
+        self.x.copy_(self.original)
+        self.eviction.fill_(value)
+        self.prepared = True
+
+
+def _profile(call, prepare, adapter, settings):
+    def run():
+        # Only measured samples receive the framework's fill_ call.
+        if not prepare.prepared:
+            prepare.fill_(1)
+        prepare.prepared = False
+        return call()
+
+    metrics = measure(
+        [run], adapter, timers=["profiler"], make_flush_buffer=lambda: prepare,
+        warmup=settings["warmup"], repeats=settings["repeats"],
+    )
+    for sample in metrics["profiler_span_us"]["kernels"]:
+        assert len(sample) == 1 and KERNEL in sample[0]["name"], sample
+    return metrics
+
+
+def _measure_rotating(timer, calls, preparations, runtime, settings):
+    # Event and wall timers have no pre-sample callback in measure().
+    if timer == "event":
+        start, end = runtime.Event(enable_timing=True), runtime.Event(enable_timing=True)
+        start.record()
+        end.record()
+    samples = []
+    for step in range(settings["warmup"] + settings["repeats"]):
+        index = step % len(calls)
+        call = calls[index]
+        preparations[index].fill_(step + 1)
+        runtime.synchronize()
+        if timer == "event":
+            start.record()
+            call()
+            end.record()
+            runtime.synchronize()
+            elapsed = start.elapsed_time(end) * 1000
+        else:
+            begin = time.perf_counter_ns()
+            call()
+            runtime.synchronize()
+            elapsed = (time.perf_counter_ns() - begin) / 1000
+        if step >= settings["warmup"]:
+            samples.append(elapsed)
+    return summarize(samples)
+
+
+def _measure_cold(adapter, device, settings, flush_bytes, rows, text_rows, counts):
+    eviction = torch.empty(flush_bytes // 4, dtype=torch.float32, device=device)
+    calls, preparations = [], []
+    for _ in range(max(policy["instances"] for policy in settings["cache"].values())):
+        original, shift, scale, indices = make_model_inputs(rows, text_rows, counts, device)
+        x = torch.empty_like(original)
+        preparations.append(_RestoreAndFlush(original, x, eviction))
+        calls.append(partial(functions.indexed_scale_shift_, x, shift, scale, indices, implementation="triton"))
+
+    metrics = {}
+    for timer in settings["timers"]:
+        if timer == "profiler":
+            metrics.update(_profile(calls[0], preparations[0], adapter, settings))
+        else:
+            metrics[f"{timer}_us"] = _measure_rotating(timer, calls, preparations, adapter.runtime, settings)
+
+    # Keep the eviction buffer out of the separate allocator measurement.
+    for prepare in preparations:
+        prepare.x.copy_(prepare.original)
+    return metrics, calls, list(x.shape)
 
 
 @pytest.mark.api("functions.indexed_scale_shift_")
 @pytest.mark.parametrize("rows,text_rows,counts", MODEL_CASES)
-def test_indexed_scale_shift(perf_environment, cold_l2_cases, request, tmp_path, rows, text_rows, counts):
+def test_indexed_scale_shift(perf_environment, request, rows, text_rows, counts):
     adapter, device, target, implementation = perf_environment
     selected = check_implementation((OP,), implementation, target)[OP]
     if selected != "triton":
         pytest.skip("Indexed scale/shift cold-L2 benchmark requires the Triton provider")
 
-    warmup = request.config.getoption("--perf-warmup")
-    repeats = request.config.getoption("--perf-repeats")
-    pristine, shift, scale, indices = make_model_inputs(rows, text_rows, counts, device)
-    x = pristine.clone()
-    eviction = torch.zeros(FLUSH_BYTES // 4, dtype=torch.float32, device=device)
-    synchronize = adapter.runtime.synchronize
-
-    def run():
-        functions.indexed_scale_shift_(x, shift, scale, indices, implementation=selected)
-
-    for _ in range(warmup):
-        x.copy_(pristine)
-        run()
-    synchronize()
-
-    def capture_samples():
-        for index in range(repeats):
-            x.copy_(pristine)
-            eviction.add_(1.0)
-            synchronize()
-            with torch.autograd.profiler.record_function(f"{SAMPLE_PREFIX}{index}"):
-                run()
-                synchronize()
-
-    trace_path = adapter.collect_trace(capture_samples, tmp_path)
-    trace = json.loads(trace_path.read_text(encoding="utf-8"))
-    kernels = []
-    samples = kernel_spans(
-        trace, adapter.is_kernel, repeats, details=kernels,
-        kernel_owners=getattr(adapter, "kernel_owners", None),
-    )
-    for sample in kernels:
-        assert len(sample) == 1 and KERNEL in sample[0]["name"], sample
-
-    cold_l2_cases.append({
+    report = request.config._mojo_perf_report
+    settings = report["measurement"]
+    cache = settings["cache"]
+    l2 = report["environment"]["l2_bytes"]
+    if "profiler" in cache:
+        flush_bytes = cache["profiler"]["flush_bytes"]
+    else:
+        flush_bytes = 4 * l2 if l2 is not None and l2 > 0 else 768 * 1024**2
+    metrics, calls, shape = _measure_cold(adapter, device, settings, flush_bytes, rows, text_rows, counts)
+    report["cases"].append({
         "id": request.node.nodeid,
         "parameters": {
             "op": OP,
-            "shape": [rows, x.shape[1]],
+            "shape": shape,
             "text_rows": text_rows,
             "condition_counts": counts,
             "dtype": "bfloat16",
             "phase": "forward",
             "implementation": selected,
-            "workload_sha256": hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
+            "restore_input_each_sample": True,
+            "flush_bytes_per_sample": flush_bytes,
+            "workload_sha256": hashlib.sha256(Path(request.node.path).read_bytes()).hexdigest(),
         },
-        "metrics": {"profiler_span_us": {**summarize(samples), "kernels": kernels}},
+        "metrics": metrics,
+        "memory": measure_memory(calls, adapter, device),
     })
