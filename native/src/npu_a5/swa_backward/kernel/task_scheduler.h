@@ -8,7 +8,11 @@
 #define SWA_BWD_INLINE __aicore__ inline
 #endif
 
-namespace SWA_v5::Backward {
+#ifndef SWA_BWD_NS
+#define SWA_BWD_NS Backward
+#endif
+
+namespace SWA_v5::SWA_BWD_NS {
 
 struct KvTileRange {
     uint32_t first_tile;
@@ -1085,6 +1089,6 @@ SWA_BWD_INLINE bool fill_local_round_task(
         gqa_layout_abab, uniform_q_len, uniform_kv_len, task);
 }
 
-}  // namespace SWA_v5::Backward
+}  // namespace SWA_v5::SWA_BWD_NS
 
 #undef SWA_BWD_INLINE

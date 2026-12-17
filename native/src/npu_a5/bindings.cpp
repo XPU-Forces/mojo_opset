@@ -20,12 +20,12 @@ void BindPrivate(pybind11::module_& m);
 namespace {
 #ifdef MOJO_NATIVE_WITH_TOPK
 std::tuple<std::optional<at::Tensor>, at::Tensor> TopKInferOp(
-    const at::Tensor& input, int64_t topk, const std::optional<at::Tensor>& end,
-    bool sorted_index, const std::optional<at::Tensor>& output_idx_offset,
+    const at::Tensor& input, int64_t topk, bool sorted, const std::optional<at::Tensor>& end,
+    at::ScalarType indices_type, bool sorted_index, const std::optional<at::Tensor>& output_idx_offset,
     int64_t idx_oob_fill_value, double value_oob_fill_value, bool return_value,
     bool abort_when_nan_found) {
     return mojo::native::a5::TopKForward(
-        input, topk, end, sorted_index, std::nullopt, output_idx_offset,
+        input, topk, sorted, end, indices_type, sorted_index, std::nullopt, output_idx_offset,
         idx_oob_fill_value, value_oob_fill_value, return_value, abort_when_nan_found);
 }
 #endif

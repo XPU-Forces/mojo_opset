@@ -21,7 +21,8 @@ at::Tensor LaunchSwigluForwardTensor(const at::Tensor &a, const at::Tensor &b) {
   void *const a_ptr = a.data_ptr();
   void *const b_ptr = b.data_ptr();
   void *const out_ptr = output.data_ptr();
-  submit("mojo_a2_swiglu", [a, b, output, a_ptr, b_ptr, out_ptr, dtype, elements, stream, cores]() {
+  submit("mojo_a2_swiglu", a.get_device(), retain_storages({&a, &b, &output}),
+         [a_ptr, b_ptr, out_ptr, dtype, elements, stream, cores]() {
     CheckAcl(LaunchSwigluForward(cores, stream, dtype, a_ptr, b_ptr, out_ptr, elements), "A2 SwiGLU");
   });
   return output;

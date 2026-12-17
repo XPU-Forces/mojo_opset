@@ -261,12 +261,13 @@ at::Tensor LaunchVarlenFaCurrentStream(const at::Tensor &query, const at::Tensor
                        ACL_MEMCPY_HOST_TO_DEVICE),
            "copy tiling");
 
-  const std::array<at::Tensor, 9> keep{query, key, value, mask, cu_q, cu_k, output, workspace, tiling};
+  auto storages = retain_storages({&query, &key, &value, &mask, &cu_q, &cu_k, &output, &workspace, &tiling});
   const std::array<void *, 9> args{query.data_ptr(),  key.data_ptr(),       value.data_ptr(),
                                    mask.data_ptr(),   cu_q.data_ptr(),      cu_k.data_ptr(),
                                    output.data_ptr(), workspace.data_ptr(), tiling.data_ptr()};
   const bool fp16 = query.scalar_type() == at::kHalf;
-  submit("mojo_a2_varlen_fa", [keep, args, block_dim, stream, fp16, is_causal]() {
+  submit("mojo_a2_varlen_fa", query.get_device(), std::move(storages),
+         [args, block_dim, stream, fp16, is_causal]() {
     CheckAcl(LaunchVarlenFaKernel(block_dim, stream, fp16, is_causal, args[0], args[1], args[2], args[3], args[4],
                                   args[5], args[6], args[7], args[8]),
              "launch varlen_fa");

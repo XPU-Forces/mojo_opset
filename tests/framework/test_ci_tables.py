@@ -13,7 +13,8 @@ import yaml
 ROOT = Path(__file__).resolve().parents[2]
 HARDWARE = ("910b", "950")
 IMPLEMENTATIONS = ("triton", "torch_npu", "native", "unic")
-VALID_JOBS = {f"{hw}/{impl}" for hw in HARDWARE for impl in (*IMPLEMENTATIONS, "performance")}
+DISTRIBUTED_IMPLEMENTATIONS = ("dist", "hccl")
+VALID_JOBS = {f"{hw}/{impl}" for hw in HARDWARE for impl in (*IMPLEMENTATIONS, "distributed", "performance")}
 TEST_PREFIXES = {
     "accuracy": ("tests/functions/", "tests/modules/"),
     "performance": ("tests/performance/functions/", "tests/performance/modules/"),
@@ -68,7 +69,14 @@ def _expand_jobs(pattern: str) -> set[str]:
 
 
 def _validate_rule(
-    rule, *, scope: str, owner: str, tracked: set[str], blocked: set[str], pattern_hits: dict[str, list[str]]
+    rule,
+    *,
+    scope: str,
+    owner: str,
+    tracked: set[str],
+    blocked: set[str],
+    pattern_hits: dict[str, list[str]],
+    allow_empty_all: bool = False,
 ):
     if not isinstance(rule, dict) or set(rule) != {"paths", "jobs"}:
         raise ValueError(f"{scope}:{owner}: rule must contain only 'paths' and 'jobs'")
@@ -105,6 +113,8 @@ def _validate_rule(
         if not isinstance(target_value, list) or any(not isinstance(f, str) for f in target_value):
             raise ValueError(f"{scope}:{owner}:{job_key}: job value must be 'full' or a list of test files")
         if not target_value:
+            if allow_empty_all:
+                continue
             raise ValueError(f"{scope}:{owner}:{job_key}: job file list must not be empty")
         if len(target_value) != len(set(target_value)):
             raise ValueError(f"{scope}:{owner}:{job_key}: duplicate test files in job")
@@ -137,13 +147,25 @@ def _validate_table_text(text: str, *, scope: str, tracked: set[str], blocked: s
     for op, entry in operators.items():
         if not isinstance(op, str) or not op:
             raise ValueError(f"{scope}: operator name must be a non-empty string")
-        if not isinstance(entry, dict) or set(entry) != {"rules"}:
+        allowed_keys = {"rules", "ci_skip"} if scope == "private" else {"rules"}
+        if not isinstance(entry, dict) or "rules" not in entry or not set(entry) <= allowed_keys:
             raise ValueError(f"{scope}:{op}: operator entry must contain only 'rules'")
+        ci_skip = entry.get("ci_skip", False)
+        if not isinstance(ci_skip, bool):
+            raise ValueError(f"{scope}:{op}: 'ci_skip' must be a boolean")
         rules = entry["rules"]
         if not isinstance(rules, list) or not rules:
             raise ValueError(f"{scope}:{op}: operator rules must be a non-empty list")
         for rule in rules:
-            _validate_rule(rule, scope=scope, owner=op, tracked=tracked, blocked=blocked, pattern_hits=pattern_hits)
+            _validate_rule(
+                rule,
+                scope=scope,
+                owner=op,
+                tracked=tracked,
+                blocked=blocked,
+                pattern_hits=pattern_hits,
+                allow_empty_all=ci_skip,
+            )
     return data
 
 
@@ -186,7 +208,7 @@ def test_ci_tables_cover_all_npu_operator_bindings():
         if not arch.startswith("npu."):
             continue
         hw = "910b" if arch.startswith("npu.a2") else "950"
-        acc_job = f"{hw}/{impl}"
+        acc_job = f"{hw}/distributed" if impl in DISTRIBUTED_IMPLEMENTATIONS else f"{hw}/{impl}"
         perf_job = f"{hw}/performance"
         provider = import_module(package)
         extension = additions(package)
@@ -199,7 +221,9 @@ def test_ci_tables_cover_all_npu_operator_bindings():
                 (expected_private_ops if is_private else expected_public_ops).add(op)
                 table = private if is_private else public
                 assert table is not None, f"Unexpected private operator {op!r} without private CI table"
-                rules = table["operators"].get(op, {}).get("rules", [])
+                op_entry = table["operators"].get(op, {})
+                ci_skip = bool(op_entry.get("ci_skip", False)) if is_private else False
+                rules = op_entry.get("rules", [])
                 impl_path = f"{package.replace('.', '/')}/{module.replace('.', '/')}.py"
                 matching_rules = [rule for rule in rules if any(_match_pattern(impl_path, pat) for pat in rule["paths"])]
                 assert matching_rules, ("private" if is_private else "public", package, op, impl_path)
@@ -207,7 +231,7 @@ def test_ci_tables_cover_all_npu_operator_bindings():
                     job
                     for rule in matching_rules
                     for job_key, target_value in rule["jobs"].items()
-                    if target_value
+                    if target_value or ci_skip
                     for job in _expand_jobs(job_key)
                 }
                 if package == "mojo_opset.kernels.npu_torch_npu":
@@ -248,11 +272,12 @@ def test_ci_tables_cover_all_npu_operator_bindings():
                     rule for rule in entry["rules"] if any(_match_pattern(required_path, pat) for pat in rule["paths"])
                 ]
                 assert matching_rules, (scope, op, required_path)
+                ci_skip = bool(entry.get("ci_skip", False)) if scope == "private" else False
                 matched_jobs = {
                     job
                     for rule in matching_rules
                     for job_key, target_value in rule["jobs"].items()
-                    if target_value
+                    if target_value or ci_skip
                     for job in _expand_jobs(job_key)
                 }
                 for hw in HARDWARE:
@@ -317,6 +342,11 @@ def test_ci_tables_cover_all_npu_operator_bindings():
             "common: []\noperators:\n  silu:\n    rules:\n      - paths:\n          - tests/functions/test_silu.py\n        jobs:\n          910b/triton:\n            - tests/functions/test_hidden_op.py\n",
             "public",
             "selects private test file",
+        ),
+        (
+            "common: []\noperators:\n  silu:\n    ci_skip: true\n    rules:\n      - paths:\n          - tests/functions/test_silu.py\n        jobs:\n          910b/triton: []\n",
+            "public",
+            "operator entry must contain only 'rules'",
         ),
     ],
 )

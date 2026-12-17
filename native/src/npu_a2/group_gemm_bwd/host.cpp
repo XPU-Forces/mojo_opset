@@ -25,8 +25,8 @@ at::Tensor GroupGemmWgrad(const at::Tensor &x_in, const at::Tensor &w_in, const 
   void *const w_ptr = w.data_ptr();
   void *const counts_ptr = counts.data_ptr();
   void *const out_ptr = out.data_ptr();
-  submit("mojo_a2_group_wgrad",
-         [x, w, counts, out, x_ptr, w_ptr, counts_ptr, out_ptr, dtype, tiling, cores, stream]() mutable {
+  submit("mojo_a2_group_wgrad", x.get_device(), retain_storages({&x, &w, &counts, &out}),
+         [x_ptr, w_ptr, counts_ptr, out_ptr, dtype, tiling, cores, stream]() {
            if (dtype == at::kBFloat16 || dtype == at::kHalf) {
              CheckAcl(LaunchGroupGemmWgrad(cores, stream, dtype == at::kBFloat16, x_ptr, w_ptr, counts_ptr,
                                            out_ptr, tiling),

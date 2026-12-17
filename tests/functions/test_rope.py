@@ -392,3 +392,92 @@ def test_rope_native_queue_and_guard(accuracy_backend, operator_test):
     check_queued_storage_resize(fn, contiguous_inputs, backward=True)
     check_stream_storage_retirement(fn, contiguous_inputs, backward=True)
 
+
+@pytest.mark.api("functions.rope")
+@pytest.mark.accuracy
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
+@pytest.mark.parametrize("table_dtype", [torch.bfloat16, torch.float32])
+@pytest.mark.parametrize("inverse", [False, True])
+@pytest.mark.parametrize(
+    "x_shape,cos_shape,unsqueeze_dim",
+    [
+        ((2, 65, 4, 256), (2, 65, 96), 2),
+        ((2, 4, 65, 128), (1, 65, 48), 1),
+        ((129, 4, 256), (129, 96), 1),
+        ((129, 4, 256), (1, 129, 96), 1),
+        ((4, 129, 128), (1, 129, 48), 0),
+        ((64, 2, 256), (64, 256), 1),
+    ],
+)
+def test_rope_single_tensor_and_inverse(
+    accuracy_backend, operator_test, dtype, table_dtype, inverse, x_shape, cos_shape, unsqueeze_dim
+):
+    """Verify single-tensor RoPE (k=None), inverse=True/False, non-pow2 R=48/96, and 3D [1,T,R] tables."""
+    implementation, target, device = accuracy_backend
+    selected = operator_test["rope"]
+    if selected != "torch" and not (selected == "triton" and target.startswith("npu.a5")):
+        pytest.skip("Single-tensor RoPE and inverse=True target A5 Triton and Torch")
+    torch.manual_seed(202614)
+    q = torch.randn(x_shape, device=device, dtype=dtype, requires_grad=True)
+    # Independent halves exercise exact Jacobian transpose M^T even when s1 != s2
+    cos = torch.randn(cos_shape, device=device, dtype=table_dtype)
+    sin = torch.randn(cos_shape, device=device, dtype=table_dtype)
+
+    out = F.rope(q, None, cos, sin, unsqueeze_dim=unsqueeze_dim, inverse=inverse, implementation=implementation)
+    assert isinstance(out, torch.Tensor)
+    assert out.shape == x_shape and out.dtype == dtype
+
+    check_dual_reference(
+        lambda x, c, s, *, implementation: F.rope(
+            x, None, c, s, unsqueeze_dim=unsqueeze_dim, inverse=inverse, implementation=implementation
+        ),
+        (q, cos, sin),
+        implementation=implementation,
+    )
+
+
+@pytest.mark.api("functions.rope")
+@pytest.mark.accuracy
+def test_rope_inverse_roundtrip_fp32(accuracy_backend, operator_test):
+    """For true unit-circle (cos, sin) with repeated halves, inverse=True is the exact inverse of inverse=False."""
+    implementation, target, device = accuracy_backend
+    selected = operator_test["rope"]
+    if selected != "torch" and not (selected == "triton" and target.startswith("npu.a5")):
+        pytest.skip("Single-tensor RoPE and inverse=True target A5 Triton and Torch")
+    torch.manual_seed(202615)
+    x = torch.randn(64, 4, 256, device=device, dtype=torch.float32)
+    angles = torch.randn(1, 64, 48, device=device, dtype=torch.float32)
+    angles = torch.cat((angles, angles), dim=-1)
+    cos, sin = angles.cos(), angles.sin()
+    y = F.rope(x, None, cos, sin, unsqueeze_dim=1, inverse=False, implementation=implementation)
+    x_rec = F.rope(y, None, cos, sin, unsqueeze_dim=1, inverse=True, implementation=implementation)
+    assert_close(x_rec, x, torch.float32, rtol=1e-5, atol=1e-5)
+
+
+@pytest.mark.api("functions.rope")
+def test_rope_single_fake_and_compile(accuracy_backend):
+    implementation, target, device = accuracy_backend
+    if implementation not in (None, "triton") or not target.startswith("npu.a5"):
+        pytest.skip("A5 Triton single-tensor RoPE opcheck + compile")
+    preload("rope", implementation="triton", target=target)
+    ops = torch.ops.mojo_npu_triton_a5
+    q = torch.randn(33, 4, 256, device=device, dtype=torch.bfloat16, requires_grad=True)
+    cos = torch.randn(1, 33, 96, device=device, dtype=torch.float32)
+    sin = torch.randn(1, 33, 96, device=device, dtype=torch.float32)
+    for leaf in (ops.rope_single_fwd.default, ops.rope_single_bwd.default):
+        torch.library.opcheck(leaf, (q.detach(), cos.squeeze(0), sin.squeeze(0), 1, True), test_utils=("test_faketensor",))
+
+    def run(x):
+        return F.rope(x, None, cos, sin, unsqueeze_dim=1, inverse=True, implementation="triton")
+
+    try:
+        y_eager = run(q)
+        y_comp = compile_fullgraph(run, backend="aot_eager")(q)
+        assert torch.equal(y_comp, y_eager)
+        dy = torch.randn_like(y_eager)
+        (dq_eager,) = torch.autograd.grad(y_eager, (q,), dy)
+        (dq_comp,) = torch.autograd.grad(y_comp, (q,), dy)
+        assert torch.equal(dq_comp, dq_eager)
+    finally:
+        torch._dynamo.reset()
+

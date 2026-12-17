@@ -165,12 +165,13 @@ Keep PR history linear: rebase your branch onto `master` instead of merging
 
 The [910B CI workflow](.github/workflows/npu-910b.yml) checks commit/PR titles and
 accuracy test declarations, then runs accuracy and bitwise tests for `triton`,
-`torch_npu` and `native` on Ascend 910B3.
+`torch_npu` and `native` on Ascend 910B3. The NPU jobs use Python 3.11,
+CANN 9.2.0, PyTorch 2.12.0 and `torch-npu==2.12.0.post3`.
 
-To use the same Triton Ascend version locally:
+To match the 910B CI workflow's `triton` job, install Triton Ascend locally.
 
 ```sh
-pip install triton-ascend==3.2.2.post1 -i https://mirrors.huaweicloud.com/ascend/repos/pypi/nightly
+python -m pip install triton-ascend==3.6.1.dev2 -i https://mirrors.huaweicloud.com/ascend/repos/pypi/nightly
 ```
 
 Incremental CI selects NPU devices and test files from declarative rules in

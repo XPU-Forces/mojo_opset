@@ -27,9 +27,8 @@ at::Tensor GroupGemm(const at::Tensor &x_in, const at::Tensor &w_in, const at::T
   void *const w_ptr = w.data_ptr();
   void *const counts_ptr = counts.data_ptr();
   void *const out_ptr = out.data_ptr();
-  submit("mojo_a2_group_gemm",
-         [x, w, counts, out, x_ptr, w_ptr, counts_ptr, out_ptr, dtype, tiling, cores, stream,
-          transpose_weight]() mutable {
+  submit("mojo_a2_group_gemm", x.get_device(), retain_storages({&x, &w, &counts, &out}),
+         [x_ptr, w_ptr, counts_ptr, out_ptr, dtype, tiling, cores, stream, transpose_weight]() {
            if (dtype == at::kBFloat16 || dtype == at::kHalf) {
              CheckAcl(LaunchGroupGemmForward(cores, stream, dtype == at::kBFloat16, transpose_weight,
                                              x_ptr, w_ptr, counts_ptr, out_ptr, tiling),

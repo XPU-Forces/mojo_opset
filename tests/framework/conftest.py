@@ -117,6 +117,8 @@ class Collector:
                         {
                             "names": list(mark.args),
                             "ops": list(mark.kwargs["ops"]) if "ops" in mark.kwargs else None,
+                            "targets": list(mark.kwargs["targets"]) if "targets" in mark.kwargs else None,
+                            "required_implementation": mark.kwargs.get("required_implementation"),
                         }
                         for mark in item.iter_markers("api")
                     ],

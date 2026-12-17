@@ -200,6 +200,22 @@ def test_sku_inheritance_and_external_override_reset(saved_config, monkeypatch, 
     assert config.get_config() == defaults
 
 
+def test_group_gemm_override_pairs_group_gemm_wgrad(saved_config, tmp_path):
+    config.configure({"npu.a5": {"group_gemm": "native"}})
+    assert resolve_implementation("group_gemm", Target("npu", "a5")) == "native"
+    assert resolve_implementation("group_gemm_wgrad", Target("npu", "a5")) == "native"
+
+    config.configure({"npu.a5": {"group_gemm": "native", "group_gemm_wgrad": "triton"}})
+    assert resolve_implementation("group_gemm", Target("npu", "a5")) == "native"
+    assert resolve_implementation("group_gemm_wgrad", Target("npu", "a5")) == "triton"
+
+    override_yaml = tmp_path / "group_gemm_override.yaml"
+    override_yaml.write_text("npu.a5:\n  group_gemm: native\n")
+    config.reload_config(str(override_yaml))
+    assert resolve_implementation("group_gemm", Target("npu", "a5")) == "native"
+    assert resolve_implementation("group_gemm_wgrad", Target("npu", "a5")) == "native"
+
+
 def _wrapper_names(package, module):
     path = Path(import_module(package).__file__).parent.joinpath(*module.split(".")).with_suffix(".py")
     tree = ast.parse(path.read_text(encoding="utf-8"))

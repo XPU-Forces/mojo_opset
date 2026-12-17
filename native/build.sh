@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
 set -eo pipefail
 if [[ "${1:-}" == "--help" || "${1:-}" == "-h" ]]; then
-    printf 'Usage: bash native/build.sh <provider> [operator]\nProvider is an architecture or architecture/sku_<name>.\nExamples: npu_a2 varlen_fa; npu_a5/sku_950pr swa\nSet MOJO_NATIVE_KEEP_BUILD=1 to retain a successful build directory.\n'
+    printf 'Usage: bash native/build.sh <provider> [operator[,operator...]]\nProvider is an architecture or architecture/sku_<name>.\nExamples: npu_a2 varlen_fa; npu_a2 rope_fwd,rope_bwd; npu_a5/sku_950pr swa\nSet MOJO_NATIVE_KEEP_BUILD=1 to retain a successful build directory.\n'
     exit 0
 fi
-if [[ "$#" -lt 1 || "$#" -gt 2 || ! "$1" =~ ^[a-z0-9_]+(/sku_[a-z0-9_]+)?$ || ! "${2:-all}" =~ ^[a-z0-9_]+$ ]]; then
-    printf 'Expected: bash native/build.sh <provider> [operator]\n' >&2
+if [[ "$#" -lt 1 || "$#" -gt 2 || ! "$1" =~ ^[a-z0-9_]+(/sku_[a-z0-9_]+)?$ || ! "${2-all}" =~ ^[a-z0-9_]+(,[a-z0-9_]+)*$ ]]; then
+    printf 'Expected: bash native/build.sh <provider> [operator[,operator...]]\n' >&2
     exit 2
 fi
 NATIVE_DIR="$(cd "$(dirname "$0")" && pwd)"
@@ -13,12 +13,22 @@ REPO_DIR="$(cd "${NATIVE_DIR}/.." && pwd)"
 PROVIDER="$1"
 OPERATOR="${2:-all}"
 PLATFORM="${PROVIDER%%_*}"
-if [[ ! -d "${NATIVE_DIR}/src/${PROVIDER}" || ! -f "${NATIVE_DIR}/cmake/${PLATFORM}.cmake" ||
-      ( "${OPERATOR}" != all && ! -f "${NATIVE_DIR}/src/${PROVIDER}/${OPERATOR}/CMakeLists.txt" ) ]]; then
-    printf 'Expected: an existing native provider/operator recipe\n' >&2
+if [[ ! -d "${NATIVE_DIR}/src/${PROVIDER}" || ! -f "${NATIVE_DIR}/cmake/${PLATFORM}.cmake" ]]; then
+    printf 'Expected: an existing native provider\n' >&2
     exit 2
 fi
-BUILD_ROOT="${REPO_DIR}/build/native/${PROVIDER}/${OPERATOR}"
+scope=$OPERATOR
+if [[ "$OPERATOR" != all ]]; then
+    IFS=, read -ra recipes <<< "$OPERATOR"
+    for recipe in "${recipes[@]}"; do
+        if [[ "$recipe" == all || ! -f "$NATIVE_DIR/src/$PROVIDER/$recipe/CMakeLists.txt" ]]; then
+            printf 'Expected: an existing native operator recipe, got %s\n' "$recipe" >&2
+            exit 2
+        fi
+    done
+    if ((${#recipes[@]} > 1)); then scope=selected; fi
+fi
+BUILD_ROOT="${REPO_DIR}/build/native/${PROVIDER}/${scope}"
 KEEP_BUILD="${MOJO_NATIVE_KEEP_BUILD:-0}"
 if [[ "${KEEP_BUILD}" != 0 && "${KEEP_BUILD}" != 1 ]]; then
     printf 'MOJO_NATIVE_KEEP_BUILD must be 0 or 1\n' >&2

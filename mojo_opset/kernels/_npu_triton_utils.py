@@ -1,3 +1,5 @@
+import os
+
 from functools import lru_cache
 from importlib import import_module
 from importlib.metadata import PackageNotFoundError
@@ -80,3 +82,19 @@ def get_ascend_compiler_version():
         return kind, Version(version)
     except InvalidVersion:
         return None, None
+
+
+@lru_cache(maxsize=1)
+def _needs_all_blocks_parallel() -> bool:
+    _, version = get_ascend_compiler_version()
+    if version is None:
+        return True
+    from packaging.version import Version
+
+    return version < Version("3.6.0")
+
+
+def enable_all_blocks_parallel() -> None:
+    # TRITON_ALL_BLOCKS_PARALLEL is deprecated in Ascend Triton >= 3.6.0 and breaks block_batching_worker cache keys.
+    if _needs_all_blocks_parallel():
+        os.environ.setdefault("TRITON_ALL_BLOCKS_PARALLEL", "1")
