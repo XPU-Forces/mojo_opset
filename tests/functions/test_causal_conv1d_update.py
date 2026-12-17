@@ -180,3 +180,67 @@ def test_causal_conv1d_update_rejects_weight_channel_mismatch(accuracy_backend):
     weight = torch.randn(7, 3, device=device)  # channels 7 != D 8
     with pytest.raises(ValueError):
         F.causal_conv1d_update(x, planes, weight=weight)
+
+
+# Wider rings, the cache-only (weight=None) path, a non-PoT hidden size and
+# sequence-count edges. Kept in the main file so one accuracy file covers the
+# contract without a separate 700-case sweep.
+EDGE_CASES = [
+    # tokens, channels, width, dtype, activation, bias, residual, head, weighted
+    (4, 256, 5, torch.bfloat16, None, False, False, 0, True),
+    (4, 256, 8, torch.bfloat16, None, False, False, 0, True),
+    (2, 96, 8, torch.float32, "silu", True, False, 3, True),
+    (8, 320, 6, torch.float16, "swish", True, True, 5, True),
+    (4, 256, 4, torch.bfloat16, None, False, False, 0, False),
+    (4, 256, 4, torch.float16, "silu", True, False, 0, False),
+    (1, 1, 4, torch.bfloat16, "silu", False, False, 0, True),
+    (1, 513, 4, torch.bfloat16, "silu", False, False, 0, True),
+    (1, 512, 4, torch.float16, None, False, False, 0, True),
+    (17, 512, 4, torch.float16, None, False, False, 0, True),
+    (3, 600, 3, torch.bfloat16, None, False, False, 0, True),
+    (16, 1200, 4, torch.bfloat16, "silu", False, False, 0, True),
+]
+
+
+@pytest.mark.api("functions.causal_conv1d_update")
+@pytest.mark.accuracy
+@pytest.mark.parametrize(
+    "tokens,channels,width,dtype,activation,bias,residual,head,weighted", EDGE_CASES
+)
+def test_causal_conv1d_update_edges(
+    accuracy_backend, tokens, channels, width, dtype, activation, bias, residual, head, weighted
+):
+    implementation, _, device = _require_triton(accuracy_backend)
+    x = torch.randn(tokens, channels, device=device, dtype=dtype)
+    weight = torch.randn(channels, width, device=device, dtype=dtype) if weighted else None
+    b = torch.randn(channels, device=device, dtype=dtype) if bias else None
+    r = torch.randn_like(x) if residual else None
+    planes = torch.randn(width, tokens, channels, device=device, dtype=dtype)
+    reference_planes = planes.clone()
+    ptr = planes.data_ptr()
+
+    actual, actual_planes = F.causal_conv1d_update(
+        x,
+        planes,
+        residual=r,
+        weight=weight,
+        bias=b,
+        activation=activation,
+        head=head,
+        implementation=implementation,
+    )
+    expected, expected_planes = F.causal_conv1d_update(
+        x,
+        reference_planes,
+        residual=r,
+        weight=weight,
+        bias=b,
+        activation=activation,
+        head=head,
+        implementation="torch",
+    )
+
+    assert actual.shape == x.shape
+    assert_close(actual, expected, dtype)
+    assert_close(actual_planes, expected_planes, rtol=0, atol=0)
+    assert actual_planes.data_ptr() == ptr
