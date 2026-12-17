@@ -9,6 +9,8 @@ import torch
 import triton
 import triton.language as tl
 
+from mojo_opset.kernels._npu_triton_utils import get_num_cores
+
 
 @triton.jit
 def _project_and_prime(
@@ -165,10 +167,8 @@ def _coefficients(Projected, Alpha, Bias, Pre, Post, Comb, T, SPLITS: tl.constex
 
 @lru_cache(maxsize=None)
 def _core_counts(device_index):
-    from triton.runtime import driver
-
-    properties = driver.active.utils.get_device_properties(device_index)
-    return properties["num_aicore"], properties["num_vectorcore"]
+    # Cache both counts per device since get_num_cores only caches its last query.
+    return get_num_cores("cube"), get_num_cores("vector")
 
 
 def _tile_sizes(tokens, width, cube_cores, vector_cores):
