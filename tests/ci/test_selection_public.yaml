@@ -257,7 +257,48 @@ operators:
             - tests/performance/functions/test_combine_topk_swa_indices.py
           950/performance:
             - tests/performance/functions/test_combine_topk_swa_indices.py
-
+  compute_global_topk_indices_and_lens:
+    rules:
+      - paths:
+          - mojo_opset/functions/compute_global_topk_indices_and_lens.py
+          - mojo_opset/kernels/torch/compute_global_topk_indices_and_lens.py
+        jobs:
+          910b/performance:
+            - tests/performance/functions/test_compute_global_topk_indices_and_lens.py
+          910b/triton:
+            - tests/functions/test_compute_global_topk_indices_and_lens.py
+          950/performance:
+            - tests/performance/functions/test_compute_global_topk_indices_and_lens.py
+          950/triton:
+            - tests/functions/test_compute_global_topk_indices_and_lens.py
+      - paths:
+          - mojo_opset/kernels/npu_a2_triton/compute_global_topk_indices_and_lens.py
+        jobs:
+          910b/performance:
+            - tests/performance/functions/test_compute_global_topk_indices_and_lens.py
+          910b/triton:
+            - tests/functions/test_compute_global_topk_indices_and_lens.py
+      - paths:
+          - mojo_opset/kernels/npu_a5_triton/compute_global_topk_indices_and_lens.py
+        jobs:
+          950/performance:
+            - tests/performance/functions/test_compute_global_topk_indices_and_lens.py
+          950/triton:
+            - tests/functions/test_compute_global_topk_indices_and_lens.py
+      - paths:
+          - tests/functions/test_compute_global_topk_indices_and_lens.py
+        jobs:
+          910b/triton:
+            - tests/functions/test_compute_global_topk_indices_and_lens.py
+          950/triton:
+            - tests/functions/test_compute_global_topk_indices_and_lens.py
+      - paths:
+          - tests/performance/functions/test_compute_global_topk_indices_and_lens.py
+        jobs:
+          910b/performance:
+            - tests/performance/functions/test_compute_global_topk_indices_and_lens.py
+          950/performance:
+            - tests/performance/functions/test_compute_global_topk_indices_and_lens.py
   dequant:
     rules:
       - paths:

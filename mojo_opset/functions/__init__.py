@@ -11,6 +11,7 @@ from .attention import varlen_fa_infer
 from .combine_topk_swa_indices import combine_topk_swa_indices
 from .convolution import causal_conv1d
 from .convolution import causal_conv1d_update_state_infer
+from .compute_global_topk_indices_and_lens import compute_global_topk_indices_and_lens
 from .fill_short_context_topk import fill_short_context_topk
 from .flex_attention import flex_attention
 from .flex_attention_v2 import flex_attention_v2
@@ -88,6 +89,7 @@ __all__ = [
     "causal_conv1d",
     "causal_conv1d_update_state_infer",
     "combine_topk_swa_indices",
+    "compute_global_topk_indices_and_lens",
     "dequant",
     "dequant_swiglu_quant",
     "diffusion_attention",
