@@ -98,7 +98,7 @@ def select_test_paths_for_changes(
                     _log(f"full suite: {path} marks {job_key} full")
                     return list(_FULL_SUITE_PATHS)
                 for test_file in tests or ():
-                    if not test_file.startswith(("tests/functions/", "tests/modules/")):
+                    if not test_file.startswith(("tests/functions/", "tests/modules/", "tests/distributed/")):
                         continue
                     if not Path(test_file).is_file():
                         _log(f"full suite: {job_key} selects missing file {test_file}")

@@ -42,7 +42,7 @@ and 950PR native lib packages; runtime dispatch loads only the matching provider
 Both lib packages must provide wheels for the installation's Python/CPU platform.
 
 After an editable install, compile and install the required native lib with
-`bash build.sh npu_a2` in the matching toolchain environment. Python/Triton-only
+`bash build.sh --native npu_a2` in the matching toolchain environment. Python/Triton-only
 development does not require compiling native code.
 See the [native build guide](native/README.md) for build and release commands.
 

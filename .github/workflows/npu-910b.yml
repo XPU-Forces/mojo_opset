@@ -191,7 +191,7 @@ jobs:
           source "$MOJO_CI_WORK_DIR/venv/bin/activate"
           python -m pip install 'cmake>=3.18,<4'
           export SOC_VERSION=Ascend910B3
-          bash build.sh npu_a2
+          bash build.sh --native npu_a2
           python -c 'import mojo_opset_lib.npu_a2._native'
 
       - name: Run accuracy and bitwise tests

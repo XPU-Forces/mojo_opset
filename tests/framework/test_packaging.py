@@ -221,7 +221,7 @@ def test_native_build_selection_retention_and_non_npu_isolation(mocked_native_bu
     subset = subprocess.run(["bash", str(script), "npu_a2", "varlen_fa,second"], capture_output=True, text=True)
     assert subset.returncode == 0 and "-DMOJO_NATIVE_OP=varlen_fa,second" in subset.stdout
     partial_wheel = subprocess.run(
-        ["bash", str(ROOT / "build.sh"), "npu_a2", "--ops", "rope_fwd,rope_bwd", "--wheel"],
+        ["bash", str(ROOT / "build.sh"), "--native", "npu_a2", "--ops", "rope_fwd,rope_bwd", "--wheel"],
         capture_output=True, text=True,
     )
     assert partial_wheel.returncode == 2 and "complete provider" in partial_wheel.stderr
@@ -646,23 +646,26 @@ def test_editable_installs_and_release_script(packaging_tree, tmp_path):
     for provider in (None, "npu_a2"):
         shutil.rmtree(packaging_tree / "dist", ignore_errors=True)
         (packaging_tree / "native-build-calls").unlink(missing_ok=True)
-        args = [provider, "--wheel"] if provider else ["--wheel"]
+        args = ["--native", provider, "--wheel"] if provider else ["--wheel"]
         rel = run_release(*args)
         assert rel.returncode == 0, rel.stdout + rel.stderr
         assert list((packaging_tree / "dist").glob("*.whl")) == [_wheel(packaging_tree, provider)]
 
-    # Existing dist/ artifacts are preserved and compile/provider errors propagate.
+    # Existing dist/ artifacts are preserved and compile/provider/CLI errors propagate.
     previous = packaging_tree / "dist/previous.whl"
     previous.write_bytes(b"preserve release")
-    preserved = run_release("npu_a2", "--wheel")
+    preserved = run_release("--native", "npu_a2", "--wheel")
     assert preserved.returncode != 0 and "dist/ already contains release artifacts" in preserved.stderr
     assert previous.read_bytes() == b"preserve release"
 
     shutil.rmtree(packaging_tree / "dist")
-    assert run_release("all", "--wheel").returncode != 0
-    assert run_release("npu_a2", "--wheel", failure="npu_a2").returncode != 0
+    assert run_release("npu_a2", "--wheel").returncode != 0
+    assert run_release("--native", "all", "--wheel").returncode != 0
+    assert run_release("--native", "npu_a2", "--dist", "npu_a2", "--wheel").returncode != 0
+    assert run_release("--native", "npu_a2", "--dist", "npu_a2", "--ops", "rope_fwd").returncode != 0
+    assert run_release("--native", "npu_a2", "--wheel", failure="npu_a2").returncode != 0
 
-    # Development build (`bash build.sh <provider>` without --wheel) installs editable lib without touching dist/.
+    # Development builds (no --wheel): default installs editable main package; --native installs editable lib without touching dist/.
     # Build a disposable --without-pip venv and expose a `python` wrapper delegating `-m pip` to host pip --python.
     dev_venv = tmp_path / "dev-venv"
     subprocess.run([sys.executable, "-m", "venv", "--system-site-packages", "--without-pip", str(dev_venv)], check=True, capture_output=True)
@@ -679,7 +682,11 @@ def test_editable_installs_and_release_script(packaging_tree, tmp_path):
     dist.mkdir()
     marker = dist / "previous.whl"
     marker.write_bytes(b"preserve wheel")
-    dev_res = run_release("npu_a2", extra_env={"PATH": str(shim_dir) + os.pathsep + os.environ["PATH"]})
+    dev_env = {"PATH": str(shim_dir) + os.pathsep + os.environ["PATH"]}
+    py_dev_res = run_release(extra_env=dev_env)
+    assert py_dev_res.returncode == 0, py_dev_res.stdout + py_dev_res.stderr
+    assert marker.read_bytes() == b"preserve wheel" and list(dist.iterdir()) == [marker]
+    dev_res = run_release("--native", "npu_a2", extra_env=dev_env)
     assert dev_res.returncode == 0, dev_res.stdout + dev_res.stderr
     assert marker.read_bytes() == b"preserve wheel" and list(dist.iterdir()) == [marker]
     spec_check = subprocess.run(

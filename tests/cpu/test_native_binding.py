@@ -84,7 +84,7 @@ def test_launcher_selection_caching_and_rebuild_diagnostics(native_binding, monk
         else:
             monkeypatch.setitem(sys.modules, module_name, ModuleType("_native"))
             monkeypatch.setattr(torch._C, "_dispatch_has_kernel_for_dispatch_key", lambda qn, key: False)
-        with pytest.raises(ImportError, match=f"build.sh {provider}"):
+        with pytest.raises(ImportError, match=f"build.sh --native {provider}"):
             load_for_op()
 
     if wrapper is swa:
@@ -93,7 +93,7 @@ def test_launcher_selection_caching_and_rebuild_diagnostics(native_binding, monk
     monkeypatch.setitem(sys.modules, package_name, None)
     with pytest.raises(ImportError, match=re.escape(package_name + "._native")) as exc_info:
         load_for_op()
-    assert f"bash build.sh {provider}" in str(exc_info.value)
+    assert f"bash build.sh --native {provider}" in str(exc_info.value)
     assert isinstance(exc_info.value.__cause__, ImportError)
 
 

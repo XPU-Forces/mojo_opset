@@ -67,7 +67,7 @@ def load_ops(
     except (ImportError, AttributeError) as error:
         raise ImportError(
             f"Native extension {module} could not be loaded or does not register "
-            f"{namespace} operators {', '.join(symbols)}. Build and install it: bash build.sh {provider}"
+            f"{namespace} operators {', '.join(symbols)}. Build and install it: bash build.sh --native {provider}"
         ) from error
 
 
