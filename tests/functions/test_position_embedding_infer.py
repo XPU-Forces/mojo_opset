@@ -164,3 +164,41 @@ def test_vision_rope_2d_infer_accuracy(accuracy_backend, grid, dtype):
     impl, _, device = accuracy_backend
     inputs = make_vision(grid, dtype, device)
     check_dual_reference(F.vision_rope_2d_infer, inputs, implementation=impl, backward=False)
+
+
+@pytest.mark.api("functions.rope_infer")
+@pytest.mark.accuracy
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
+@pytest.mark.parametrize("inverse", [False, True])
+@pytest.mark.parametrize(
+    "x_shape,cos_shape,head_first",
+    [
+        ((2, 65, 4, 256), (2, 65, 96), False),
+        ((129, 4, 256), (1, 129, 96), False),
+        ((4, 129, 128), (1, 129, 48), True),
+    ],
+)
+def test_rope_infer_single_and_inverse(
+    accuracy_backend, operator_test, dtype, inverse, x_shape, cos_shape, head_first
+):
+    impl, target, device = accuracy_backend
+    selected = operator_test["rope_infer"]
+    if selected != "torch" and not (selected == "triton" and target.startswith("npu.a5")):
+        pytest.skip("rope_infer with k=None or inverse=True targets A5 Triton and Torch")
+    torch.manual_seed(202616)
+    q = torch.randn(x_shape, dtype=dtype, device=device)
+    half_shape = (*cos_shape[:-1], cos_shape[-1] // 2)
+    angles = torch.randn(half_shape, dtype=torch.float32, device=device)
+    angles = torch.cat((angles, angles), dim=-1)
+    cos, sin = angles.cos(), angles.sin()
+    out = F.rope_infer(q, None, cos, sin, head_first=head_first, inverse=inverse, implementation=impl)
+    assert isinstance(out, torch.Tensor) and out.shape == x_shape and out.dtype == dtype
+    check_dual_reference(
+        lambda x, c, s, *, implementation: F.rope_infer(
+            x, None, c, s, head_first=head_first, inverse=inverse, implementation=implementation
+        ),
+        (q, cos, sin),
+        implementation=impl,
+        backward=False,
+    )
+

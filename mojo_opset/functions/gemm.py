@@ -1,10 +1,13 @@
 """Trainable grouped GEMM and forward-only dense/quantized GEMMs."""
 
+from typing import Optional
+
 import torch
 
 from torch.autograd.function import once_differentiable
 
 from ._checks import _require_inference
+from ._checks import _tensors_overlap
 from ._dispatch import load_impl
 
 
@@ -62,7 +65,9 @@ def mxfp4_gemm(
                        output_dtype, c, alpha, recipe, compiled_dims, implementation)
 
 
-def _check_group_gemm(input, weight, group_list, trans_weight):
+def _check_group_gemm(input, weight, group_list, trans_weight, group_list_type="counts", out_buf=None):
+    if group_list_type not in ("counts", "prefix"):
+        raise ValueError(f"group_list_type must be 'counts' or 'prefix', got {group_list_type!r}")
     if input.ndim != 2 or weight.ndim != 3 or group_list.ndim != 1:
         raise ValueError("expected input [M,K], weight [G,K,N], and group_list [G]")
     if weight.shape[0] != group_list.numel() or input.shape[1] != weight.shape[2 if trans_weight else 1]:
@@ -71,6 +76,20 @@ def _check_group_gemm(input, weight, group_list, trans_weight):
         raise ValueError("input and weight must share device and dtype")
     if group_list.dtype not in (torch.int32, torch.int64):
         raise ValueError("group_list must contain integer row counts")
+    if out_buf is not None:
+        n = weight.shape[1 if trans_weight else 2]
+        if (
+            out_buf.device != input.device
+            or out_buf.dtype != input.dtype
+            or not out_buf.is_contiguous()
+            or out_buf.ndim != 2
+            or out_buf.shape[0] < input.shape[0]
+            or out_buf.shape[1] != n
+        ):
+            raise ValueError("out_buf must be contiguous [>=M, N] matching input device and dtype")
+        out_view = out_buf[: input.shape[0]] if out_buf.shape[0] > input.shape[0] else out_buf
+        if any(_tensors_overlap(out_view, inp) for inp in (input, weight, group_list)):
+            raise ValueError("out_buf must not overlap with input tensors")
 
 
 class GroupGemmFunction(torch.autograd.Function):
@@ -90,21 +109,138 @@ class GroupGemmFunction(torch.autograd.Function):
         return dx, dw, None, None, None, None
 
 
-def group_gemm(input, weight, group_list, *, trans_weight=False, implementation=None):
+class _GroupGemmPrefixFunction(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, input, weight, group_list, trans_weight, implementation):
+        _check_group_gemm(input, weight, group_list, trans_weight, "prefix", None)
+        forward, ctx.backward_kernel = load_impl("group_gemm", implementation, require_backward=True)
+        if not getattr(forward, "_supports_prefix_and_out", False):
+            raise NotImplementedError(
+                f"group_gemm backend {implementation or 'default'} does not support group_list_type='prefix'"
+            )
+        ctx.save_for_backward(input, weight, group_list)
+        ctx.trans_weight = trans_weight
+        return forward(input, weight, group_list, trans_weight, "prefix", None)
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx, grad):
+        input, weight, group_list = ctx.saved_tensors
+        dx, dw = ctx.backward_kernel(
+            grad, input, weight, group_list, ctx.trans_weight, *ctx.needs_input_grad[:2], group_list_type="prefix"
+        )
+        return dx, dw, None, None, None
+
+
+def group_gemm(
+    input: torch.Tensor,
+    weight: torch.Tensor,
+    group_list: torch.Tensor,
+    *,
+    trans_weight: bool = False,
+    group_list_type: str = "counts",
+    out_buf: Optional[torch.Tensor] = None,
+    implementation: Optional[str] = None,
+) -> torch.Tensor:
     """Multiply row groups by [G,K,N] weights, or [G,N,K] when transposed.
 
-    group_list contains nonnegative row counts summing to M. Training uses
-    the selected backend's backward; inference requires only its forward.
-    Input and weight gradients are supported when the backend declares them.
+    ``group_list`` contains nonnegative row counts summing to ``M`` when
+    ``group_list_type="counts"`` (default), or inclusive cumulative row counts
+    with ``M >= group_list[-1]`` when ``group_list_type="prefix"`` (supported
+    by ``torch`` and A5 ``native`` backends; zero-host-sync on oversized
+    capacity buffers). Optional ``out_buf`` writes directly into a contiguous
+    ``[>=M, N]`` buffer when autograd is not required.
     """
-    return GroupGemmFunction.apply(
-        input,
-        weight,
-        group_list,
-        trans_weight,
-        implementation,
-        torch.is_grad_enabled() and (input.requires_grad or weight.requires_grad),
-    )
+    require_backward = torch.is_grad_enabled() and (input.requires_grad or weight.requires_grad)
+    if group_list_type == "counts" and out_buf is None:
+        return GroupGemmFunction.apply(
+            input,
+            weight,
+            group_list,
+            trans_weight,
+            implementation,
+            require_backward,
+        )
+    if out_buf is not None and require_backward:
+        raise ValueError("out_buf is supported only when autograd is not required")
+    if not require_backward:
+        _check_group_gemm(input, weight, group_list, trans_weight, group_list_type, out_buf)
+        forward, _ = load_impl("group_gemm", implementation)
+        if not getattr(forward, "_supports_prefix_and_out", False):
+            raise NotImplementedError(
+                f"group_gemm backend {implementation or 'default'} does not support "
+                f"group_list_type={group_list_type!r} or out_buf"
+            )
+        return forward(input, weight, group_list, trans_weight, group_list_type, out_buf)
+    return _GroupGemmPrefixFunction.apply(input, weight, group_list, trans_weight, implementation)
+
+
+def group_gemm_wgrad(
+    input: torch.Tensor,
+    grad_output: torch.Tensor,
+    group_list: torch.Tensor,
+    *,
+    trans_weight: bool = False,
+    group_list_type: str = "counts",
+    out: Optional[torch.Tensor] = None,
+    accumulate: bool = False,
+    output_dtype: Optional[torch.dtype] = None,
+    implementation: Optional[str] = None,
+) -> torch.Tensor:
+    """Compute grouped weight gradient (K-grouped GEMM) for explicit backward pipelines.
+
+    Computes per-group ``input[s:e].T @ grad_output[s:e]`` (shape ``[E, K, N]``)
+    when ``trans_weight=False``, or ``grad_output[s:e].T @ input[s:e]`` (shape
+    ``[E, N, K]``) when ``trans_weight=True``.
+
+    Supports three output modes on backends with ``out`` / ``accumulate``:
+    - ``out=None`` (default): allocates a fresh tensor of ``output_dtype`` (defaults
+      to ``input.dtype``), non-atomic overwrite with empty groups zeroed.
+    - ``out=<buffer>, accumulate=False``: non-atomic overwrite into caller's
+      contiguous ``[E, M, N]`` buffer (``input.dtype`` or ``float32``), zeroing
+      empty groups.
+    - ``out=<fp32 buffer>, accumulate=True``: in-place FP32 accumulation into
+      caller's contiguous ``float32`` buffer, leaving empty groups unchanged.
+    """
+    _require_inference("group_gemm_wgrad", input, grad_output, group_list, out)
+    if group_list_type not in ("counts", "prefix"):
+        raise ValueError(f"group_list_type must be 'counts' or 'prefix', got {group_list_type!r}")
+    if input.ndim != 2 or grad_output.ndim != 2 or group_list.ndim != 1:
+        raise ValueError("expected input [M, K], grad_output [M, N], and group_list [E]")
+    if input.shape[0] != grad_output.shape[0]:
+        raise ValueError("input and grad_output must share row count M")
+    if input.device != grad_output.device or input.dtype != grad_output.dtype:
+        raise ValueError("input and grad_output must share device and dtype")
+    if group_list.dtype not in (torch.int32, torch.int64):
+        raise ValueError("group_list must contain int32 or int64 values")
+
+    e = group_list.shape[0]
+    m, n = (grad_output.shape[1], input.shape[1]) if trans_weight else (input.shape[1], grad_output.shape[1])
+
+    if out is not None:
+        if (
+            out.device != input.device
+            or not out.is_contiguous()
+            or out.ndim != 3
+            or tuple(out.shape) != (e, m, n)
+            or out.dtype not in (input.dtype, torch.float32)
+        ):
+            raise ValueError(f"out must be contiguous {input.dtype}/float32 [{e}, {m}, {n}] on input device")
+        if output_dtype is not None and output_dtype != out.dtype:
+            raise ValueError(f"output_dtype ({output_dtype}) conflicts with out.dtype ({out.dtype})")
+        if any(_tensors_overlap(out, inp) for inp in (input, grad_output, group_list)):
+            raise ValueError("out must not overlap with input tensors")
+        resolved_dtype = out.dtype
+    else:
+        resolved_dtype = input.dtype if output_dtype is None else output_dtype
+        if resolved_dtype not in (input.dtype, torch.float32):
+            raise ValueError(f"output_dtype must be {input.dtype} or torch.float32, got {resolved_dtype}")
+
+    if accumulate and (out is None or out.dtype != torch.float32):
+        raise ValueError("accumulate=True requires a contiguous float32 out buffer")
+
+    forward, _ = load_impl("group_gemm_wgrad", implementation)
+    return forward(input, grad_output, group_list, trans_weight, group_list_type, out, accumulate, resolved_dtype)
 
 
 def quant_gemm(

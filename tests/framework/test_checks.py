@@ -65,6 +65,7 @@ def test_selection_config_errors_and_composite_requirements(monkeypatch):
     "implementation,target,dtype,dim,skipped",
     [
         ("native", "npu.a5.950pr", torch.bfloat16, 128, False),
+        ("native", "npu.a5.950pr", torch.bfloat16, 256, False),
         ("native", "npu.a5.950dt", torch.float32, 128, True),
         ("native", "npu.a5.950pr", torch.bfloat16, 96, True),
         ("triton", "npu.a5.950pr", torch.float32, 96, False),
@@ -73,7 +74,7 @@ def test_selection_config_errors_and_composite_requirements(monkeypatch):
 def test_a5_native_swa_case_selection(implementation, target, dtype, dim, skipped):
     backend = (implementation, target, "npu")
     if skipped:
-        with pytest.raises(pytest.skip.Exception, match="BF16 head_dim=128"):
+        with pytest.raises(pytest.skip.Exception, match=r"BF16 head_dim in \(128, 256\)"):
             check_swa_case(backend, dtype=dtype, dim=dim)
     else:
         assert check_swa_case(backend, dtype=dtype, dim=dim) == implementation
@@ -500,6 +501,19 @@ def test_review_regressions_precision_and_cache(tmp_path, monkeypatch):
     assert abs((pen_out[0, 1] - pen_out[0, 0]).item() - 1e-9) < 1e-15
 
 
+def test_native_build_changes_select_only_native_backends():
+    from tests._runner import _load_selection_rules, select_test_paths_for_changes
+
+    rules = _load_selection_rules()
+    for path in ("native/CMakeLists.txt", "native/cmake/npu.cmake", "native/build.sh"):
+        for target in ("npu.a2", "npu.a5.950pr"):
+            selected = select_test_paths_for_changes([path], target=target, implementation="native", rules=rules)
+            assert selected == ["tests/functions", "tests/modules"], (path, target)
+            for implementation in ("triton", "torch_npu", "unic"):
+                selected = select_test_paths_for_changes([path], target=target, implementation=implementation, rules=rules)
+                assert selected is None, (path, target, implementation)
+
+
 def test_runner_sharding_selection_and_ref_device(monkeypatch):
     import types
     from tests._runner import GroupedShard, build_parser, select_test_paths
@@ -521,24 +535,70 @@ def test_runner_sharding_selection_and_ref_device(monkeypatch):
         counts.append(len(cur))
     assert sum(counts) == 25 and max(counts) <= 9
 
-    # 2. select_test_paths uses CI selection rules and fails closed on unmapped native/shared paths.
+    # 2. select_test_paths is table-driven: unmapped paths are ignored, common full-run
+    #    triggers run the suite, and empty selections skip the job.
     from tests._runner import select_test_paths_for_changes
 
     assert select_test_paths(None) == ["tests/functions", "tests/modules"]
     assert select_test_paths_for_changes(["tests/functions/test_gemm.py"], target="npu.a2", implementation="triton") == [
         "tests/functions/test_gemm.py"
     ]
-    # Unmapped native/src change alongside an operator test must fail closed to full suite (never silently drop).
+    # Unmapped paths are ignored (logged) instead of failing closed.
     assert select_test_paths_for_changes(
         ["native/src/npu_a2/unmapped_flash_bwd.cpp", "tests/functions/test_gemm.py"],
         target="npu.a2",
         implementation="native",
-    ) == ["tests/functions", "tests/modules"]
-    # Shared native header mapped to 'full' must also trigger full suite.
+    ) == ["tests/functions/test_gemm.py"]
+    assert select_test_paths_for_changes(["docs/guide.md"], target="npu.a2", implementation="triton") is None
+    # Shared config and registration files must not pull in unrelated operator tests.
+    for arch in ("a2", "a5"):
+        assert select_test_paths_for_changes(
+            [
+                "mojo_opset/functions/__init__.py",
+                "mojo_opset/kernels/torch/__init__.py",
+                f"mojo_opset/config/npu_{arch}.yaml",
+                f"mojo_opset/kernels/npu_{arch}_triton/__init__.py",
+                f"mojo_opset/kernels/npu_{arch}_triton/gelu.py",
+            ],
+            target=f"npu.{arch}",
+            implementation="triton",
+        ) == ["tests/functions/test_gelu.py", "tests/modules/test_activation.py"]
+    # Shared native headers and the common full-run triggers must run the full suite.
     assert select_test_paths_for_changes(
         ["native/src/npu_a2/common/torch_utils.h", "tests/functions/test_gemm.py"],
         target="npu.a2",
         implementation="native",
+    ) == ["tests/functions", "tests/modules"]
+    for infra in ("tests/_runner.py", "pyproject.toml", "tests/conftest.py"):
+        assert select_test_paths_for_changes([infra], target="npu.a2", implementation="triton") == [
+            "tests/functions", "tests/modules"
+        ]
+    # Wildcard job keys in common rules match concrete targets and implementations.
+    assert select_test_paths_for_changes(
+        ["x.py"],
+        target="npu.a2",
+        implementation="triton",
+        rules=[{"paths": ["x.py"], "jobs": {"910b/*": "full"}}],
+    ) == ["tests/functions", "tests/modules"]
+    assert select_test_paths_for_changes(
+        ["x.py"],
+        target="npu.a2",
+        implementation="triton",
+        rules=[{"paths": ["x.py"], "jobs": {"950/*": "full"}}],
+    ) is None
+    # Jobs the change does not map onto skip instead of running the full suite.
+    assert select_test_paths_for_changes(
+        ["mojo_opset/kernels/npu_a5_triton/gelu.py"], target="npu.a2", implementation="triton"
+    ) is None
+    assert select_test_paths_for_changes(
+        ["tests/ci/test_selection_public.yaml"], target="npu.a2", implementation="triton"
+    ) is None
+    # Stale rules selecting deleted files fail closed.
+    assert select_test_paths_for_changes(
+        ["mojo_opset/functions/gelu.py"],
+        target="npu.a2",
+        implementation="triton",
+        rules=[{"paths": ["mojo_opset/functions/gelu.py"], "jobs": {"910b/triton": ["tests/functions/gone.py"]}}],
     ) == ["tests/functions", "tests/modules"]
     args = build_parser().parse_args(["--target", "npu.a5.950pr", "--devices", "0,1", "--ref-device", "device"])
     assert args.target == "npu.a5.950pr" and args.devices == "0,1" and args.ref_device == "device"

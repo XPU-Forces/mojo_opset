@@ -41,13 +41,20 @@ def rms_norm_infer(
     weight: torch.Tensor,
     eps: float = 1e-5,
     *,
+    weight_bf16: bool = False,
     implementation: Optional[str] = None,
 ) -> torch.Tensor:
     """Forward-only RMSNorm; use rms_norm() for training."""
     if weight is None:
         raise ValueError("rms_norm_infer requires weight")
+    if not isinstance(weight_bf16, bool):
+        raise TypeError("weight_bf16 must be a bool")
     _validate_norm(x, weight, None, eps, "rms_norm_infer")
     forward, _ = load_impl("rms_norm_infer", implementation)
+    if weight_bf16:
+        if not getattr(forward, "supports_weight_bf16", False):
+            raise NotImplementedError("rms_norm_infer with weight_bf16=True is currently supported on A5 Triton and Torch")
+        return forward(x, weight, float(eps), True)
     return forward(x, weight, float(eps))
 
 
@@ -113,13 +120,31 @@ def residual_add_rms_norm_infer(
     eps: float = 1e-5,
     *,
     norm_pos: str = "pre",
+    weight_bf16: bool = False,
+    out_dtype: Optional[torch.dtype] = None,
     implementation: Optional[str] = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Return (rms_norm(x + residual), sum) for pre, or (normed, normed) for post."""
+    if not isinstance(weight_bf16, bool):
+        raise TypeError("weight_bf16 must be a bool")
+    if out_dtype is not None and out_dtype not in (torch.float16, torch.bfloat16, torch.float32, torch.float64):
+        raise ValueError(f"Unsupported out_dtype: {out_dtype}")
     _validate_norm(x, weight, None, eps, "residual_add_rms_norm_infer")
-    _validate_residual(x, residual, norm_pos)
+    if norm_pos not in ("pre", "post"):
+        raise ValueError("norm_pos must be 'pre' or 'post'")
+    if residual.shape != x.shape or residual.device != x.device or not residual.is_floating_point():
+        raise ValueError("residual must have the same shape and device as input and be floating point")
+    _require_inference("residual normalization", residual)
     if weight is None:
         raise ValueError("residual_add_rms_norm_infer requires weight")
     forward, _ = load_impl("residual_add_rms_norm_infer", implementation)
-    output, summed = forward(x, residual, weight, float(eps))
+    if not weight_bf16 and out_dtype is None and x.dtype == residual.dtype:
+        output, summed = forward(x, residual, weight, float(eps))
+    else:
+        if not getattr(forward, "supports_mixed_precision", False):
+            raise NotImplementedError(
+                "residual_add_rms_norm_infer with weight_bf16, out_dtype, or mixed residual dtype "
+                "is currently supported on A5 Triton and Torch"
+            )
+        output, summed = forward(x, residual, weight, float(eps), weight_bf16, out_dtype)
     return output, summed if norm_pos == "pre" else output

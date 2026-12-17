@@ -99,6 +99,31 @@ def _group_wgrad_fake(dy, input, counts, trans_weight=False):
     return input.new_empty(out_shape)
 
 
+def group_gemm_wgrad_fwd(
+    input,
+    grad_output,
+    group_list,
+    trans_weight=False,
+    group_list_type="counts",
+    out=None,
+    accumulate=False,
+    output_dtype=None,
+):
+    if input.dtype == torch.float32:
+        raise NotImplementedError("NPU grouped matmul does not support float32")
+    if (
+        group_list_type != "counts"
+        or out is not None
+        or accumulate
+        or (output_dtype is not None and output_dtype != input.dtype)
+    ):
+        raise NotImplementedError(
+            "npu_torch_npu group_gemm_wgrad only supports group_list_type='counts', "
+            "out=None, accumulate=False, and output_dtype=input.dtype"
+        )
+    return _group_wgrad(grad_output, input, group_list, trans_weight)
+
+
 def group_gemm_bwd(dy, input, weight, group_list, trans_weight, need_input, need_weight):
     dx = group_gemm_fwd(dy.contiguous(), weight, group_list, not trans_weight) if need_input else None
     dw = _group_wgrad(dy, input, group_list, trans_weight) if need_weight else None

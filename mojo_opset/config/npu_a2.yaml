@@ -3,23 +3,30 @@ npu.a2:
   causal_conv1d: triton
   causal_conv1d_fwd: triton
   causal_conv1d_update_state_infer: triton
+  combine_topk_swa_indices: triton
   dequant: triton
   dequant_swiglu_quant: torch_npu
   diffusion_attention: triton
   dynamic_quant: triton
   embedding_nf4_dequant: triton
+  fill_short_context_topk: triton
   flash_attention: triton
   flash_attention_infer: triton
   flex_attention: triton
   flex_attention_v2: triton
   gelu: triton
   group_gemm: triton
+  group_gemm_wgrad: triton
   group_rms_norm_infer: triton
+  hc_collapse: triton
+  indexed_gate_infer: triton
   join_prob_reject_sampling: triton
   layer_norm_infer: triton
   layer_norm_quant: torch_npu
   lightning_indexer: triton
+  mhc_post: triton
   moe_dynamic_quant: triton
+  moe_finalize_routing: triton
   multimodal_rope_infer: triton
   n_gram_decode: triton
   n_gram_prefill: triton
@@ -38,14 +45,17 @@ npu.a2:
   residual_add_rms_norm_infer: triton
   residual_add_rms_norm_quant: torch_npu
   rms_norm: triton
+  rms_norm_indexed_scale_shift: triton
   rms_norm_infer: triton
   rms_norm_quant: torch_npu
   rope: triton
   rope_cos_sin: triton
   rope_infer: triton
+  rope_quant_insert: triton
   rotate_activation: torch
   sdpa_infer: triton
   silu: triton
+  situ_and_mul: triton
   static_quant: triton
   store_lowrank: triton
   store_paged_kv_cache: triton

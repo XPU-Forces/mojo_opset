@@ -8,6 +8,7 @@ OPS = {
     "mxfp4_gemm": "dense_gemm",
     "native_swa_infer": "swa",
     "swa": "swa",
+    "swa_infer": "swa",
     "topk_infer": "topk",
 }
 
