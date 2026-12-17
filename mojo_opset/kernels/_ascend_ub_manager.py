@@ -23,14 +23,9 @@ import warnings
 
 import torch
 import triton
-from triton.runtime import driver
 
 # Ascend Triton launch limits (see fla/modules/activations/triton_ascend.py).
 ASCEND_MAX_GRID_DIM = 65535
-# per-launch block-count budget for host-chunked grid launches.
-ASCEND_LAUNCH_BLOCK_BUDGET = 4096
-# legacy fused kernel byte cap (65536 // fp16 element size).
-_FALLBACK_MAX_FUSED_BLOCK = 65536 // 2
 # conservative UB fallback when runtime detection is unavailable (64 KiB).
 _FALLBACK_UB_CAPACITY_BITS = 65536 * 8
 
@@ -392,76 +387,6 @@ def compute_ub_block_size(
     return block
 
 
-def compute_vocab_block_size(
-    vocab_size: int,
-    num_rows: int,
-    memory_multiplier: float,
-    *,
-    safety_margin: float = 0.9,
-    max_block: int = 8192,
-    fallback: int = 2048,
-) -> int:
-    """UB-safe vocab tile size respecting Ascend grid dim0 limit."""
-    ub_block = compute_ub_block_size(
-        dim_size=vocab_size,
-        memory_multiplier=memory_multiplier,
-        safety_margin=safety_margin,
-        fallback=fallback,
-    )
-    max_splits = max(1, ASCEND_MAX_GRID_DIM // max(num_rows, 1))
-    grid_min = triton.next_power_of_2((vocab_size + max_splits - 1) // max_splits)
-    return min(max(ub_block, grid_min), max_block)
-
-
-def compute_elementwise_block_size(
-    n_elements: int,
-    memory_multiplier: float = 2.5,
-    *,
-    safety_margin: float = 0.9,
-    min_block: int = 1024,
-    fallback: int | None = None,
-) -> int:
-    """UB-safe block size for elementwise kernels under grid limit."""
-    if fallback is None:
-        fallback = _FALLBACK_MAX_FUSED_BLOCK
-    ub_block = compute_ub_block_size(
-        dim_size=n_elements,
-        memory_multiplier=memory_multiplier,
-        safety_margin=safety_margin,
-        fallback=fallback,
-    )
-    grid_min = max(min_block, triton.next_power_of_2((n_elements + ASCEND_MAX_GRID_DIM - 1) // ASCEND_MAX_GRID_DIM))
-    return min(ub_block, grid_min)
-
-
-def compute_activation_block_size(
-    total_elements: int,
-    is_backward: bool,
-    *,
-    max_grid: int = ASCEND_MAX_GRID_DIM,
-    max_core_dim: int = 65535,
-    safety_margin: float = 0.9,
-    max_block: int = 2048,
-    memory_multiplier: float | None = None,
-) -> int:
-    """UB-safe block size for flattened activation kernels."""
-    if memory_multiplier is None:
-        memory_multiplier = 6.0 if is_backward else 3.0
-    block = compute_ub_block_size(
-        dim_size=total_elements,
-        memory_multiplier=memory_multiplier,
-        safety_margin=safety_margin,
-        fallback=2048,
-        min_block=256,
-        max_block=max_block,
-    )
-    block = min(block, max_core_dim // 8)
-    if triton.cdiv(total_elements, block) > max_grid:
-        block = triton.cdiv(total_elements, max_grid)
-        block = max(triton.next_power_of_2(block), 1)
-    return block
-
-
 def compute_row_tile_block_size(
     row_dim: int,
     fixed_dim: int,
@@ -500,113 +425,3 @@ def compute_row_tile_block_size(
     if max_block is not None:
         block = min(block, max_block)
     return block
-
-
-def max_grid_axis_chunks(axis_size: int, other_grid_product: int, *, max_grid: int = ASCEND_MAX_GRID_DIM) -> int:
-    """Max launch chunks along one grid axis while keeping the product <= max_grid."""
-    return max(1, max_grid // max(other_grid_product, 1))
-
-
-def compute_grid_limited_tile_size(
-    axis_size: int,
-    other_grid_product: int,
-    ub_safe_block: int,
-    *,
-    max_grid: int = ASCEND_MAX_GRID_DIM,
-    min_block: int = 1,
-) -> int:
-    """Pick a UB-safe tile size; host-side chunking handles grid overflow."""
-    return max(min_block, min(ub_safe_block, axis_size))
-
-
-def iter_axis_launch_chunks(axis_size: int, other_grid_product: int, *, max_grid: int = ASCEND_MAX_GRID_DIM):
-    """Yield ``(offset, chunk_len)`` for host-side grid-axis tiling."""
-    max_chunks = max_grid_axis_chunks(axis_size=axis_size, other_grid_product=other_grid_product, max_grid=max_grid)
-    for offset in range(0, axis_size, max_chunks):
-        yield offset, min(max_chunks, axis_size - offset)
-
-
-def get_npu_properties() -> dict:
-    """Return the triton NPU device properties dict for the current device."""
-    return driver.active.utils.get_device_properties(torch.npu.current_device())
-
-
-def _launch_grid_chunked_recursive(
-    kernel,
-    grid: tuple[int, ...],
-    offset_keys: tuple[str, ...],
-    kernel_kwargs: dict,
-    quanta: tuple[int, ...],
-    budget: int,
-    extra: dict,
-    lens: list[int],
-    ax: int,
-    prod_so_far: int,
-) -> None:
-    quantum = quanta[ax]
-    rest = prod_so_far * quantum
-    for size in grid[ax + 1:]:
-        rest *= size
-    for off_q, len_q in iter_axis_launch_chunks(
-        axis_size=triton.cdiv(grid[ax], quantum),
-        other_grid_product=rest,
-        max_grid=budget,
-    ):
-        offset = off_q * quantum
-        lens[ax] = min(len_q * quantum, grid[ax] - offset)
-        kernel_kwargs[offset_keys[ax]] = offset
-        if ax == len(grid) - 1:
-            kernel[tuple(lens)](**kernel_kwargs, **extra)
-        else:
-            _launch_grid_chunked_recursive(
-                kernel=kernel,
-                grid=grid,
-                offset_keys=offset_keys,
-                kernel_kwargs=kernel_kwargs,
-                quanta=quanta,
-                budget=budget,
-                extra=extra,
-                lens=lens,
-                ax=ax + 1,
-                prod_so_far=prod_so_far * len_q * quantum,
-            )
-
-
-def launch_grid_chunked(
-    kernel,
-    grid: tuple[int, ...],
-    *,
-    offset_keys: tuple[str, ...],
-    kernel_kwargs: dict,
-    quanta: tuple[int, ...] | None = None,
-    budget: int = ASCEND_LAUNCH_BLOCK_BUDGET,
-    compile_kwargs: dict | None = None,
-) -> None:
-    """Launch a triton kernel over `grid` in host-side chunks.
-
-    Ascend caps the number of blocks per launch,
-    so axes are chunked such that the per-launch block product stays within `budget`.
-    The global offset of each chunk is forwarded via `kernel_kwargs[offset_keys[ax]]`;
-    declare these args `do_not_specialize` in the kernel to avoid recompiles.
-    `quanta[ax]` snaps chunk boundaries of axis `ax` to multiples of that many blocks,
-    for grids packing several logical indices into one axis (e.g. ``nt * nc``).
-    Keeping the product within `budget` (<= `ASCEND_MAX_GRID_DIM`) also keeps every axis within the per-axis limit.
-    `compile_kwargs` is forwarded unchanged to each ``kernel[grid](...)`` launch.
-    """
-    dims = len(grid)
-    quanta = quanta or (1,) * dims
-    extra = compile_kwargs or {}
-    lens = [0] * dims
-
-    _launch_grid_chunked_recursive(
-        kernel=kernel,
-        grid=grid,
-        offset_keys=offset_keys,
-        kernel_kwargs=kernel_kwargs,
-        quanta=quanta,
-        budget=budget,
-        extra=extra,
-        lens=lens,
-        ax=0,
-        prod_so_far=1,
-    )

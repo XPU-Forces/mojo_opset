@@ -127,9 +127,11 @@ def _bwd_memory_multiplier(BD: int, *, recompute_output: bool = False) -> float:
 
 # BT candidates for runtime autotuning. BD is fixed by D (single-row UB budget) and
 # stays a wrapper-computed launch constant, so only BT varies.
-# fwd/bwd additionally carry EVEN_SHAPE in each config: it is a correctness flag
-# (mask-free load/store is only legal when every tile is full), so it must travel
-# with BT rather than be picked independently.
+# The fwd kernel additionally carries EVEN_SHAPE in each config: it is a correctness
+# flag (mask-free load/store is only legal when every tile is full), so it must travel
+# with BT rather than be picked independently. The bwd kernel is always masked: on A5
+# the mask-free bwd path locks autotune onto a slow BT (BT=2 at D=1024 vs BT=4 masked),
+# costing 9-24% at D=512/1024, so it is not offered there.
 _AUTOTUNE_BT_VALS = (1, 2, 4, 8, 16, 32, 64, 128)
 _AUTOTUNE_FWD_CONFIGS = [
     triton.Config({'BT': bt, 'EVEN_SHAPE': even})
@@ -137,9 +139,8 @@ _AUTOTUNE_FWD_CONFIGS = [
     for even in (False, True)
 ]
 _AUTOTUNE_BWD_CONFIGS = [
-    triton.Config({'BT': bt, 'EVEN_SHAPE': even})
+    triton.Config({'BT': bt})
     for bt in _AUTOTUNE_BT_VALS
-    for even in (False, True)
 ]
 
 
@@ -180,14 +181,10 @@ def _prune_bwd_configs(configs, nargs, **kwargs):
     estimate that may fail — e.g. D=1536 BWD: model says BT=4 is safe (mult=8.0) but
     actual UB demand is ~13.5x, so BT=4 overflows; BT=2 compiles and is auto-selected."""
     BD = kwargs['BD']
-    D = kwargs['D']
     T = kwargs['T']
     mult = _bwd_memory_multiplier(BD=BD, recompute_output=bool(kwargs['RECOMPUTE_OUTPUT']))
     max_bt = _autotune_max_bt(BD=BD, memory_multiplier=mult, T=T)
-    even = (BD == D)
-    pruned = [c for c in configs
-              if c.kwargs['BT'] <= max_bt
-              and c.kwargs['EVEN_SHAPE'] == (even and T % c.kwargs['BT'] == 0)]
+    pruned = [c for c in configs if c.kwargs['BT'] <= max_bt]
     return pruned if pruned else [configs[0]]
 
 
@@ -371,7 +368,7 @@ def rms_norm_gated_fwd_kernel(
 
 
 # Key = exactly the prune inputs: D -> BD, RECOMPUTE_OUTPUT -> the large-BD memory
-# multiplier, T -> max_bt/EVEN_SHAPE. HAS_WEIGHT / HAS_BIAS / ACTIVATION change the
+# multiplier, T -> max_bt. HAS_WEIGHT / HAS_BIAS / ACTIVATION change the
 # compiled binary but not the chosen BT; the prune model covers their worst-case
 # UB demand instead (see _BWD_MEM_MULT).
 @triton.autotune(
@@ -405,7 +402,6 @@ def rms_norm_gated_bwd_kernel(
     HAS_WEIGHT: tl.constexpr,
     HAS_BIAS: tl.constexpr,
     RECOMPUTE_OUTPUT: tl.constexpr,
-    EVEN_SHAPE: tl.constexpr,
 ):
     """Grid-stride backward: each program owns a BT-row tile stream.
 
@@ -427,87 +423,50 @@ def rms_norm_gated_bwd_kernel(
     for i_t in range(i_s, NT, NS):
         rows = tl.cast(i_t, tl.int64) * BT + tl.arange(0, BT)
         row_off = rows[:, None] * D + cols[None, :]
-        if EVEN_SHAPE:
-            b_x = tl.load(x + row_off).to(tl.float32)
-        else:
-            mask = (rows < T)[:, None] & col_mask[None, :]
-            b_x = tl.load(x + row_off, mask=mask, other=0.0).to(tl.float32)
+        row_mask = rows < T
+        mask = row_mask[:, None] & col_mask[None, :]
+        b_x = tl.load(x + row_off, mask=mask, other=0.0).to(tl.float32)
 
-        if EVEN_SHAPE:
-            b_rstd = tl.load(rstd + rows)
-        else:
-            b_rstd = tl.load(rstd + rows, mask=rows < T, other=0.0)
+        b_rstd = tl.load(rstd + rows, mask=row_mask, other=0.0)
         b_xhat = b_x * b_rstd[:, None]
-        if not EVEN_SHAPE:
-            mask = (rows < T)[:, None] & col_mask[None, :]
-            b_xhat = tl.where(mask, b_xhat, 0.0)
+        b_xhat = tl.where(mask, b_xhat, 0.0)
 
         b_y = b_xhat * b_w[None, :] if HAS_WEIGHT else b_xhat
         if HAS_BIAS:
             b_y = b_y + b_b[None, :]
 
-        if EVEN_SHAPE:
-            b_g = tl.load(g + row_off).to(tl.float32)
-        else:
-            b_g = tl.load(g + row_off, mask=mask, other=0.0).to(tl.float32)
-        if EVEN_SHAPE:
-            b_dy = tl.load(dy + row_off).to(tl.float32)
-        else:
-            b_dy = tl.load(dy + row_off, mask=mask, other=0.0).to(tl.float32)
+        b_g = tl.load(g + row_off, mask=mask, other=0.0).to(tl.float32)
+        b_dy = tl.load(dy + row_off, mask=mask, other=0.0).to(tl.float32)
         b_sigmoid_g = tl.sigmoid(b_g)
         if ACTIVATION == 0:
             # silu'(g) = sigmoid(g) * (1 + g * (1 - sigmoid(g)))
             b_dsilu = b_sigmoid_g * (1 + b_g * (1 - b_sigmoid_g))
             b_gate = b_g * b_sigmoid_g
-            if EVEN_SHAPE:
-                tl.store(dg + row_off, (b_dy * b_y * b_dsilu).to(dg.dtype.element_ty))
-            else:
-                tl.store(dg + row_off, (b_dy * b_y * b_dsilu).to(dg.dtype.element_ty), mask=mask)
+            tl.store(dg + row_off, (b_dy * b_y * b_dsilu).to(dg.dtype.element_ty), mask=mask)
         else:
             b_gate = b_sigmoid_g
-            if EVEN_SHAPE:
-                tl.store(dg + row_off, (b_dy * b_y * b_sigmoid_g * (1 - b_sigmoid_g)).to(dg.dtype.element_ty))
-            else:
-                tl.store(dg + row_off, (b_dy * b_y * b_sigmoid_g * (1 - b_sigmoid_g)).to(dg.dtype.element_ty), mask=mask)
+            tl.store(dg + row_off, (b_dy * b_y * b_sigmoid_g * (1 - b_sigmoid_g)).to(dg.dtype.element_ty), mask=mask)
         # dg needs pre-gate b_y; the recomputed output must include the gate to match the caller's linear input.
         if RECOMPUTE_OUTPUT:
-            if EVEN_SHAPE:
-                tl.store(y + row_off, (b_y * b_gate).to(y.dtype.element_ty))
-            else:
-                tl.store(y + row_off, (b_y * b_gate).to(y.dtype.element_ty), mask=mask)
+            tl.store(y + row_off, (b_y * b_gate).to(y.dtype.element_ty), mask=mask)
         b_dy = b_dy * b_gate
 
         if HAS_WEIGHT:
-            if EVEN_SHAPE:
-                b_dw += tl.sum(b_dy * b_xhat, axis=0)
-            else:
-                b_dw += tl.sum(tl.where(mask, b_dy * b_xhat, 0.0), axis=0)
+            b_dw += tl.sum(tl.where(mask, b_dy * b_xhat, 0.0), axis=0)
             b_wdy = b_dy * b_w[None, :]
         else:
             b_wdy = b_dy
         if HAS_BIAS:
-            if EVEN_SHAPE:
-                b_db += tl.sum(b_dy, axis=0)
-            else:
-                b_db += tl.sum(tl.where(mask, b_dy, 0.0), axis=0)
+            b_db += tl.sum(tl.where(mask, b_dy, 0.0), axis=0)
 
         b_c1 = tl.sum(b_xhat * b_wdy, axis=1) / D
         b_dx = (b_wdy - b_xhat * b_c1[:, None]) * b_rstd[:, None]
 
         if HAS_DRESIDUAL:
-            if EVEN_SHAPE:
-                b_dx += tl.load(dresidual + row_off).to(tl.float32)
-            else:
-                b_dx += tl.load(dresidual + row_off, mask=mask, other=0.0).to(tl.float32)
+            b_dx += tl.load(dresidual + row_off, mask=mask, other=0.0).to(tl.float32)
         if STORE_DRESIDUAL:
-            if EVEN_SHAPE:
-                tl.store(dresidual_in + row_off, b_dx.to(dresidual_in.dtype.element_ty))
-            else:
-                tl.store(dresidual_in + row_off, b_dx.to(dresidual_in.dtype.element_ty), mask=mask)
-        if EVEN_SHAPE:
-            tl.store(dx + row_off, b_dx.to(dx.dtype.element_ty))
-        else:
-            tl.store(dx + row_off, b_dx.to(dx.dtype.element_ty), mask=mask)
+            tl.store(dresidual_in + row_off, b_dx.to(dresidual_in.dtype.element_ty), mask=mask)
+        tl.store(dx + row_off, b_dx.to(dx.dtype.element_ty), mask=mask)
 
     if HAS_WEIGHT:
         tl.store(dw + i_s * D + cols, b_dw, mask=col_mask)

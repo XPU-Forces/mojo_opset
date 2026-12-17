@@ -17,6 +17,11 @@ RMS_CASES = [
     (2, 4, 2048, 768, "sigmoid", torch.float16),
     (4, 8, 1024, 600, "sigmoid", torch.bfloat16),
     (2, 4, 2048, 1200, "silu", torch.bfloat16),
+    # --- tiling boundaries: partial tiles, non-PoT/large D, tiny D, fp32 ---
+    (2, 4, 257, 1536, "silu", torch.bfloat16),       # T % BT != 0 + D=1536 (strict-PoT overflow)
+    (1, 1, 7, 128, "swish", torch.float16),           # T < BT, swish alias
+    (1, 1, 1024, 1, "sigmoid", torch.bfloat16),       # D == 1
+    (1, 1, 1, 128, "silu", torch.float32),            # T == 1, fp32
 ]
 
 # 2D (T, D) cases; all cases are kept above the 20us perf floor.
@@ -24,6 +29,24 @@ RMS_CASES = [
 TWO_D_CASES = [
     (131072, 128, "silu", True, torch.bfloat16),
     (16384, 1024, "sigmoid", True, torch.float16),
+    # --- baseline edge shapes: odd T / non-PoT D / tiny D ---
+    (131072, 50, "sigmoid", True, torch.bfloat16),
+    (131072, 64, "silu", True, torch.bfloat16),
+    (1400, 3000, "sigmoid", True, torch.bfloat16),   # large non-PoT D
+    (2050, 2048, "sigmoid", True, torch.bfloat16),   # odd T + PoT D
+    (2734, 1536, "silu", True, torch.bfloat16),      # strict-PoT overflow case
+    (3500, 1200, "sigmoid", True, torch.bfloat16),   # non-PoT D from profiling
+    (4101, 1024, "silu", True, torch.bfloat16),      # T % BT != 0
+    (65536, 128, "silu", True, torch.bfloat16),
+    # --- minimal / boundary shapes ---
+    (1, 128, "silu", True, torch.bfloat16),          # T == 1
+    (7, 128, "sigmoid", True, torch.bfloat16),       # T < BT
+    (255, 128, "silu", True, torch.bfloat16),        # one partial tile
+    (256, 128, "sigmoid", True, torch.bfloat16),     # NT < NS
+    (1024, 1, "silu", True, torch.bfloat16),         # D == 1
+    (1024, 2049, "sigmoid", True, torch.bfloat16),   # D just above 2048 (large-BD band)
+    (3, 7, "silu", True, torch.float32),             # tiny T/D, fp32
+    (1024, 256, "silu", False, torch.bfloat16),      # no affine
 ]
 
 
@@ -359,6 +382,50 @@ def test_rms_norm_gated_non_contiguous(accuracy_backend, dtype):
             actual_x.contiguous(), g.contiguous(), weight=weight, implementation="torch"
         )
         assert_close(actual, expected, dtype)
+
+
+@pytest.mark.api("functions.rms_norm_gated", ops=["rms_norm_gated"])
+@pytest.mark.accuracy
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+def test_rms_norm_gated_non_contiguous_backward(accuracy_backend, dtype):
+    # Saved non-contiguous x/g must still produce the correct backward.
+    implementation, _, device = accuracy_backend
+    T, D = 64, 128
+    x = torch.randn(D, T, device=device, dtype=dtype).t().requires_grad_(True)
+    g = torch.randn(D, T, device=device, dtype=dtype).t().requires_grad_(True)
+    weight = torch.randn(D, device=device, dtype=dtype)
+    rx = x.detach().clone().requires_grad_(True)
+    rg = g.detach().clone().requires_grad_(True)
+    actual = functions.rms_norm_gated(x, g, weight=weight, implementation=implementation)
+    reference = functions.rms_norm_gated(rx, rg, weight=weight, implementation="torch")
+    assert_close(actual, reference, dtype)
+    upstream = torch.randn_like(actual)
+    actual_grads = torch.autograd.grad(actual, (x, g), upstream)
+    reference_grads = torch.autograd.grad(reference, (rx, rg), upstream)
+    for index, (a, b) in enumerate(zip(actual_grads, reference_grads)):
+        assert_close(a, b, dtype, name=f"grad[{index}]")
+
+
+@pytest.mark.api("functions.rms_norm_gated", ops=["rms_norm_gated"])
+@pytest.mark.accuracy
+@pytest.mark.parametrize("shape", [(2, 257, 1536), (3, 7, 128)])
+def test_rms_norm_gated_3d_accuracy(accuracy_backend, shape):
+    # Leading dims are flattened; 3D must behave like the equivalent 2D case.
+    implementation, _, device = accuracy_backend
+    dtype = torch.bfloat16
+    weight = torch.randn(shape[-1], device=device, dtype=dtype)
+    x = torch.randn(shape, device=device, dtype=dtype, requires_grad=True)
+    g = torch.randn(shape, device=device, dtype=dtype, requires_grad=True)
+    rx = x.detach().clone().requires_grad_(True)
+    rg = g.detach().clone().requires_grad_(True)
+    actual = functions.rms_norm_gated(x, g, weight=weight, implementation=implementation)
+    reference = functions.rms_norm_gated(rx, rg, weight=weight, implementation="torch")
+    assert_close(actual, reference, dtype)
+    upstream = torch.randn_like(actual)
+    actual_grads = torch.autograd.grad(actual, (x, g), upstream)
+    reference_grads = torch.autograd.grad(reference, (rx, rg), upstream)
+    for index, (a, b) in enumerate(zip(actual_grads, reference_grads)):
+        assert_close(a, b, dtype, name=f"grad[{index}]")
 
 
 @pytest.mark.api("functions.rms_norm_gated", ops=["rms_norm_gated"])
