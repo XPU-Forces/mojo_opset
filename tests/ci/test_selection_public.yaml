@@ -5046,6 +5046,95 @@ operators:
         jobs:
           910b/performance:
             - tests/performance/modules/test_attention.py
+  vision_pos_embed_interp:
+    rules:
+      - paths:
+          - mojo_opset/functions/vision_pos_embed_interp.py
+          - mojo_opset/kernels/_npu_vision_pos_embed_interp.py
+          - mojo_opset/kernels/torch/vision_pos_embed_interp.py
+          - tests/functions/test_vision_pos_embed_interp.py
+          - tests/functions/test_vision_pos_embed_rounding.py
+        jobs:
+          910b/performance:
+            - tests/performance/functions/test_vision_pos_embed_interp.py
+          910b/triton:
+            - tests/functions/test_vision_pos_embed_interp.py
+            - tests/functions/test_vision_pos_embed_rounding.py
+          950/performance:
+            - tests/performance/functions/test_vision_pos_embed_interp.py
+          950/triton:
+            - tests/functions/test_vision_pos_embed_interp.py
+            - tests/functions/test_vision_pos_embed_rounding.py
+      - paths:
+          - mojo_opset/kernels/npu_a2_triton/vision_pos_embed_interp.py
+          - native/src/npu_a2/vision_pos_embed_interp/**
+        jobs:
+          910b/performance:
+            - tests/performance/functions/test_vision_pos_embed_interp.py
+          910b/triton:
+            - tests/functions/test_vision_pos_embed_interp.py
+            - tests/functions/test_vision_pos_embed_rounding.py
+      - paths:
+          - mojo_opset/kernels/npu_a5_triton/vision_pos_embed_interp.py
+          - native/src/npu_a5/sku_950pr/vision_pos_embed_interp/**
+        jobs:
+          950/performance:
+            - tests/performance/functions/test_vision_pos_embed_interp.py
+          950/triton:
+            - tests/functions/test_vision_pos_embed_interp.py
+            - tests/functions/test_vision_pos_embed_rounding.py
+      - paths:
+          - tests/performance/functions/test_vision_pos_embed_interp.py
+        jobs:
+          910b/performance:
+            - tests/performance/functions/test_vision_pos_embed_interp.py
+          950/performance:
+            - tests/performance/functions/test_vision_pos_embed_interp.py
+  vision_pos_embed_interp_batch:
+    rules:
+      - paths:
+          - mojo_opset/functions/vision_pos_embed_interp.py
+          - mojo_opset/kernels/_npu_vision_pos_embed_interp.py
+          - mojo_opset/kernels/torch/vision_pos_embed_interp.py
+          - mojo_opset/modules/vision_pos_embed_interp.py
+          - tests/functions/test_vision_pos_embed_interp.py
+          - tests/modules/test_vision_pos_embed_interp.py
+        jobs:
+          910b/performance:
+            - tests/performance/functions/test_vision_pos_embed_interp.py
+          910b/triton:
+            - tests/functions/test_vision_pos_embed_interp.py
+            - tests/modules/test_vision_pos_embed_interp.py
+          950/performance:
+            - tests/performance/functions/test_vision_pos_embed_interp.py
+          950/triton:
+            - tests/functions/test_vision_pos_embed_interp.py
+            - tests/modules/test_vision_pos_embed_interp.py
+      - paths:
+          - mojo_opset/kernels/npu_a2_triton/vision_pos_embed_interp.py
+          - native/src/npu_a2/vision_pos_embed_interp/**
+        jobs:
+          910b/performance:
+            - tests/performance/functions/test_vision_pos_embed_interp.py
+          910b/triton:
+            - tests/functions/test_vision_pos_embed_interp.py
+            - tests/modules/test_vision_pos_embed_interp.py
+      - paths:
+          - mojo_opset/kernels/npu_a5_triton/vision_pos_embed_interp.py
+          - native/src/npu_a5/sku_950pr/vision_pos_embed_interp/**
+        jobs:
+          950/performance:
+            - tests/performance/functions/test_vision_pos_embed_interp.py
+          950/triton:
+            - tests/functions/test_vision_pos_embed_interp.py
+            - tests/modules/test_vision_pos_embed_interp.py
+      - paths:
+          - tests/performance/functions/test_vision_pos_embed_interp.py
+        jobs:
+          910b/performance:
+            - tests/performance/functions/test_vision_pos_embed_interp.py
+          950/performance:
+            - tests/performance/functions/test_vision_pos_embed_interp.py
   vision_rope_2d_infer:
     rules:
       - paths:

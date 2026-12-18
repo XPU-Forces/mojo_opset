@@ -46,6 +46,12 @@ After an editable install, compile and install the required native lib with
 development does not require compiling native code.
 See the [native build guide](native/README.md) for build and release commands.
 
+For `vision_pos_embed_interp`, `bash build.sh npu_a2` or
+`bash build.sh npu_a5/sku_950pr` installs precompiled vector functions for
+BF16 interpolation. Triton uses its portable interpolation path when the
+matching provider library is absent. On A3 devices such as `Ascend910_9382`,
+set `MOJO_ASCEND_ARCH=a2` before importing Mojo Opset if automatic detection fails.
+
 ## Operator support
 
 See [operator support](docs/operator_support.md) for available implementations.

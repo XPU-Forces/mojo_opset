@@ -85,6 +85,22 @@ target_link_libraries(${MOJO_EXTENSION_TARGET} PRIVATE torch_npu ascendcl dl)
 set_property(TARGET ${MOJO_EXTENSION_TARGET} APPEND PROPERTY INSTALL_RPATH
     "${TORCH_NPU_LIB_DIR}" "${ASCEND_CANN_PACKAGE_PATH}/lib64")
 
+# Triton links a device function into its own kernel. There is no host stub.
+function(mojo_triton_bitcode name arch)
+    find_program(_cce_compiler bisheng HINTS "${ASCEND_CANN_PACKAGE_PATH}/bin" REQUIRED)
+    set(_source "${CMAKE_CURRENT_SOURCE_DIR}/${name}.cpp")
+    set(_bitcode "${CMAKE_CURRENT_BINARY_DIR}/${name}.bc")
+    add_custom_command(OUTPUT "${_bitcode}"
+        COMMAND "${_cce_compiler}" -x cce "--cce-aicore-arch=${arch}" --cce-aicore-only
+            -O2 -ffp-contract=off ${ARGN} -c -emit-llvm "${_source}" -o "${_bitcode}"
+        DEPENDS "${_source}" VERBATIM)
+    add_custom_target(${name}_bitcode
+        COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${_bitcode}" "${MOJO_NATIVE_OUTPUT_DIR}/"
+        DEPENDS "${_bitcode}" VERBATIM)
+    add_dependencies(mojo_native ${name}_bitcode)
+    set_property(GLOBAL APPEND PROPERTY MOJO_NATIVE_LIBRARIES "${name}.bc")
+endfunction()
+
 function(mojo_native_asc_library target)
     cmake_parse_arguments(ASC "CATLASS;TORCH" ""
         "SOURCES;INCLUDES;DEFINITIONS;COMPILE_OPTIONS;LIBRARIES;LINK_OPTIONS" ${ARGN})
