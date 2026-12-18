@@ -24,6 +24,7 @@ OPS = {
     "rope_infer": "rope",
     "rope_quant_insert": "rope_quant_insert",
     "vision_rope_2d_infer": "vision_rope",
+    "pack_seq": "pack_seq",
     "paged_decode_gqa_infer": "flash_attention",
     "paged_prefill_gqa_infer": "flash_attention",
     "paged_prefill_swa_infer": "swa",
