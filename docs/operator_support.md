@@ -35,6 +35,7 @@ supported shapes, dtypes and options.
 | `layer_norm_infer` | triton | triton |
 | `layer_norm_quant` | torch_npu | torch_npu |
 | `lightning_indexer` | triton | triton |
+| `mhc_coefficients` | triton | triton |
 | `mhc_post` | triton | triton |
 | `moe_dynamic_quant` | triton, torch_npu | triton, torch_npu |
 | `moe_finalize_routing` | triton | triton |

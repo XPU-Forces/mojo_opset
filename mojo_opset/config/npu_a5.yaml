@@ -27,6 +27,7 @@ npu.a5:
   layer_norm_infer: triton
   layer_norm_quant: torch_npu
   lightning_indexer: triton
+  mhc_coefficients: triton
   mhc_post: triton
   moe_dynamic_quant: triton
   moe_finalize_routing: triton

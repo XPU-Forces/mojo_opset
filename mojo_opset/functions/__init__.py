@@ -36,6 +36,7 @@ from .indexer import indexer
 from .indexer import lightning_indexer
 from .indexer_k_norm_rope_store import indexer_k_norm_rope_store
 from .kv_cache import store_paged_kv_cache
+from .mhc_coefficients import mhc_coefficients
 from .mhc_post import mhc_post
 from .moe_finalize_routing import moe_finalize_routing
 from .multimodal_rope_infer import multimodal_rope_infer
@@ -112,6 +113,7 @@ __all__ = [
     "layer_norm_infer",
     "layer_norm_quant",
     "lightning_indexer",
+    "mhc_coefficients",
     "mhc_post",
     "moe_dynamic_quant",
     "moe_finalize_routing",
