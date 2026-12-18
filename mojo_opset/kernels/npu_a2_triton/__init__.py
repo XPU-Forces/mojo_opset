@@ -58,6 +58,7 @@ OPS = {
     "swiglu": "swiglu",
     "situ_and_mul": "situ_and_mul",
     "rms_norm": "rmsnorm",
+    "rms_norm_gated": "rms_norm_gated",
     "swa": "swa",
     "rope": "rope",
     "fill_short_context_topk": "fill_short_context_topk",
