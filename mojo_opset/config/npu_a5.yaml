@@ -28,6 +28,7 @@ npu.a5:
   layer_norm_quant: torch_npu
   lightning_indexer: triton
   mhc_post: triton
+  mm: catlass
   moe_dynamic_quant: triton
   moe_finalize_routing: triton
   multimodal_rope_infer: triton
