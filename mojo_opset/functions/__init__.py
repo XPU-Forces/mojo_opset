@@ -8,6 +8,7 @@ from .attention import native_swa_infer
 from .attention import swa
 from .attention import swa_infer
 from .attention import varlen_fa_infer
+from .causal_conv1d_fwd import causal_conv1d_fwd
 from .combine_topk_swa_indices import combine_topk_swa_indices
 from .convolution import causal_conv1d
 from .convolution import causal_conv1d_update_state_infer
@@ -86,6 +87,7 @@ __all__ = [
 
     "apply_penalties_temperature",
     "causal_conv1d",
+    "causal_conv1d_fwd",
     "causal_conv1d_update_state_infer",
     "combine_topk_swa_indices",
     "dequant",
