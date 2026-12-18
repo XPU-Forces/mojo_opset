@@ -257,7 +257,48 @@ operators:
             - tests/performance/functions/test_combine_topk_swa_indices.py
           950/performance:
             - tests/performance/functions/test_combine_topk_swa_indices.py
-
+  compressor_from_projected:
+    rules:
+      - paths:
+          - mojo_opset/functions/compressor.py
+          - mojo_opset/kernels/torch/compressor.py
+        jobs:
+          910b/performance:
+            - tests/performance/functions/test_compressor_from_projected.py
+          910b/triton:
+            - tests/functions/test_compressor_from_projected.py
+          950/performance:
+            - tests/performance/functions/test_compressor_from_projected.py
+          950/triton:
+            - tests/functions/test_compressor_from_projected.py
+      - paths:
+          - mojo_opset/kernels/npu_a2_triton/compressor.py
+        jobs:
+          910b/performance:
+            - tests/performance/functions/test_compressor_from_projected.py
+          910b/triton:
+            - tests/functions/test_compressor_from_projected.py
+      - paths:
+          - mojo_opset/kernels/npu_a5_triton/compressor.py
+        jobs:
+          950/performance:
+            - tests/performance/functions/test_compressor_from_projected.py
+          950/triton:
+            - tests/functions/test_compressor_from_projected.py
+      - paths:
+          - tests/functions/test_compressor_from_projected.py
+        jobs:
+          910b/triton:
+            - tests/functions/test_compressor_from_projected.py
+          950/triton:
+            - tests/functions/test_compressor_from_projected.py
+      - paths:
+          - tests/performance/functions/test_compressor_from_projected.py
+        jobs:
+          910b/performance:
+            - tests/performance/functions/test_compressor_from_projected.py
+          950/performance:
+            - tests/performance/functions/test_compressor_from_projected.py
   dequant:
     rules:
       - paths:
