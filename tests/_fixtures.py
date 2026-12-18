@@ -99,8 +99,21 @@ def operator_test(request, monkeypatch):
     # Apply the same FP32 math policy to candidate and reference, then restore it.
     # These flags do not change input dtypes or production/performance defaults.
     if device == "npu":
-        monkeypatch.setattr(torch.npu.conv, "allow_hf32", False)
-        monkeypatch.setattr(torch.npu.matmul, "allow_hf32", False)
+        # torch_npu >= 2.10 serves allow_hf32 through __getattr__ and writes it
+        # through a custom __setattr__ that never populates __dict__, while
+        # __delattr__ is still the default one. monkeypatch therefore records the
+        # old value as NOTSET and its undo takes the delattr branch, which raises
+        # AttributeError: setattr succeeds, delattr cannot find the attribute.
+        # Every NPU test then reports PASSED plus ERROR. Save and restore with
+        # plain setattr, which both directions support.
+        for _flag_owner in (torch.npu.conv, torch.npu.matmul):
+            if not hasattr(_flag_owner, "allow_hf32"):
+                continue
+            _previous = _flag_owner.allow_hf32
+            _flag_owner.allow_hf32 = False
+            request.addfinalizer(
+                lambda owner=_flag_owner, value=_previous: setattr(owner, "allow_hf32", value)
+            )
     elif device == "cuda":
         monkeypatch.setattr(torch.backends.cuda.matmul, "allow_tf32", False)
         monkeypatch.setattr(torch.backends.cudnn, "allow_tf32", False)
