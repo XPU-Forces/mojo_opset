@@ -78,6 +78,7 @@ from .situ_and_mul import situ_and_mul
 from .store_lowrank import store_lowrank
 from .swiglu import swiglu
 from .topk import topk_infer
+from .triton_convert_req_index_to_global_index import triton_convert_req_index_to_global_index
 
 __all__ = [
     "gemm",
@@ -154,6 +155,7 @@ __all__ = [
     "topk_infer",
     "top_p_filter",
     "top_p_sampling",
+    "triton_convert_req_index_to_global_index",
     "varlen_fa_infer",
     "vision_rope_2d_infer",
     "vision_rope_cos_sin_2d",
