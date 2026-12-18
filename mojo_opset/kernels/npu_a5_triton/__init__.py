@@ -62,6 +62,7 @@ OPS = {
     "swa": "swa",
     "rope": "rope",
     "fill_short_context_topk": "fill_short_context_topk",
+    "quantize_mxfp4_indexer": "quantize_mxfp4_indexer",
 }
 
 # Add only differences once specialized wrappers exist, for example:
