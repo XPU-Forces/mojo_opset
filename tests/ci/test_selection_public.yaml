@@ -876,6 +876,52 @@ operators:
             - tests/performance/functions/test_flex_attention_v2.py
           950/performance:
             - tests/performance/functions/test_flex_attention_v2.py
+  fused_moe_gate:
+    rules:
+      - paths:
+          - mojo_opset/functions/fused_moe_gate.py
+          - mojo_opset/kernels/torch/fused_moe_gate.py
+          - mojo_opset/kernels/_moe_gate_linear.py
+          - mojo_opset/kernels/_fused_moe_gate.py
+        jobs:
+          910b/performance:
+            - tests/performance/functions/test_fused_moe_gate.py
+          910b/triton:
+            - tests/functions/test_fused_moe_gate.py
+          950/performance:
+            - tests/performance/functions/test_fused_moe_gate.py
+          950/triton:
+            - tests/functions/test_fused_moe_gate.py
+      - paths:
+          - mojo_opset/kernels/npu_a2_triton/fused_moe_gate.py
+          - mojo_opset/kernels/npu_a2_triton/_fused_sigmoid_topk_bias.py
+        jobs:
+          910b/performance:
+            - tests/performance/functions/test_fused_moe_gate.py
+          910b/triton:
+            - tests/functions/test_fused_moe_gate.py
+      - paths:
+          - mojo_opset/kernels/npu_a5_triton/fused_moe_gate.py
+          - mojo_opset/kernels/npu_a5_triton/_fused_sigmoid_topk_bias.py
+        jobs:
+          950/performance:
+            - tests/performance/functions/test_fused_moe_gate.py
+          950/triton:
+            - tests/functions/test_fused_moe_gate.py
+      - paths:
+          - tests/functions/test_fused_moe_gate.py
+        jobs:
+          910b/triton:
+            - tests/functions/test_fused_moe_gate.py
+          950/triton:
+            - tests/functions/test_fused_moe_gate.py
+      - paths:
+          - tests/performance/functions/test_fused_moe_gate.py
+        jobs:
+          910b/performance:
+            - tests/performance/functions/test_fused_moe_gate.py
+          950/performance:
+            - tests/performance/functions/test_fused_moe_gate.py
   gelu:
     rules:
       - paths:
