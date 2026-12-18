@@ -38,6 +38,7 @@ npu.a2:
   # Retained selection: original NPU tests skipped this path; the wrapper raises NotImplementedError.
   quant_batch_gemm_reduce_sum: torch_npu
   quant_gemm: triton
+  recurrent_gated_delta_rule_decode: triton
   reject_sampling: triton
   residual_add_layer_norm_infer: triton
   residual_add_layer_norm_quant: torch_npu

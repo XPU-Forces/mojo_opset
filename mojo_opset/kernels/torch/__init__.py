@@ -49,6 +49,7 @@ OPS = {
     "group_gemm": "gemm",
     "group_gemm_wgrad": "gemm",
     "quant_gemm": "gemm",
+    "recurrent_gated_delta_rule_decode": "recurrent_gated_delta_rule_decode",
     "hc_collapse": "hc_collapse",
     "static_quant": "quantization",
     "dequant": "quantization",
