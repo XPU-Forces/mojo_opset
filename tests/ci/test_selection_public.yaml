@@ -1826,6 +1826,31 @@ operators:
             - tests/performance/functions/test_mhc_post.py
           950/performance:
             - tests/performance/functions/test_mhc_post.py
+  mm:
+    rules:
+      - paths:
+          - mojo_opset/functions/mm.py
+          - mojo_opset/kernels/npu_a5_catlass/_host.py
+          - mojo_opset/kernels/npu_a5_catlass/_kernels.py
+          - mojo_opset/kernels/npu_a5_catlass/_tiling.py
+          - mojo_opset/kernels/npu_a5_catlass/_toolchain.py
+          - mojo_opset/kernels/npu_a5_catlass/mm.py
+          - mojo_opset/kernels/torch/mm.py
+        jobs:
+          950/catlass:
+            - tests/functions/test_mm.py
+          950/performance:
+            - tests/performance/functions/test_mm.py
+      - paths:
+          - tests/functions/test_mm.py
+        jobs:
+          950/catlass:
+            - tests/functions/test_mm.py
+      - paths:
+          - tests/performance/functions/test_mm.py
+        jobs:
+          950/performance:
+            - tests/performance/functions/test_mm.py
   moe_dynamic_quant:
     rules:
       - paths:
