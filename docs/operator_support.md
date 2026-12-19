@@ -18,6 +18,8 @@ supported shapes, dtypes and options.
 | `fill_short_context_topk` | triton | triton |
 | `flash_attention` | triton, torch_npu, native | triton, torch_npu |
 | `flash_attention_infer` | triton | triton |
+| `flash_attention_score` | — | catlass |
+| `flash_attention_score_grad` | — | catlass |
 | `flex_attention` | triton | triton |
 | `flex_attention_v2` | triton | triton |
 | `flex_attention_v2_fwd` | triton | triton |
@@ -36,6 +38,8 @@ supported shapes, dtypes and options.
 | `layer_norm_quant` | torch_npu | torch_npu |
 | `lightning_indexer` | triton | triton |
 | `mhc_post` | triton | triton |
+| `log_softmax` | — | catlass |
+| `matmul` | — | catlass |
 | `mm` | — | catlass |
 | `moe_dynamic_quant` | triton, torch_npu | triton, torch_npu |
 | `moe_finalize_routing` | triton | triton |
@@ -51,6 +55,7 @@ supported shapes, dtypes and options.
 | `prefill_gqa_infer` | torch_npu | torch_npu |
 | `quant_batch_gemm_reduce_sum` | — | — |
 | `quant_gemm` | triton, torch_npu | triton, torch_npu |
+| `reduce_mean` | — | catlass |
 | `reject_sampling` | triton | triton |
 | `residual_add_layer_norm_infer` | triton | triton |
 | `residual_add_layer_norm_quant` | torch_npu | torch_npu |

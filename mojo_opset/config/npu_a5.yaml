@@ -14,6 +14,8 @@ npu.a5:
   fill_short_context_topk: triton
   flash_attention: triton
   flash_attention_infer: triton
+  flash_attention_score: catlass
+  flash_attention_score_grad: catlass
   flex_attention: triton
   flex_attention_v2: triton
   gelu: triton
@@ -28,6 +30,8 @@ npu.a5:
   layer_norm_quant: torch_npu
   lightning_indexer: triton
   mhc_post: triton
+  log_softmax: catlass
+  matmul: catlass
   mm: catlass
   moe_dynamic_quant: triton
   moe_finalize_routing: triton
@@ -44,6 +48,7 @@ npu.a5:
   # Retained selection: original NPU tests skipped this path; the wrapper raises NotImplementedError.
   quant_batch_gemm_reduce_sum: torch_npu
   quant_gemm: triton
+  reduce_mean: catlass
   reject_sampling: triton
   residual_add_layer_norm_infer: triton
   residual_add_layer_norm_quant: torch_npu
