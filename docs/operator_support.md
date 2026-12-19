@@ -36,6 +36,7 @@ supported shapes, dtypes and options.
 | `layer_norm_quant` | torch_npu | torch_npu |
 | `lightning_indexer` | triton | triton |
 | `mhc_post` | triton | triton |
+| `matmul` | — | catlass |
 | `mm` | — | catlass |
 | `moe_dynamic_quant` | triton, torch_npu | triton, torch_npu |
 | `moe_finalize_routing` | triton | triton |

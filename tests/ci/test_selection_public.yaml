@@ -1826,6 +1826,27 @@ operators:
             - tests/performance/functions/test_mhc_post.py
           950/performance:
             - tests/performance/functions/test_mhc_post.py
+  matmul:
+    rules:
+      - paths:
+          - mojo_opset/functions/matmul.py
+          - mojo_opset/kernels/npu_a5_catlass/matmul.py
+          - mojo_opset/kernels/torch/matmul.py
+        jobs:
+          950/catlass:
+            - tests/functions/test_matmul.py
+          950/performance:
+            - tests/performance/functions/test_matmul.py
+      - paths:
+          - tests/functions/test_matmul.py
+        jobs:
+          950/catlass:
+            - tests/functions/test_matmul.py
+      - paths:
+          - tests/performance/functions/test_matmul.py
+        jobs:
+          950/performance:
+            - tests/performance/functions/test_matmul.py
   mm:
     rules:
       - paths:

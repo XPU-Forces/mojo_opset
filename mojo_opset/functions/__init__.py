@@ -37,6 +37,7 @@ from .indexer import lightning_indexer
 from .indexer_k_norm_rope_store import indexer_k_norm_rope_store
 from .kv_cache import store_paged_kv_cache
 from .mhc_post import mhc_post
+from .matmul import matmul
 from .mm import mm
 from .moe_finalize_routing import moe_finalize_routing
 from .multimodal_rope_infer import multimodal_rope_infer
@@ -114,6 +115,7 @@ __all__ = [
     "layer_norm_quant",
     "lightning_indexer",
     "mhc_post",
+    "matmul",
     "mm",
     "moe_dynamic_quant",
     "moe_finalize_routing",
