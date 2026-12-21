@@ -26,8 +26,8 @@ std::tuple<at::Tensor, at::Tensor> LaunchSwigluBackwardTensor(const at::Tensor &
   void *const grad_ptr = grad.data_ptr();
   void *const da_ptr = da.data_ptr();
   void *const db_ptr = db.data_ptr();
-  submit("mojo_a2_swiglu",
-         [a, b, grad, da, db, a_ptr, b_ptr, grad_ptr, da_ptr, db_ptr, dtype, elements, stream, cores]() {
+  submit("mojo_a2_swiglu", a.get_device(), retain_storages({&a, &b, &grad, &da, &db}),
+         [a_ptr, b_ptr, grad_ptr, da_ptr, db_ptr, dtype, elements, stream, cores]() {
            CheckAcl(LaunchSwigluBackward(cores, stream, dtype, a_ptr, b_ptr, grad_ptr, da_ptr, db_ptr, elements),
                     "A2 SwiGLU");
          });

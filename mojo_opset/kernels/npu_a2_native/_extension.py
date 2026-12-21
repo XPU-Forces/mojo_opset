@@ -61,7 +61,7 @@ def load_ops(symbols=(), dispatch_key: str = "PrivateUse1"):
     except (ImportError, AttributeError) as error:
         raise ImportError(
             f"Native extension {module} could not be loaded or does not register "
-            f"mojo_npu_native_a2 operators {', '.join(symbols)}. Build and install it: bash build.sh npu_a2"
+            f"mojo_npu_native_a2 operators {', '.join(symbols)}. Build and install it: bash build.sh --native npu_a2"
         ) from error
 
 

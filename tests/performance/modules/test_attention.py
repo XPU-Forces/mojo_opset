@@ -4,12 +4,14 @@ import torch
 from mojo_opset import Target
 from mojo_opset import modules
 from mojo_opset.functions._dispatch import resolve_implementation
+from tests._fixtures import check_swa_case
 
 
 @pytest.mark.api("modules.SWAInfer", ops=["swa_infer"])
 @pytest.mark.parametrize("dim,max_cache", [(128, 0), (96, 0), (128, 8192)])
 def test_swa_infer(benchmark, perf_environment, dim, max_cache):
-    _, device, _, implementation = perf_environment
+    _, device, target, implementation = perf_environment
+    check_swa_case((implementation, target, device), dtype=torch.bfloat16, dim=dim, op="swa_infer")
     rng = torch.Generator().manual_seed(43)
     qlens = torch.randint(512, 1024, (2,), generator=rng, dtype=torch.int32)
     klens = (

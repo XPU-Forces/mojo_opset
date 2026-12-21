@@ -160,6 +160,10 @@ def test_native_build_help_and_invalid_selection():
         ["npu_a2", "swa"],
         ["../npu_a5", "swa"],
         ["npu_a2", "../swa"],
+        ["npu_a2", "rope_fwd,../rope_bwd"],
+        ["npu_a2", "rope_fwd,,rope_bwd"],
+        ["npu_a2", "all,rope_bwd"],
+        ["npu_a2", "rope_fwd,missing"],
         ["npu_a2", "varlen_fa", "extra"],
         ["npu_a5/950pr", "swa"],
         ["npu_a5/sku_950dt", "swa"],
@@ -212,6 +216,16 @@ def test_native_build_selection_retention_and_non_npu_isolation(mocked_native_bu
         assert f"-DMOJO_NATIVE_OP={operator}" in result.stdout
         assert "-DMOJO_NATIVE_PROVIDER=npu_a2" in result.stdout
 
+    (script.parent / "src/npu_a2/second").mkdir()
+    (script.parent / "src/npu_a2/second/CMakeLists.txt").touch()
+    subset = subprocess.run(["bash", str(script), "npu_a2", "varlen_fa,second"], capture_output=True, text=True)
+    assert subset.returncode == 0 and "-DMOJO_NATIVE_OP=varlen_fa,second" in subset.stdout
+    partial_wheel = subprocess.run(
+        ["bash", str(ROOT / "build.sh"), "--native", "npu_a2", "--ops", "rope_fwd,rope_bwd", "--wheel"],
+        capture_output=True, text=True,
+    )
+    assert partial_wheel.returncode == 2 and "complete provider" in partial_wheel.stderr
+
     # Successful builds clean up temporary directories unless MOJO_NATIVE_KEEP_BUILD=1.
     run_swa = lambda: subprocess.run(["bash", str(script), "npu_a5/sku_950pr", "swa"], capture_output=True, text=True)
     res = run_swa()
@@ -258,7 +272,8 @@ def test_native_build_selection_retention_and_non_npu_isolation(mocked_native_bu
     shutil.which("cmake") is None or (shutil.which("c++") is None and shutil.which("g++") is None),
     reason="CMake and C++ compiler are required",
 )
-def test_cmake_configures_non_npu_provider(tmp_path, monkeypatch):
+@pytest.mark.parametrize("ops", ["all", "other,example,other"])
+def test_cmake_configures_non_npu_provider(tmp_path, monkeypatch, ops):
     provider = "cpu_test/sku_sample"
     native = tmp_path / "native"
     operator = native / "src" / provider / "example"
@@ -268,6 +283,11 @@ def test_cmake_configures_non_npu_provider(tmp_path, monkeypatch):
     (native / "src" / provider / "bindings.cpp").write_text("// mock binding\n")
     (operator / "host.cpp").write_text("// mock host\n")
     (operator / "CMakeLists.txt").write_text("mojo_native_operator(example)\n")
+    for name in ("other", "unrelated"):
+        directory = operator.parent / name
+        directory.mkdir()
+        (directory / "host.cpp").write_text("// mock host\n")
+        (directory / "CMakeLists.txt").write_text(f"mojo_native_operator({name})\n")
     (native / "cmake" / "cpu.cmake").write_text(
         'file(GENERATE OUTPUT "${CMAKE_BINARY_DIR}/includes.txt" '
         'CONTENT "$<TARGET_PROPERTY:_native,INCLUDE_DIRECTORIES>")\n'
@@ -282,12 +302,18 @@ def test_cmake_configures_non_npu_provider(tmp_path, monkeypatch):
             "-B",
             str(build),
             f"-DMOJO_NATIVE_PROVIDER={provider}",
+            f"-DMOJO_NATIVE_OP={ops}",
+            "-DCMAKE_EXPORT_COMPILE_COMMANDS=ON",
             f"-DPython3_EXECUTABLE={sys.executable}",
         ],
         capture_output=True,
         text=True,
     )
     assert result.returncode == 0, result.stdout + result.stderr
+    sources = [Path(item["file"]) for item in json.loads((build / "compile_commands.json").read_text())]
+    recipes = sorted(path.parent.name for path in sources if path.name == "host.cpp")
+    assert recipes == (["example", "other", "unrelated"] if ops == "all" else ["example", "other"])
+    assert json.loads((build / "_build_info.json").read_text())["operator"] == ops
     includes = (build / "includes.txt").read_text()
     assert str(native / "src" / provider) in includes
     assert "torch_npu" not in includes and "Ascend" not in includes
@@ -488,6 +514,10 @@ def test_provider_wheels_validation_and_offline_resolution(packaging_tree, tmp_p
     assert "native/build.sh" in _package(packaging_tree, provider="npu_a2", success=False).stderr
     prebuilt_libraries(packaging_tree, "npu_a2")
     receipt = json.loads((a2_dir / "_build_info.json").read_text())
+    receipt["operator"] = "rope_fwd,rope_bwd"
+    (a2_dir / "_build_info.json").write_text(json.dumps(receipt))
+    assert "native/build.sh" in _package(packaging_tree, provider="npu_a2", success=False).stderr
+    receipt["operator"] = "all"
     receipt["python_soabi"] = "incorrect"
     (a2_dir / "_build_info.json").write_text(json.dumps(receipt))
     assert "native/build.sh" in _package(packaging_tree, provider="npu_a2", success=False).stderr
@@ -616,23 +646,26 @@ def test_editable_installs_and_release_script(packaging_tree, tmp_path):
     for provider in (None, "npu_a2"):
         shutil.rmtree(packaging_tree / "dist", ignore_errors=True)
         (packaging_tree / "native-build-calls").unlink(missing_ok=True)
-        args = [provider, "--wheel"] if provider else ["--wheel"]
+        args = ["--native", provider, "--wheel"] if provider else ["--wheel"]
         rel = run_release(*args)
         assert rel.returncode == 0, rel.stdout + rel.stderr
         assert list((packaging_tree / "dist").glob("*.whl")) == [_wheel(packaging_tree, provider)]
 
-    # Existing dist/ artifacts are preserved and compile/provider errors propagate.
+    # Existing dist/ artifacts are preserved and compile/provider/CLI errors propagate.
     previous = packaging_tree / "dist/previous.whl"
     previous.write_bytes(b"preserve release")
-    preserved = run_release("npu_a2", "--wheel")
+    preserved = run_release("--native", "npu_a2", "--wheel")
     assert preserved.returncode != 0 and "dist/ already contains release artifacts" in preserved.stderr
     assert previous.read_bytes() == b"preserve release"
 
     shutil.rmtree(packaging_tree / "dist")
-    assert run_release("all", "--wheel").returncode != 0
-    assert run_release("npu_a2", "--wheel", failure="npu_a2").returncode != 0
+    assert run_release("npu_a2", "--wheel").returncode != 0
+    assert run_release("--native", "all", "--wheel").returncode != 0
+    assert run_release("--native", "npu_a2", "--dist", "npu_a2", "--wheel").returncode != 0
+    assert run_release("--native", "npu_a2", "--dist", "npu_a2", "--ops", "rope_fwd").returncode != 0
+    assert run_release("--native", "npu_a2", "--wheel", failure="npu_a2").returncode != 0
 
-    # Development build (`bash build.sh <provider>` without --wheel) installs editable lib without touching dist/.
+    # Development builds (no --wheel): default installs editable main package; --native installs editable lib without touching dist/.
     # Build a disposable --without-pip venv and expose a `python` wrapper delegating `-m pip` to host pip --python.
     dev_venv = tmp_path / "dev-venv"
     subprocess.run([sys.executable, "-m", "venv", "--system-site-packages", "--without-pip", str(dev_venv)], check=True, capture_output=True)
@@ -649,7 +682,11 @@ def test_editable_installs_and_release_script(packaging_tree, tmp_path):
     dist.mkdir()
     marker = dist / "previous.whl"
     marker.write_bytes(b"preserve wheel")
-    dev_res = run_release("npu_a2", extra_env={"PATH": str(shim_dir) + os.pathsep + os.environ["PATH"]})
+    dev_env = {"PATH": str(shim_dir) + os.pathsep + os.environ["PATH"]}
+    py_dev_res = run_release(extra_env=dev_env)
+    assert py_dev_res.returncode == 0, py_dev_res.stdout + py_dev_res.stderr
+    assert marker.read_bytes() == b"preserve wheel" and list(dist.iterdir()) == [marker]
+    dev_res = run_release("--native", "npu_a2", extra_env=dev_env)
     assert dev_res.returncode == 0, dev_res.stdout + dev_res.stderr
     assert marker.read_bytes() == b"preserve wheel" and list(dist.iterdir()) == [marker]
     spec_check = subprocess.run(

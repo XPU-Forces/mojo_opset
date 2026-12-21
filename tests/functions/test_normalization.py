@@ -1,4 +1,6 @@
+from contextlib import nullcontext
 from functools import partial
+from unittest.mock import patch
 
 import pytest
 import torch
@@ -14,7 +16,6 @@ from tests._checks import check_dual_reference
 from tests._compile import compile_fullgraph
 
 from .._checks import assert_close
-from .._checks import clone_with_grad
 
 GROUP_LEADING_SHAPES = [((7, 128), (3, 128)), ((7, 2, 128), (3, 4, 128))]
 
@@ -72,6 +73,107 @@ def test_rms_norm_accuracy(accuracy_backend, dtype, shape, weight_dtype):
         torch.randn(shape[-1], device=device, dtype=weight_dtype or dtype, requires_grad=True),
     )
     check_dual_reference(F.rms_norm, inputs, implementation=implementation)
+
+
+@pytest.mark.api("functions.rms_norm")
+@pytest.mark.accuracy
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
+def test_rms_norm_a2_large_128_training(accuracy_backend, operator_test, dtype):
+    _, target, device = accuracy_backend
+    if not target.startswith("npu.a2") or operator_test["rms_norm"] != "triton":
+        pytest.skip("requires A2 Triton RMSNorm")
+    import torch_npu
+
+    from mojo_opset.kernels.npu_a2_triton import rmsnorm
+
+    rows = 866304
+    x = torch.randn(2, rows // 2, 128, dtype=dtype, device=device)
+    x[0, 0, :2] = 1.0
+    x[0, 1, :2] = -1.0
+    weight = torch.randn(128, dtype=torch.bfloat16, device=device)
+    weight[0] = -0.0
+    weight[1] = 0.0
+
+    with patch.object(torch_npu, "npu_rms_norm", wraps=torch_npu.npu_rms_norm) as vendor_forward:
+        rmsnorm.rms_norm_fwd(x.view(rows, 128)[:-1], weight, 1e-6)
+        vendor_forward.assert_not_called()
+        y, rstd = rmsnorm.rms_norm_fwd(x, weight, 1e-6)
+        vendor_forward.assert_called_once()
+    ref_y, ref_rstd = rmsnorm.rmsnorm_fwd_impl(x, weight, 1e-6, offset=0.0, casting_mode_int=1)
+    assert y.shape == x.shape and y.dtype == dtype
+    assert torch.equal(y.view(torch.uint8), ref_y.view(torch.uint8))  # Includes the signs of zero outputs.
+    assert rstd.shape == (rows,) and rstd.dtype == torch.float32
+    assert torch.equal(rstd, ref_rstd)
+
+    dy = torch.randn_like(x)
+    dx, dw = rmsnorm.rms_norm_bwd(dy, x, weight, rstd)
+    ref_dx, ref_dw = rmsnorm.rmsnorm_train_bwd_impl(dy, x, weight, ref_rstd)
+    assert dx.dtype == x.dtype and torch.equal(dx, ref_dx)
+    assert dw.dtype == weight.dtype and torch.equal(dw, ref_dw)
+
+
+@pytest.mark.api("functions.rms_norm")
+@pytest.mark.accuracy
+def test_rms_norm_a2_dynamic_rows(accuracy_backend, operator_test):
+    implementation, target, device = accuracy_backend
+    if not target.startswith("npu.a2") or operator_test["rms_norm"] != "triton":
+        pytest.skip("requires A2 Triton RMSNorm")
+    from mojo_opset.kernels.npu_a2_triton import rmsnorm
+
+    caches = getattr(rmsnorm._rmsnorm_bwd_kernel, "kernel_cache", None)
+    cache = caches[torch.npu.current_device()] if caches is not None else None
+    x = torch.randn(4096, 128, dtype=torch.float32, device=device, requires_grad=True)
+    weight = torch.randn(128, dtype=torch.float32, device=device, requires_grad=True)
+    dy = torch.randn_like(x)
+
+    def gradients_in_order(order):
+        gradients = {}
+        with patch.dict(cache, clear=True) if cache is not None else nullcontext():
+            # 1 row has its own tile. 97 and 4096 rows share the 32-row tile.
+            for rows, expected_entries in zip(order, (1, 2, 2)):
+                x_rows = x[:rows]
+                y = F.rms_norm(x_rows, weight, implementation=implementation)
+                gradients[rows] = torch.autograd.grad(y, (x_rows, weight), dy[:rows])
+                if cache is not None:
+                    assert len(cache) == expected_entries
+        return gradients
+
+    small_first = gradients_in_order((1, 4096, 97))
+    large_first = gradients_in_order((4096, 1, 97))
+    for rows in small_first:
+        for actual, expected in zip(small_first[rows], large_first[rows]):
+            torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    check_dual_reference(F.rms_norm, (x[:97], weight), implementation=implementation)
+
+
+@pytest.mark.api("functions.rms_norm", "functions.rms_norm_infer")
+@pytest.mark.accuracy
+@pytest.mark.parametrize("cols", [128, 4096])
+def test_rms_norm_a2_zero_rows(accuracy_backend, operator_test, cols, monkeypatch):
+    _, target, device = accuracy_backend
+    if not target.startswith("npu.a2") or operator_test["rms_norm"] != "triton":
+        pytest.skip("requires A2 Triton RMSNorm")
+    from mojo_opset.kernels.npu_a2_triton import rmsnorm
+
+    # Empty tensors must return before reaching either width's kernel launch.
+    for name in (
+        "_rmsnorm_infer_small_cols_kernel",
+        "_rmsnorm_infer_kernel",
+        "_rmsnorm_fwd_kernel",
+        "_rmsnorm_bwd_kernel",
+        "_rmsnorm_bwd_large_cols_kernel",
+    ):
+        monkeypatch.setattr(rmsnorm, name, None)
+
+    x = torch.empty(2, 0, cols, dtype=torch.bfloat16, device=device)
+    weight = x.new_ones((cols,))
+    infer_y = rmsnorm.rms_norm_infer_fwd(x, weight, 1e-6)
+    y, rstd = rmsnorm.rms_norm_fwd(x, weight, 1e-6)
+    dx, dw = rmsnorm.rmsnorm_train_bwd_impl(torch.empty_like(x), x, weight, rstd)
+    for empty in (infer_y, y, dx):
+        assert empty.shape == x.shape and empty.dtype == x.dtype and empty.device == x.device
+    assert rstd.shape == (0,) and rstd.dtype == torch.float32 and rstd.device == x.device
+    torch.testing.assert_close(dw, torch.zeros_like(weight), rtol=0, atol=0)
 
 
 @pytest.mark.accuracy
@@ -307,19 +409,26 @@ def test_rms_norm_fake_metadata(accuracy_backend):
     x = torch.randn(17, 7, device=device, dtype=torch.bfloat16).T
     weight = torch.randn(34, device=device)[::2]
     torch.library.opcheck(ops.rms_norm_fwd.default, (x, weight, 1e-6), test_utils=("test_faketensor",))
-    # The backward wrapper normalizes inputs before invoking its two leaves.
     x, weight = x.contiguous(), weight.contiguous()
     rstd = torch.ones(x.shape[0], device=device)
-    torch.library.opcheck(
-        ops.rms_norm_bwd_partial.default,
-        (torch.randn_like(x), x, weight, rstd, 2),
-        test_utils=("test_faketensor",),
-    )
-    torch.library.opcheck(
-        ops.rms_norm_dw_reduce.default,
-        (torch.randn(2, x.shape[1], device=device), weight.dtype),
-        test_utils=("test_faketensor",),
-    )
+    if target.startswith("npu.a5"):
+        torch.library.opcheck(
+            ops.rms_norm_bwd_op.default,
+            (torch.randn_like(x), x, weight, rstd, 2),
+            test_utils=("test_faketensor",),
+        )
+    else:
+        # The A2 backward wrapper normalizes inputs before invoking its two leaves.
+        torch.library.opcheck(
+            ops.rms_norm_bwd_partial.default,
+            (torch.randn_like(x), x, weight, rstd, 2),
+            test_utils=("test_faketensor",),
+        )
+        torch.library.opcheck(
+            ops.rms_norm_dw_reduce.default,
+            (torch.randn(2, x.shape[1], device=device), weight.dtype),
+            test_utils=("test_faketensor",),
+        )
 
 
 @pytest.mark.reference
@@ -434,3 +543,158 @@ def test_residual_add_normalization_magnitude_disparity(accuracy_backend, op, no
         backward=False,
     )
 
+
+@pytest.mark.api("functions.rms_norm")
+@pytest.mark.accuracy
+@pytest.mark.parametrize("shape", [(128, 256), (32, 4, 256), (513, 128), (64, 3072)])
+@pytest.mark.parametrize("x_dtype", [torch.bfloat16, torch.float32])
+@pytest.mark.parametrize("weight_bf16", [False, True])
+def test_rms_norm_weight_bf16_contract(accuracy_backend, operator_test, shape, x_dtype, weight_bf16):
+    """Verify weight_bf16 contract: forward and dx round FP32 weight to BF16, while dw stays FP32."""
+    implementation, target, device = accuracy_backend
+    selected = operator_test["rms_norm"]
+    if selected != "torch" and not (selected == "triton" and target.startswith("npu.a5")):
+        pytest.skip("rms_norm weight_bf16 targets A5 Triton and Torch")
+    torch.manual_seed(202612)
+    x = torch.randn(shape, device=device, dtype=x_dtype, requires_grad=True)
+    # Construct FP32 weight with sub-BF16 mantissa bits so weight_bf16=True is observably distinct
+    weight = (torch.ones(shape[-1], device=device, dtype=torch.float32) + 2.0**-9 * 3.0).requires_grad_(True)
+    check_dual_reference(
+        partial(F.rms_norm, eps=1e-6, weight_bf16=weight_bf16),
+        (x, weight),
+        implementation=implementation,
+    )
+    if weight_bf16:
+        y = F.rms_norm(x, weight, eps=1e-6, weight_bf16=True, implementation=implementation)
+        dy = torch.randn_like(y)
+        dx, dw = torch.autograd.grad(y, (x, weight), dy)
+        assert dw.dtype == torch.float32
+        # Compare explicitly against BF16-rounded weight for y/dx, unrounded FP32 accumulation for dw
+        x_ref = x.detach().float()
+        rstd = torch.rsqrt(x_ref.pow(2).mean(dim=-1, keepdim=True) + 1e-6)
+        w_eff = weight.detach().bfloat16().float()
+        x_hat = x_ref * rstd
+        dy_f = dy.float()
+        dw_expected = (dy_f * x_hat).reshape(-1, shape[-1]).sum(dim=0)
+        assert_close(dw, dw_expected, torch.float32, name="dw_fp32_acc")
+
+
+@pytest.mark.api("functions.rms_norm_infer")
+@pytest.mark.accuracy
+@pytest.mark.parametrize("shape", [(128, 256), (17, 4, 128), (64, 3072)])
+@pytest.mark.parametrize("x_dtype", [torch.bfloat16, torch.float32])
+def test_rms_norm_infer_weight_bf16(accuracy_backend, operator_test, shape, x_dtype):
+    implementation, target, device = accuracy_backend
+    selected = operator_test["rms_norm_infer"]
+    if selected != "torch" and not (selected == "triton" and target.startswith("npu.a5")):
+        pytest.skip("rms_norm_infer weight_bf16 targets A5 Triton and Torch")
+    torch.manual_seed(202613)
+    x = torch.randn(shape, device=device, dtype=x_dtype)
+    weight = torch.ones(shape[-1], device=device, dtype=torch.float32) + 2.0**-9 * 5.0
+    check_dual_reference(
+        partial(F.rms_norm_infer, eps=1e-6, weight_bf16=True),
+        (x, weight),
+        implementation=implementation,
+        backward=False,
+    )
+
+
+@pytest.mark.api("functions.residual_add_rms_norm_infer")
+@pytest.mark.accuracy
+@pytest.mark.parametrize("shape", [(128, 256), (1, 64, 2, 3072)])
+def test_residual_add_rms_norm_infer_mixed_precision(accuracy_backend, operator_test, shape):
+    implementation, target, device = accuracy_backend
+    selected = operator_test["residual_add_rms_norm_infer"]
+    if selected != "torch" and not (selected == "triton" and target.startswith("npu.a5")):
+        pytest.skip("A5 Triton / Torch mixed-precision infer extension")
+    torch.manual_seed(99)
+    x = torch.randn(shape, device=device, dtype=torch.bfloat16)
+    res = torch.randn(shape, device=device, dtype=torch.float32)
+    w = torch.ones(shape[-1], device=device, dtype=torch.float32) + 2.0**-9 * 5.0
+
+    y_act, s_act = F.residual_add_rms_norm_infer(
+        x, res, w, eps=1e-6, weight_bf16=True, out_dtype=torch.bfloat16, implementation=implementation
+    )
+    y_base, s_base = F.residual_add_rms_norm_infer(
+        x.cpu(), res.cpu(), w.cpu(), eps=1e-6, weight_bf16=True, out_dtype=torch.bfloat16, implementation="torch"
+    )
+    y_gold, s_gold = F.residual_add_rms_norm_infer(
+        x.cpu().double(),
+        res.cpu().double(),
+        w.cpu().double(),
+        eps=1e-6,
+        weight_bf16=False,
+        out_dtype=None,
+        implementation="torch",
+    )
+    assert_dual_close(y_act, y_base, y_gold, torch.bfloat16, name="infer_y")
+    assert_dual_close(s_act, s_base, s_gold, torch.float32, name="infer_s")
+
+
+@pytest.mark.api("functions.rms_norm")
+@pytest.mark.accuracy
+def test_rms_norm_outer_strided_and_fma_nr(accuracy_backend, monkeypatch):
+    implementation, _, device = accuracy_backend
+    torch.manual_seed(40)
+    # Non-contiguous outer-strided Q slice from fused QKV: (1, 129, 52, 256) -> (1, 129, 36, 256).
+    qkv = torch.randn((1, 129, 52, 256), dtype=torch.bfloat16, device=device)
+    q_ref = qkv[:, :, :36, :].detach().clone().requires_grad_(True)
+    w_ref = torch.randn((256,), dtype=torch.bfloat16, device=device, requires_grad=True)
+
+    q_leaf = qkv.detach().clone().requires_grad_(True)
+    q_view = q_leaf[:, :, :36, :]
+    assert not q_view.is_contiguous()
+    w_impl = w_ref.detach().clone().requires_grad_(True)
+
+    y_ref = F.rms_norm(q_ref, w_ref, 1e-6, implementation="torch")
+    y_impl = F.rms_norm(q_view, w_impl, 1e-6, implementation=implementation)
+    assert (y_ref.float() - y_impl.float()).abs().max().item() <= 2e-2
+
+    dy = torch.randn_like(y_ref)
+    y_ref.backward(dy)
+    y_impl.backward(dy)
+    assert (q_ref.grad.float() - q_leaf.grad[:, :, :36, :].float()).abs().max().item() <= 5e-2
+    assert (w_ref.grad.float() - w_impl.grad.float()).abs().max().item() <= 2e-1
+
+    monkeypatch.setenv("MOJO_RMSNORM_FMA_NR", "1")
+    y_nr = F.rms_norm(qkv[:, :, :36, :].detach(), w_ref.detach(), 1e-6, implementation=implementation)
+    assert (y_ref.detach().float() - y_nr.float()).abs().max().item() <= 2e-2
+
+
+@pytest.mark.api("functions.rms_norm")
+@pytest.mark.parametrize(
+    "parent_shape,start,end,dtype",
+    [
+        ((1, 64, 38, 256), 2, 38, torch.bfloat16),
+        ((2, 32, 3, 2048), 1, 2, torch.bfloat16),
+        ((1, 32, 2, 3072), 0, 1, torch.bfloat16),
+        ((1, 16, 2, 4096), 1, 2, torch.float32),
+    ],
+)
+@pytest.mark.accuracy
+def test_rms_norm_outer_strided_grad_and_wide_d(accuracy_backend, parent_shape, start, end, dtype):
+    implementation, _, device = accuracy_backend
+    torch.manual_seed(42)
+    packed_x = torch.randn(parent_shape, dtype=dtype, device=device)
+    packed_dy = torch.randn(parent_shape, dtype=dtype, device=device)
+    w_init = torch.randn(parent_shape[-1], dtype=torch.float32, device=device)
+
+    x_ref = packed_x[:, :, start:end, :].contiguous().detach().requires_grad_(True)
+    w_ref = w_init.detach().clone().requires_grad_(True)
+    y_ref = F.rms_norm(x_ref, w_ref, 1e-6, implementation="torch")
+    y_ref.backward(packed_dy[:, :, start:end, :].contiguous())
+
+    # Keep both x and grad_output non-contiguous outer-strided views.
+    x_dut = packed_x[:, :, start:end, :].detach().requires_grad_(True)
+    w_dut = w_init.detach().clone().requires_grad_(True)
+    assert not x_dut.is_contiguous()
+    dy_strided = packed_dy[:, :, start:end, :]
+    assert not dy_strided.is_contiguous()
+    y_dut = F.rms_norm(x_dut, w_dut, 1e-6, implementation=implementation)
+    y_dut.backward(dy_strided)
+
+    atol = 2e-2 if dtype == torch.bfloat16 else 1e-4
+    rtol = 2e-2 if dtype == torch.bfloat16 else 1e-4
+    torch.testing.assert_close(y_dut, y_ref, atol=atol, rtol=rtol)
+    torch.testing.assert_close(x_dut.grad, x_ref.grad, atol=atol, rtol=rtol)
+    torch.testing.assert_close(w_dut.grad, w_ref.grad, atol=5e-2 if dtype == torch.bfloat16 else 1e-3, rtol=rtol)

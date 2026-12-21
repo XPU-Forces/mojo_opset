@@ -690,7 +690,7 @@ __aicore__ inline void VecOpDet<FAGT>::OrderAccumDq(GlobalTensor<INPUT_TYPE> dst
     set_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
     wait_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
 
-    AscendC::SetAtomicType<float>();
+    AscendC::SetAtomicAdd<float>();
     DataCopy(dqWorkSpaceGm[copyInGmOffset], addTensor, dataSize);
     AscendC::SetAtomicNone();
   }
@@ -755,7 +755,7 @@ __aicore__ inline void VecOpDet<FAGT>::OrderAccum(GlobalTensor<float> dstTensor,
   intriParams.srcStride = 0;
   intriParams.dstStride = (headNum - 1) * headDim * sizeof(float);
 
-  AscendC::SetAtomicType<float>();
+  AscendC::SetAtomicAdd<float>();
   DataCopyPad(dstTensor[copyOutGmOffset], addTensor, intriParams);
   AscendC::SetAtomicNone();
 

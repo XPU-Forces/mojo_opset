@@ -117,6 +117,8 @@ class Collector:
                         {
                             "names": list(mark.args),
                             "ops": list(mark.kwargs["ops"]) if "ops" in mark.kwargs else None,
+                            "targets": list(mark.kwargs["targets"]) if "targets" in mark.kwargs else None,
+                            "required_implementation": mark.kwargs.get("required_implementation"),
                         }
                         for mark in item.iter_markers("api")
                     ],
@@ -124,7 +126,8 @@ class Collector:
             )
         output.write_text(json.dumps(records), encoding="utf-8")
 
-args = ["--collect-only", "-q", "-o", "log_cli=false", "tests/functions", "tests/modules", "tests/performance"]
+roots = [p for p in ("tests/functions", "tests/modules", "tests/distributed", "tests/performance") if (Path(sys.argv[1]) / p).exists()]
+args = ["--collect-only", "-q", "-o", "log_cli=false", *roots]
 status = pytest.main(args, plugins=[Collector()])
 assert not any(name.endswith(("_adapters.npu", "_adapters.ilu", "_adapters.mlu")) for name in sys.modules)
 raise SystemExit(status)

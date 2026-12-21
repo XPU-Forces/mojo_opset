@@ -3,7 +3,7 @@
 #include "kernel/runtime.h"
 #include "kernel/task_scheduler.h"
 
-namespace SWA_v5::Backward {
+namespace SWA_v5::SWA_BWD_NS {
 
 struct AicStageTask {
     TaskInfo task;
@@ -144,13 +144,13 @@ public:
         uint32_t c1_co1_slot = 0U;
         issue_mm_with_resident_lhs<false>(
             rt.dout_a1[stage.q_l1_slot], rt.v_b1, v_gm,
-            kv_stride_, kv_offset, BWD_TILE_K,
+            kv_stride_, kv_offset, stage.task.kv_rows,
             c1_ab_slot, c1_co1_slot);
         uint32_t c2_ab_slot = 0U;
         uint32_t c2_co1_slot = 0U;
         issue_mm_with_resident_lhs<true>(
             rt.q_a1[stage.q_l1_slot], rt.k_b1[k_l1_slot], k_gm,
-            kv_stride_, kv_offset, BWD_TILE_K,
+            kv_stride_, kv_offset, stage.task.kv_rows,
             c2_ab_slot, c2_co1_slot);
         finish_mm_to_ub(c1_co1_slot, BWD_TILE_K, rt.c1_ub(slot));
         finish_mm_to_ub(c2_co1_slot, BWD_TILE_K, rt.c2_ub(slot));
@@ -167,12 +167,12 @@ public:
         uint32_t c1_ab_slot = 0U;
         issue_mm_with_resident_lhs<false>(
             rt.dout_a1[stage.q_l1_slot], rt.v_b1, v_gm,
-            kv_stride_, kv_offset, BWD_TILE_K,
+            kv_stride_, kv_offset, stage.task.kv_rows,
             c1_ab_slot, preissued_c1_co1_slot_);
         uint32_t c2_ab_slot = 0U;
         issue_mm_with_resident_lhs<true>(
             rt.q_a1[stage.q_l1_slot], rt.k_b1[k_l1_slot], k_gm,
-            kv_stride_, kv_offset, BWD_TILE_K,
+            kv_stride_, kv_offset, stage.task.kv_rows,
             c2_ab_slot, preissued_c2_co1_slot_);
         preissued_issue_idx_ = stage.issue_idx;
         has_preissued_c1_c2_ = true;
@@ -437,10 +437,10 @@ private:
     template<bool RETAIN_RHS, class A1, class B1>
     __aicore__ inline void issue_mm_with_resident_lhs(
         A1& lhs_l1, B1& rhs_l1, AscendC::GlobalTensor<InputT>& rhs_gm,
-        uint32_t rhs_stride, uint32_t rhs_offset, uint32_t n,
+        uint32_t rhs_stride, uint32_t rhs_offset, uint32_t rhs_rows,
         uint32_t& ab_slot, uint32_t& co1_slot) {
         next_l0_slots(ab_slot, co1_slot);
-        load_l1(rhs_l1, rhs_gm, rhs_stride, rhs_offset, n);
+        load_l1(rhs_l1, rhs_gm, rhs_stride, rhs_offset, rhs_rows);
         rhs_l1.consumer_wait();
 
         rt.a2[ab_slot].producer_wait();
@@ -462,7 +462,7 @@ private:
         rt.mm_co1[co1_slot].producer_wait();
         AscendC::MmadParams mm_params;
         mm_params.m = static_cast<uint16_t>(BWD_TILE_Q);
-        mm_params.n = static_cast<uint16_t>(n);
+        mm_params.n = static_cast<uint16_t>(BWD_TILE_K);
         mm_params.k = static_cast<uint16_t>(BWD_DIM);
         mm_params.cmatrixInitVal = true;
         mm_params.cmatrixSource = false;
@@ -559,11 +559,11 @@ private:
     template<bool RETAIN_RHS, class A1, class B1>
     __aicore__ inline void run_mm_with_resident_lhs(A1& lhs_l1, B1& rhs_l1,
         AscendC::GlobalTensor<InputT>& rhs_gm, uint32_t rhs_stride, uint32_t rhs_offset,
-        uint32_t m, uint32_t n, AscendC::LocalTensor<float> dst_ub) {
+        uint32_t m, uint32_t rhs_rows, AscendC::LocalTensor<float> dst_ub) {
         uint32_t ab_slot = 0U;
         uint32_t co1_slot = 0U;
         next_l0_slots(ab_slot, co1_slot);
-        load_l1(rhs_l1, rhs_gm, rhs_stride, rhs_offset, n);
+        load_l1(rhs_l1, rhs_gm, rhs_stride, rhs_offset, rhs_rows);
         rhs_l1.consumer_wait();
 
         rt.a2[ab_slot].producer_wait();
@@ -584,7 +584,7 @@ private:
         rt.mm_co1[co1_slot].producer_wait();
         AscendC::MmadParams mm_params;
         mm_params.m = static_cast<uint16_t>(BWD_TILE_Q);
-        mm_params.n = static_cast<uint16_t>(n);
+        mm_params.n = static_cast<uint16_t>(BWD_TILE_K);
         mm_params.k = static_cast<uint16_t>(BWD_DIM);
         mm_params.cmatrixInitVal = true;
         mm_params.cmatrixSource = false;
@@ -597,7 +597,7 @@ private:
 
         rt.mm_co1[co1_slot].consumer_wait();
         AscendC::FixpipeParamsC310<SWA_v5::prim::CFG_ROW_MAJOR_TO_UB.format> fixpipe_params;
-        fixpipe_params.nSize = n;
+        fixpipe_params.nSize = BWD_TILE_K;
         fixpipe_params.mSize = BWD_TILE_Q;
         fixpipe_params.srcStride = BWD_TILE_Q;
         fixpipe_params.dstStride = BWD_TILE_K;
@@ -864,4 +864,4 @@ private:
     AscendC::TEventID fix_to_scalar_event_;
 };
 
-}  // namespace SWA_v5::Backward
+}  // namespace SWA_v5::SWA_BWD_NS
