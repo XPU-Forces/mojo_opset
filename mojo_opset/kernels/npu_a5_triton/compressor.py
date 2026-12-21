@@ -23,6 +23,11 @@ def _weighted_pair(s0, s1, k0, k1):
 
 
 @triton.jit
+def _load_predecessor(row, cols, D: tl.constexpr):
+    return tl.load(row + D + cols), tl.load(row + cols)
+
+
+@triton.jit
 def _request(meta, r, requests, tokens, blocks, max_query_len):
     # Row 2 is reserved. Keep indices local to a tile in i32, but widen BEFORE
     # computing any global row address or adding a length to a carrier base.
@@ -71,13 +76,17 @@ def _pool_kernel(
                 # pointer to base-1, even for the first token of the carrier.
                 history = state + (block * RING + (start - 1) % RING) * (2 * D)
                 if GATHERED:
+                    # Load inside each branch. Triton-Ascend 3.2.1 can
+                    # miscompile a pointer selected from two allocations.
                     index = tl.load(indices + r)
                     if (index >= 0) & (index < gathered_rows):
-                        history = prev + index * (2 * D)
+                        s0, k0 = _load_predecessor(prev + index * (2 * D), cols, D)
+                    else:
+                        s0, k0 = _load_predecessor(history, cols, D)
+                else:
+                    s0, k0 = _load_predecessor(history, cols, D)
                 row = base * D + cols
-                s0 = tl.load(history + D + cols)
                 s1 = tl.load(scores + row)
-                k0 = tl.load(history + cols)
                 k1 = tl.load(kv + row)
                 tl.store(out + row, _weighted_pair(s0, s1, k0, k1))
 
