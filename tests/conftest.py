@@ -112,6 +112,20 @@ def pytest_collection_modifyitems(config, items):
         items[:] = [item for item in items if item not in excluded]
 
 
+@pytest.fixture(scope="session", autouse=True)
+def _distributed_session_teardown():
+    yield
+    if int(os.getenv("WORLD_SIZE", "1")) > 1:
+        import torch.distributed as dist
+
+        try:
+            if hasattr(torch, "npu") and getattr(torch.npu, "is_initialized", lambda: False)():
+                torch.npu.synchronize()
+        finally:
+            if dist.is_initialized():
+                dist.destroy_process_group()
+
+
 @pytest.fixture(scope="session")
 def accuracy_backend(pytestconfig):
     explicit_target = pytestconfig.getoption("--mojo-target")
@@ -168,7 +182,8 @@ def ep_group(accuracy_backend):
     torch.npu.set_device(int(os.environ["LOCAL_RANK"]))
     dist.init_process_group("gloo")
     yield dist.group.WORLD
-    dist.destroy_process_group()
+    if dist.is_initialized():
+        dist.destroy_process_group()
 
 
 @pytest.fixture(scope="session")
