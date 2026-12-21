@@ -44,16 +44,7 @@ measurement: Triton's default ``do_bench`` flushes L2, and a bare warm loop is
 swamped by the ~70 us host launch cost, so ``_steady_bench`` times graph
 replays instead.  Tuning happens once per group; later launches bypass the
 tuner (see ``_launch``), because its Python dispatch costs ~30 us per call.
-
-``profiling_test`` collects a 13-step torch/torch_npu profiler trace (NPU:
-``PipeUtilization``; CUDA: CUDA activities) and ``profile_shapes`` turns the
-exported ``kernel_details.csv`` into MBU / busiest-pipe numbers::
-
-    npu-python shared_expert_gate.py --device-type npu --device npu:2
 """
-
-import glob
-import os
 
 import torch
 
@@ -66,20 +57,6 @@ except ImportError:  # pragma: no cover - CPU-only environments
     triton = None
     tl = None
     _HAS_TRITON = False
-
-PEAK_BW = 1.6e12  # 910B3 HBM spec, same denominator as the A2 MBU model
-MBU_TARGET = 0.6
-BOUND_TARGET = 0.8
-
-# Same 10 large shapes as test_shared_expert_gate.py.
-PROFILE_SHAPES = (
-    (8192, 2048), (16384, 2048), (32768, 2048),
-    (4096, 3584), (8192, 3584),
-    (4096, 4096), (8192, 4096),
-    (4096, 5120), (8192, 5120),
-    (8192, 7168),
-)
-
 
 def triton_available(x: torch.Tensor) -> bool:
     """True when ``x`` lives on an accelerator this module can target."""
@@ -282,9 +259,6 @@ def shared_expert_gate_fwd_impl(
     _launch(x2, w, s2, out, n, d, block_m, block_k)
     return out.reshape(shape)
 
-# Model-facing alias kept for the standalone profiling helpers below.
-qwen3_5_moe_shared_expert_gate = shared_expert_gate_fwd_impl
-
 
 @torch.library.custom_op("mojo_npu_triton_a2::shared_expert_gate_fwd", mutates_args=())
 def shared_expert_gate_fwd(
@@ -298,166 +272,3 @@ def shared_expert_gate_fwd(
 @shared_expert_gate_fwd.register_fake
 def _shared_expert_gate_fwd_fake(hidden_states, gate_weight, shared_out):
     return torch.empty_like(shared_out, memory_format=torch.contiguous_format)
-
-
-def _kernel_seconds(n: int, d: int, dtype: torch.dtype) -> float:
-    """HBM bytes moved by one launch."""
-    return (3 * n * d + d) * (torch.finfo(dtype).bits // 8)
-
-
-def _export_kernel_details(trace_dir):
-    """Export torch_npu's raw trace to ``ASCEND_PROFILER_OUTPUT/kernel_details.csv``."""
-    import csv as _csv
-    import subprocess
-    import sys
-
-    prof_dirs = sorted(glob.glob(os.path.join(trace_dir, "**", "PROF_*"), recursive=True),
-                       key=os.path.getmtime)
-    if not prof_dirs:
-        return None
-    prof_dir = prof_dirs[-1]
-    ascend_home = os.environ.get("ASCEND_HOME_PATH")
-    if not ascend_home:
-        print("  msprof export skipped: ASCEND_HOME_PATH is not set", flush=True)
-        return None
-    msprof = os.path.join(
-        ascend_home, "tools/profiler/profiler_tool/analysis/msprof/msprof.py")
-    done = subprocess.run([sys.executable, msprof, "export", "summary", "-dir", prof_dir],
-                          capture_output=True, text=True)
-    if done.returncode != 0:
-        print(f"  msprof export failed: {done.stderr.strip()[:200]}", flush=True)
-        return None
-    summaries = sorted(glob.glob(os.path.join(
-        prof_dir, "mindstudio_profiler_output", "op_summary*.csv")))
-    if not summaries:
-        return None
-    ascend_pt = os.path.dirname(prof_dir)
-    target = os.path.join(ascend_pt, "ASCEND_PROFILER_OUTPUT", "kernel_details.csv")
-    os.makedirs(os.path.dirname(target), exist_ok=True)
-    with open(summaries[0], encoding="utf-8", newline="") as src:
-        rows = list(_csv.reader(src))
-    header = rows[0]
-    for old, new in (("Op Name", "Name"), ("Task Duration(us)", "Duration(us)")):
-        if old in header:
-            header[header.index(old)] = new
-    rows[0] = header
-    with open(target, "w", encoding="utf-8", newline="") as dst:
-        _csv.writer(dst).writerows(rows)
-    return target
-
-
-def _steady_stats(csv_path):
-    """Steady-state duration and busiest AIV pipe ratio of one kernel_details.csv."""
-    import csv as _csv
-
-    units = ("aiv_vec_ratio", "aiv_mte2_ratio", "aiv_mte3_ratio",
-             "aiv_scalar_ratio", "aiv_mte1_ratio")
-    durations, peaks = [], []
-    with open(csv_path, encoding="utf-8", newline="") as handle:
-        for row in _csv.DictReader(handle):
-            if row.get("Task Type") != "AI_VECTOR_CORE":
-                continue
-            durations.append(float(row.get("Duration(us)") or 0.0))
-            peaks.append(max(float(row.get(unit) or 0.0) for unit in units))
-    if not durations:
-        return None, None
-    # Steady state: the fastest quarter of the launches.
-    limit = sorted(durations)[max(0, len(durations) // 4 - 1)]
-    keep = [i for i, value in enumerate(durations) if value <= limit]
-    return (sum(durations[i] for i in keep) / len(keep),
-            sum(peaks[i] for i in keep) / len(keep))
-
-
-def profiling_test(fn_triton, device_type="npu", device=None, result_dir="result_dir",
-                   l2_cache=False):
-    """Profile the current case with a fixed 13-step schedule (PipeUtilization on NPU).
-
-    ``l2_cache=True`` additionally enables msprof L2 hit-rate collection, which
-    changes msprof's default cache handling, to check whether results depend on
-    a warm L2.
-    """
-    from torch.profiler import ProfilerActivity
-
-    if device_type == "npu":
-        import torch_npu  # noqa: F401
-
-        profiler = torch_npu.profiler
-        activities = [profiler.ProfilerActivity.CPU, profiler.ProfilerActivity.NPU]
-        options = {"experimental_config": profiler._ExperimentalConfig(
-            aic_metrics=profiler.AiCMetrics.PipeUtilization,
-            profiler_level=profiler.ProfilerLevel.Level1,
-            l2_cache=l2_cache,
-        )}
-        device = device or "npu:0"
-    else:
-        profiler = torch.profiler
-        activities = [ProfilerActivity.CPU, ProfilerActivity.CUDA]
-        options = {}
-        device = device or "cuda:0"
-
-    fn_triton()  # compile / warm up outside the profiled window
-    getattr(torch, device_type).synchronize(device)
-    with profiler.profile(
-        activities=activities,
-        with_stack=False,
-        record_shapes=False,
-        profile_memory=False,
-        schedule=profiler.schedule(wait=1, warmup=1, active=10, repeat=1, skip_first=1),
-        on_trace_ready=profiler.tensorboard_trace_handler(str(result_dir)),
-        **options,
-    ) as prof:
-        for _ in range(13):
-            fn_triton()
-            getattr(torch, device_type).synchronize(device)
-            prof.step()
-    return result_dir
-
-
-def profile_shapes(cases=None, result_dir="result_dir", device_type="npu", device=None,
-                   l2_cache=False):
-    """Profile ``cases`` and report MBU / busiest pipe; returns one record per case."""
-    cases = cases or [(t, d, dt) for t, d in PROFILE_SHAPES
-                      for dt in (torch.bfloat16, torch.float16)]
-    os.makedirs(result_dir, exist_ok=True)
-    records = []
-    for tokens, hidden, dtype in cases:
-        torch.manual_seed(0)
-        x = torch.randn(tokens, hidden, device=device_type, dtype=dtype)
-        w = torch.randn(1, hidden, device=device_type, dtype=dtype)
-        s = torch.randn(tokens, hidden, device=device_type, dtype=dtype)
-        case_dir = os.path.join(result_dir, f"{tokens}x{hidden}_{str(dtype).split('.')[-1]}")
-        os.makedirs(case_dir, exist_ok=True)
-        profiling_test(lambda: qwen3_5_moe_shared_expert_gate(x, w, s),
-                       device_type, device, case_dir, l2_cache=l2_cache)
-        csvs = glob.glob(os.path.join(case_dir, "**", "kernel_details.csv"), recursive=True)
-        if not csvs:
-            exported = _export_kernel_details(case_dir)
-            csvs = [exported] if exported else []
-        steady_us, bound = _steady_stats(max(csvs, key=os.path.getmtime)) if csvs else (None, None)
-        record = dict(tokens=tokens, hidden=hidden,
-                      dtype=str(dtype).split(".")[-1], steady_us=steady_us, bound=bound)
-        if steady_us:
-            record["mbu"] = _kernel_seconds(tokens, hidden, dtype) / (steady_us * 1e-6) / PEAK_BW
-        record["ok"] = bool(record.get("mbu", 0) > MBU_TARGET and (bound or 0) >= BOUND_TARGET)
-        records.append(record)
-        print(f"{tokens:>6}x{hidden:<5} {record['dtype']:<9} "
-              f"t={steady_us if steady_us else float('nan'):7.1f}us "
-              f"MBU={record.get('mbu', float('nan')):.3f} bound={bound or 0:.3f} "
-              f"{'PASS' if record['ok'] else 'FAIL'}", flush=True)
-    return records
-
-
-if __name__ == "__main__":
-    import argparse
-
-    parser = argparse.ArgumentParser(description="profile the shared_expert_gate operator")
-    parser.add_argument("--device-type", choices=("npu", "cuda"), default="npu")
-    parser.add_argument("--device", default=None)
-    parser.add_argument("--result-dir", default="result_dir")
-    parser.add_argument("--l2-cache", action="store_true",
-                        help="enable msprof L2 hit-rate collection")
-    args = parser.parse_args()
-    rows = profile_shapes(result_dir=args.result_dir, device_type=args.device_type,
-                          device=args.device, l2_cache=args.l2_cache)
-    print(f"\n{sum(r['ok'] for r in rows)}/{len(rows)} cases pass "
-          f"(MBU>{MBU_TARGET} and bound>={BOUND_TARGET})")

@@ -60,6 +60,7 @@ supported shapes, dtypes and options.
 | `rope_infer` | triton, torch_npu | triton, torch_npu |
 | `rotate_activation` | torch | torch |
 | `sdpa_infer` | triton | triton |
+| `shared_expert_gate` | triton | triton |
 | `silu` | triton, torch_npu | triton, torch_npu |
 | `situ_and_mul` | triton | triton |
 | `static_quant` | triton | triton |

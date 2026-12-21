@@ -3732,6 +3732,48 @@ operators:
             - tests/performance/modules/test_attention.py
           950/performance:
             - tests/performance/modules/test_attention.py
+  shared_expert_gate:
+    rules:
+      - paths:
+          - mojo_opset/functions/shared_expert_gate.py
+          - mojo_opset/kernels/torch/shared_expert_gate.py
+        jobs:
+          910b/performance:
+            - tests/performance/functions/test_shared_expert_gate.py
+          910b/triton:
+            - tests/functions/test_shared_expert_gate.py
+          950/performance:
+            - tests/performance/functions/test_shared_expert_gate.py
+          950/triton:
+            - tests/functions/test_shared_expert_gate.py
+      - paths:
+          - mojo_opset/kernels/npu_a2_triton/shared_expert_gate.py
+        jobs:
+          910b/performance:
+            - tests/performance/functions/test_shared_expert_gate.py
+          910b/triton:
+            - tests/functions/test_shared_expert_gate.py
+      - paths:
+          - mojo_opset/kernels/npu_a5_triton/shared_expert_gate.py
+        jobs:
+          950/performance:
+            - tests/performance/functions/test_shared_expert_gate.py
+          950/triton:
+            - tests/functions/test_shared_expert_gate.py
+      - paths:
+          - tests/functions/test_shared_expert_gate.py
+        jobs:
+          910b/triton:
+            - tests/functions/test_shared_expert_gate.py
+          950/triton:
+            - tests/functions/test_shared_expert_gate.py
+      - paths:
+          - tests/performance/functions/test_shared_expert_gate.py
+        jobs:
+          910b/performance:
+            - tests/performance/functions/test_shared_expert_gate.py
+          950/performance:
+            - tests/performance/functions/test_shared_expert_gate.py
   silu:
     rules:
       - paths:
