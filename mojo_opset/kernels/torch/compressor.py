@@ -25,6 +25,7 @@ def compressor_from_projected_fwd(
     gathered = prev_rows is not None
     collected = prev_row_indices.detach().to("cpu").tolist() if gathered else None
     ring_blocks = state_cache.shape[0]
+    updates = []
     for request in range(requests):
         block = int(blocks[request])
         length = int(used[request])
@@ -65,5 +66,9 @@ def compressor_from_projected_fwd(
             tail = min(length, STATE_RING_ROWS)
             tail_offsets = offsets[length - tail :]
             slots = positions[length - tail :] % STATE_RING_ROWS
-            state_cache[block, slots] = torch.cat((kv[base + tail_offsets], scores[base + tail_offsets]), dim=1)
+            updates.append((block, slots, base + tail_offsets))
+    # Requests may share a page. Read every predecessor from the entry state
+    # before committing tails in metadata order, just like the two NPU stages.
+    for block, slots, source in updates:
+        state_cache[block, slots] = torch.cat((kv[source], scores[source]), dim=1)
     return out
