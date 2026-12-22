@@ -386,6 +386,10 @@ def _env(provider=None):
 
 
 def _package(tree, command="bdist_wheel", provider=None, *, success=True):
+    if success:
+        # setuptools' bdist_wheel uses a non-atomic exists() + makedirs() check
+        # for dist_dir; pre-create it before concurrent ThreadPoolExecutor calls.
+        (tree / "dist").mkdir(parents=True, exist_ok=True)
     result = subprocess.run(
         [sys.executable, "setup.py", command, "--dist-dir", str(tree / "dist")],
         cwd=tree / "native" if provider is not None else tree,
