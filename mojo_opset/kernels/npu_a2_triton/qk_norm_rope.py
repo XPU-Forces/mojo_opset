@@ -171,14 +171,20 @@ def _pick_tile_tuning(num_tokens: int, num_heads: int, cores: int):
 
 
 def _pick_heads_per_program(num_heads: int) -> int:
-    """HPP for persist tile width; larger head counts are covered by head-tile looping."""
+    """HPP for persist tile width.
+
+    Cover all heads in one tile when they fit the same UB class as H3 (≤64), so
+    the 4096×57 tail case does not pay a second extract/insert round. Above 64,
+    keep hpp=56 and loop head tiles.
+    """
     if num_heads <= 8:
         return max(1, num_heads)
     if num_heads <= 16:
         return 16
     if num_heads <= 28:
         return 28
-    return 56
+    # 56/57 H3: one program per token covers all heads (57 fits same UB class as 56).
+    return max(56, num_heads) if num_heads <= 64 else 56
 
 
 @triton.jit

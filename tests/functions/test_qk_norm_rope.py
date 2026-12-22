@@ -179,6 +179,8 @@ def test_qk_norm_rope_num_heads_lt_hpp(accuracy_backend, shape):
 def test_qk_norm_rope_interleaved(accuracy_backend, shape):
     """GPT-NeoX interleaved pairing must match the torch reference path."""
     implementation, _target, device = accuracy_backend
+    if implementation == "torch_npu":
+        pytest.skip("torch_npu qk_norm_rope supports the half-split layout only")
     tokens, heads = shape
     q, k, qw, kw, rope = make_inputs(tokens, heads, device)
     expected = F.qk_norm_rope_infer(
@@ -195,6 +197,19 @@ def test_qk_norm_rope_interleaved(accuracy_backend, shape):
             name=f"interleaved {implementation} vs torch {name} {shape}",
             **UPSTREAM_TOLERANCE,
         )
+
+
+@pytest.mark.api("functions.qk_norm_rope", "functions.qk_norm_rope_infer")
+@pytest.mark.reference
+def test_qk_norm_rope_torch_npu_rejects_interleaved():
+    """torch_npu path documents half-split only; interleaved must raise."""
+    from mojo_opset.kernels.npu_torch_npu.qk_norm_rope import qk_norm_rope_fwd
+
+    q = torch.zeros(4, 8, HEAD_DIM, dtype=DTYPE)
+    w = torch.ones(HEAD_DIM, dtype=DTYPE)
+    rope = torch.zeros(4, ROTARY_DIM, dtype=DTYPE)
+    with pytest.raises(NotImplementedError, match="half-split"):
+        qk_norm_rope_fwd(q, q, w, w, rope, EPS, True)
 
 
 @pytest.mark.api("functions.qk_norm_rope", "functions.qk_norm_rope_infer")
@@ -513,21 +528,3 @@ def test_qk_norm_rope_heads_below_hpp(accuracy_backend, heads):
     """num_heads smaller than the persist tile width must still be fully written."""
     actual = check_accuracy(accuracy_backend, (257, heads), torch.bfloat16, True)
     assert torch.isfinite(actual[0]).all() and torch.isfinite(actual[1]).all()
-
-
-@pytest.mark.api("functions.qk_norm_rope", "functions.qk_norm_rope_infer")
-@pytest.mark.accuracy
-def test_qk_norm_rope_interleaved(accuracy_backend):
-    """GPT-NeoX interleaved pairing uses the general tile kernel."""
-    implementation, _target, device = accuracy_backend
-    tokens, heads = 64, 8
-    q, k, qw, kw, rope = make_inputs(tokens, heads, device)
-    expected = F.qk_norm_rope_infer(
-        q, k, qw, kw, rope, EPS, interleaved=True, implementation="torch"
-    )
-    actual = F.qk_norm_rope_infer(
-        q, k, qw, kw, rope, EPS, interleaved=True, implementation=implementation
-    )
-    for name, got, ref in (("q", actual[0], expected[0]), ("k", actual[1], expected[1])):
-        assert got.shape == ref.shape and got.dtype == ref.dtype
-        assert_close(got, ref, DTYPE, name=f"interleaved {name}", **UPSTREAM_TOLERANCE)
