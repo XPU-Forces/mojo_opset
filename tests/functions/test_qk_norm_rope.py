@@ -42,6 +42,9 @@ STANDARD_SHAPES = [(1, 8), (1, 56), (257, 8), (257, 56), (1024, 56), (4096, 56)]
 LONG_SHAPES = [(16384, 56)]
 # 57 heads: the 8-head tile leaves a single valid head in the last group.
 HEAD_TAIL_SHAPES = [(257, 57), (4096, 57)]
+# Persist hpp caps at 56; >64 must loop head tiles. <hpp covers small persist tiles.
+HEAD_GT64_SHAPES = [(128, 72), (256, 80)]
+HEAD_LT_HPP_SHAPES = [(128, 8), (256, 16)]
 # Activation dtypes the wrapper accepts; each one is measured on the accelerator.
 ACTIVATION_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
 # Head counts: 1/3/7 take the hpg=1 grid branch, 8 is the group boundary, 57 leaves a
@@ -149,6 +152,49 @@ def test_qk_norm_rope_head_tail(accuracy_backend, shape, strided):
     """57 heads: the last 8-head tile has one valid head; the mask must not write past it."""
     actual = check_accuracy(accuracy_backend, shape, torch.bfloat16, strided)
     assert torch.isfinite(actual[0]).all() and torch.isfinite(actual[1]).all()
+
+
+@pytest.mark.api("functions.qk_norm_rope", "functions.qk_norm_rope_infer")
+@pytest.mark.parametrize("shape", HEAD_GT64_SHAPES, ids=[f"{t}x{h}" for t, h in HEAD_GT64_SHAPES])
+@pytest.mark.accuracy
+def test_qk_norm_rope_num_heads_gt64(accuracy_backend, shape):
+    """Persist hpp is 56; num_heads > 64 must loop head tiles and write every head."""
+    actual = check_accuracy(accuracy_backend, shape, torch.bfloat16, False)
+    assert torch.isfinite(actual[0]).all() and torch.isfinite(actual[1]).all()
+    assert actual[0].shape[1] == shape[1]
+
+
+@pytest.mark.api("functions.qk_norm_rope", "functions.qk_norm_rope_infer")
+@pytest.mark.parametrize("shape", HEAD_LT_HPP_SHAPES, ids=[f"{t}x{h}" for t, h in HEAD_LT_HPP_SHAPES])
+@pytest.mark.accuracy
+def test_qk_norm_rope_num_heads_lt_hpp(accuracy_backend, shape):
+    """num_heads below persist hpp must still mask correctly and match eager."""
+    actual = check_accuracy(accuracy_backend, shape, torch.bfloat16, False)
+    assert torch.isfinite(actual[0]).all() and torch.isfinite(actual[1]).all()
+
+
+@pytest.mark.api("functions.qk_norm_rope", "functions.qk_norm_rope_infer")
+@pytest.mark.parametrize("shape", [(64, 8), (128, 56)], ids=["64x8", "128x56"])
+@pytest.mark.accuracy
+def test_qk_norm_rope_interleaved(accuracy_backend, shape):
+    """GPT-NeoX interleaved pairing must match the torch reference path."""
+    implementation, _target, device = accuracy_backend
+    tokens, heads = shape
+    q, k, qw, kw, rope = make_inputs(tokens, heads, device)
+    expected = F.qk_norm_rope_infer(
+        q, k, qw, kw, rope, EPS, interleaved=True, implementation="torch"
+    )
+    actual = F.qk_norm_rope_infer(
+        q, k, qw, kw, rope, EPS, interleaved=True, implementation=implementation
+    )
+    for name, got, ref in (("q", actual[0], expected[0]), ("k", actual[1], expected[1])):
+        assert_close(
+            got,
+            ref,
+            DTYPE,
+            name=f"interleaved {implementation} vs torch {name} {shape}",
+            **UPSTREAM_TOLERANCE,
+        )
 
 
 @pytest.mark.api("functions.qk_norm_rope", "functions.qk_norm_rope_infer")
@@ -449,3 +495,39 @@ def test_qk_norm_rope_empty_inputs(accuracy_backend, tokens, heads):
     assert got[0].shape == (tokens, heads, HEAD_DIM)
     assert got[1].shape == (tokens, heads, HEAD_DIM)
     assert got[0].numel() == 0 and got[1].numel() == 0
+
+
+@pytest.mark.api("functions.qk_norm_rope", "functions.qk_norm_rope_infer")
+@pytest.mark.parametrize("heads", [72, 80], ids=["h72", "h80"])
+@pytest.mark.accuracy
+def test_qk_norm_rope_heads_above_hpp(accuracy_backend, heads):
+    """Persist hpp caps at 56; head-tile looping must cover num_heads > 64."""
+    actual = check_accuracy(accuracy_backend, (128, heads), torch.bfloat16, False)
+    assert torch.isfinite(actual[0]).all() and torch.isfinite(actual[1]).all()
+
+
+@pytest.mark.api("functions.qk_norm_rope", "functions.qk_norm_rope_infer")
+@pytest.mark.parametrize("heads", [8, 16], ids=["h8", "h16"])
+@pytest.mark.accuracy
+def test_qk_norm_rope_heads_below_hpp(accuracy_backend, heads):
+    """num_heads smaller than the persist tile width must still be fully written."""
+    actual = check_accuracy(accuracy_backend, (257, heads), torch.bfloat16, True)
+    assert torch.isfinite(actual[0]).all() and torch.isfinite(actual[1]).all()
+
+
+@pytest.mark.api("functions.qk_norm_rope", "functions.qk_norm_rope_infer")
+@pytest.mark.accuracy
+def test_qk_norm_rope_interleaved(accuracy_backend):
+    """GPT-NeoX interleaved pairing uses the general tile kernel."""
+    implementation, _target, device = accuracy_backend
+    tokens, heads = 64, 8
+    q, k, qw, kw, rope = make_inputs(tokens, heads, device)
+    expected = F.qk_norm_rope_infer(
+        q, k, qw, kw, rope, EPS, interleaved=True, implementation="torch"
+    )
+    actual = F.qk_norm_rope_infer(
+        q, k, qw, kw, rope, EPS, interleaved=True, implementation=implementation
+    )
+    for name, got, ref in (("q", actual[0], expected[0]), ("k", actual[1], expected[1])):
+        assert got.shape == ref.shape and got.dtype == ref.dtype
+        assert_close(got, ref, DTYPE, name=f"interleaved {name}", **UPSTREAM_TOLERANCE)

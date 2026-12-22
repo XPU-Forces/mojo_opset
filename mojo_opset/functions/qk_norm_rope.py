@@ -116,14 +116,15 @@ def qk_norm_rope_infer(
     rope_table: torch.Tensor,
     eps: float,
     *,
+    interleaved: bool = False,
     implementation: Optional[str] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
-    """Half-split alias of :func:`qk_norm_rope` under the op id this package used first.
+    """Alias of :func:`qk_norm_rope` under the op id this package used first.
 
     Kept because ``mojo_opset`` shipped it before it adopted upstream's name; it registers the
     same providers under ``qk_norm_rope_infer`` so a config that names it still works.
     """
-    return _dispatch(q, k, q_weight, k_weight, rope_table, eps, False, implementation,
+    return _dispatch(q, k, q_weight, k_weight, rope_table, eps, interleaved, implementation,
                      "qk_norm_rope_infer")
 
 

@@ -9,7 +9,8 @@ from mojo_opset.kernels.npu_torch_npu.position_embedding import _rotary_mul
 def qk_norm_rope_fwd(q, k, q_weight, k_weight, rope_table, eps, interleaved):
     if interleaved:
         raise NotImplementedError("torch_npu qk_norm_rope supports the half-split layout only")
-    # Match the Triton numeric contract: RMSNorm, round to BF16, rotate in FP32, store BF16.
+    # Match Triton tile contract: RMSNorm -> BF16 round before rotary; rotate in FP32;
+    # cast once to the activation dtype on store (no second BF16 round after rotation).
     rotary_dim = rope_table.shape[-1]
     half = rotary_dim // 2
     out_dtype = q.dtype
@@ -20,7 +21,7 @@ def qk_norm_rope_fwd(q, k, q_weight, k_weight, rope_table, eps, interleaved):
         cos = rope_table[..., :half].to(torch.float32).unsqueeze(0).unsqueeze(2).repeat(1, 1, 1, 2)
         sin = rope_table[..., half:].to(torch.float32).unsqueeze(0).unsqueeze(2).repeat(1, 1, 1, 2)
         x_rot = _rotary_mul(x_rot.to(torch.float32).unsqueeze(0), cos, sin, None).squeeze(0)
-        out = torch.cat((x_rot.to(torch.bfloat16), x_pass), dim=-1).to(out_dtype)
+        out = torch.cat((x_rot, x_pass.to(torch.float32)), dim=-1).to(out_dtype)
         outputs.append(out)
     return tuple(outputs)
 

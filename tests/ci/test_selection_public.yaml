@@ -2838,6 +2838,11 @@ operators:
           910b/triton:
             - tests/functions/test_qk_norm_rope.py
             - tests/modules/test_qk_norm_rope.py
+          950/performance:
+            - tests/performance/functions/test_qk_norm_rope.py
+          950/triton:
+            - tests/functions/test_qk_norm_rope.py
+            - tests/modules/test_qk_norm_rope.py
       - paths:
           - mojo_opset/kernels/npu_a5_triton/qk_norm_rope.py
         jobs:
@@ -2931,6 +2936,11 @@ operators:
           910b/performance:
             - tests/performance/functions/test_qk_norm_rope.py
           910b/triton:
+            - tests/functions/test_qk_norm_rope.py
+            - tests/modules/test_qk_norm_rope.py
+          950/performance:
+            - tests/performance/functions/test_qk_norm_rope.py
+          950/triton:
             - tests/functions/test_qk_norm_rope.py
             - tests/modules/test_qk_norm_rope.py
       - paths:
