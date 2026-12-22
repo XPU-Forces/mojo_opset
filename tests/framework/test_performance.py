@@ -146,7 +146,7 @@ raise SystemExit(status)
         table_path = root / f"tests/ci/test_selection_{scope}.yaml"
         if not table_path.is_file():
             continue
-        table = yaml.safe_load(table_path.read_text(encoding="utf-8"))
+        table = yaml.load(table_path.read_text(encoding="utf-8"), Loader=getattr(yaml, "CSafeLoader", yaml.SafeLoader))
         for op, entry in table["operators"].items():
             perf_files = {
                 test_file

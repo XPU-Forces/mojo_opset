@@ -9,6 +9,7 @@ import sys
 import sysconfig
 import zipfile
 
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from runpy import run_path
 
@@ -272,8 +273,7 @@ def test_native_build_selection_retention_and_non_npu_isolation(mocked_native_bu
     shutil.which("cmake") is None or (shutil.which("c++") is None and shutil.which("g++") is None),
     reason="CMake and C++ compiler are required",
 )
-@pytest.mark.parametrize("ops", ["all", "other,example,other"])
-def test_cmake_configures_non_npu_provider(tmp_path, monkeypatch, ops):
+def test_cmake_configures_non_npu_provider(tmp_path, monkeypatch):
     provider = "cpu_test/sku_sample"
     native = tmp_path / "native"
     operator = native / "src" / provider / "example"
@@ -294,30 +294,35 @@ def test_cmake_configures_non_npu_provider(tmp_path, monkeypatch, ops):
     )
     monkeypatch.delenv("ASCEND_HOME_PATH", raising=False)
     build = tmp_path / "build"
-    result = subprocess.run(
-        [
-            "cmake",
-            "-S",
-            str(native),
-            "-B",
-            str(build),
-            f"-DMOJO_NATIVE_PROVIDER={provider}",
-            f"-DMOJO_NATIVE_OP={ops}",
-            "-DCMAKE_EXPORT_COMPILE_COMMANDS=ON",
-            f"-DPython3_EXECUTABLE={sys.executable}",
-        ],
-        capture_output=True,
-        text=True,
-    )
-    assert result.returncode == 0, result.stdout + result.stderr
-    sources = [Path(item["file"]) for item in json.loads((build / "compile_commands.json").read_text())]
-    recipes = sorted(path.parent.name for path in sources if path.name == "host.cpp")
-    assert recipes == (["example", "other", "unrelated"] if ops == "all" else ["example", "other"])
-    assert json.loads((build / "_build_info.json").read_text())["operator"] == ops
-    includes = (build / "includes.txt").read_text()
-    assert str(native / "src" / provider) in includes
-    assert "torch_npu" not in includes and "Ascend" not in includes
-    assert (native / "mojo_opset_lib" / provider).is_dir()
+    # Reuse the CMake build directory across configurations to avoid repeating compiler and Torch probes.
+    for ops, expected_recipes in (
+        ("all", ["example", "other", "unrelated"]),
+        ("other,example,other", ["example", "other"]),
+    ):
+        result = subprocess.run(
+            [
+                "cmake",
+                "-S",
+                str(native),
+                "-B",
+                str(build),
+                f"-DMOJO_NATIVE_PROVIDER={provider}",
+                f"-DMOJO_NATIVE_OP={ops}",
+                "-DCMAKE_EXPORT_COMPILE_COMMANDS=ON",
+                f"-DPython3_EXECUTABLE={sys.executable}",
+            ],
+            capture_output=True,
+            text=True,
+        )
+        assert result.returncode == 0, result.stdout + result.stderr
+        sources = [Path(item["file"]) for item in json.loads((build / "compile_commands.json").read_text())]
+        recipes = sorted(path.parent.name for path in sources if path.name == "host.cpp")
+        assert recipes == expected_recipes
+        assert json.loads((build / "_build_info.json").read_text())["operator"] == ops
+        includes = (build / "includes.txt").read_text()
+        assert str(native / "src" / provider) in includes
+        assert "torch_npu" not in includes and "Ascend" not in includes
+        assert (native / "mojo_opset_lib" / provider).is_dir()
 
 
 # --- Public wheel, editable and release script contracts ---
@@ -495,20 +500,20 @@ def test_main_wheel_pure_python_and_native_source_independence(packaging_tree):
 
 def test_provider_wheels_validation_and_offline_resolution(packaging_tree, tmp_path):
     # Invalid provider & sdist rejections.
-    for bad_provider in ("", "all", ",".join(PROVIDERS), "npu_a9", "../npu_a2"):
-        res = _package(packaging_tree, provider=bad_provider, success=False)
-        assert "MOJO_NATIVE_PROVIDER" in res.stdout + res.stderr
-    assert "sdist is unsupported" in (
-        _package(packaging_tree, "sdist", None, success=False).stdout
-        + _package(packaging_tree, "sdist", None, success=False).stderr
-    )
+    bad_providers = ("", "all", ",".join(PROVIDERS), "npu_a9", "../npu_a2")
+    with ThreadPoolExecutor(max_workers=len(bad_providers) + 1) as pool:
+        bad_futs = [pool.submit(_package, packaging_tree, provider=p, success=False) for p in bad_providers]
+        sdist_fut = pool.submit(_package, packaging_tree, "sdist", None, success=False)
+        for fut in bad_futs:
+            res = fut.result()
+            assert "MOJO_NATIVE_PROVIDER" in res.stdout + res.stderr
+        sdist_res = sdist_fut.result()
+    assert "sdist is unsupported" in (sdist_res.stdout + sdist_res.stderr)
 
     # Incomplete/incompatible receipt & library checks.
     a2_dir = packaging_tree / "native/mojo_opset_lib/npu_a2"
-    assert "native/build.sh" in (
-        _package(packaging_tree, provider="npu_a2", success=False).stdout
-        + _package(packaging_tree, provider="npu_a2", success=False).stderr
-    )
+    missing_receipt = _package(packaging_tree, provider="npu_a2", success=False)
+    assert "native/build.sh" in (missing_receipt.stdout + missing_receipt.stderr)
     prebuilt_libraries(packaging_tree, "npu_a2")
     (a2_dir / "libdevice_kernel.so").unlink()
     assert "native/build.sh" in _package(packaging_tree, provider="npu_a2", success=False).stderr
@@ -539,11 +544,15 @@ def test_provider_wheels_validation_and_offline_resolution(packaging_tree, tmp_p
             json.dumps({provider: f"1.{idx}.0" for idx, provider in enumerate(providers) if provider in declared})
         )
 
-    _package(packaging_tree)
     expected_so = {p: prebuilt_libraries(packaging_tree, p) for p in providers}
+    with ThreadPoolExecutor(max_workers=len(providers) + 1) as pool:
+        futs = [pool.submit(_package, packaging_tree)] + [
+            pool.submit(_package, packaging_tree, provider=p) for p in providers
+        ]
+        for fut in futs:
+            fut.result()
     installed_files = set()
     for provider in providers:
-        _package(packaging_tree, provider=provider)
         wheel = _wheel(packaging_tree, provider)
         metadata = _read_metadata(wheel)
         assert metadata["Name"] == _metadata(packaging_tree, provider)["name"]
@@ -603,8 +612,11 @@ def test_editable_installs_and_release_script(packaging_tree, tmp_path):
     installed = tmp_path / "editable-site"
     installed.mkdir()
     script = ["import importlib.util, pathlib, site", f"site.addsitedir({str(installed)!r})", "import mojo_opset"]
-    for provider in (None, *_providers(packaging_tree)):
-        _package(packaging_tree, "editable_wheel", provider)
+    targets = (None, *_providers(packaging_tree))
+    with ThreadPoolExecutor(max_workers=len(targets)) as pool:
+        for fut in [pool.submit(_package, packaging_tree, "editable_wheel", p) for p in targets]:
+            fut.result()
+    for provider in targets:
         with zipfile.ZipFile(_wheel(packaging_tree, provider)) as archive:
             archive.extractall(installed)
         if provider:

@@ -86,6 +86,9 @@ def repo_visibility(tmp_path_factory):
 
 @pytest.fixture(scope="session")
 def collected_suite_metadata(tmp_path_factory):
+    precollected = os.environ.get("MOJO_TEST_PRECOLLECTED_SUITE")
+    if precollected:
+        return tuple(json.loads(Path(precollected).read_text(encoding="utf-8")))
     output = tmp_path_factory.mktemp("collected") / "suite.json"
     script = """
 import json
