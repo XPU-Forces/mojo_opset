@@ -3,6 +3,7 @@
 from mojo_opset.utils._exports import extend_bindings as _extend_bindings
 
 OPS = {
+    "compressor_from_projected": "compressor",
     "swa_infer": "swa",
     "moe_dynamic_quant": "quant",
     "moe_finalize_routing": "moe_finalize_routing",
