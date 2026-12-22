@@ -101,28 +101,8 @@ def operator_test(request, monkeypatch):
     # Apply the same FP32 math policy to candidate and reference, then restore it.
     # These flags do not change input dtypes or production/performance defaults.
     if device == "npu":
-        # torch_npu 2.13+ exposes allow_hf32 via a proxy object where monkeypatch.undo's
-        # delattr path raises AttributeError at teardown. Restore manually instead.
-        restorers = []
-        for owner_name in ("conv", "matmul"):
-            owner = getattr(torch.npu, owner_name, None)
-            if owner is None:
-                continue
-            try:
-                old = owner.allow_hf32
-                owner.allow_hf32 = False
-            except Exception:
-                continue
-            restorers.append((owner, old))
-
-        def _restore_npu_hf32():
-            for owner, old in restorers:
-                try:
-                    owner.allow_hf32 = old
-                except Exception:
-                    pass
-
-        request.addfinalizer(_restore_npu_hf32)
+        monkeypatch.setattr(torch.npu.conv, "allow_hf32", False)
+        monkeypatch.setattr(torch.npu.matmul, "allow_hf32", False)
     elif device == "cuda":
         monkeypatch.setattr(torch.backends.cuda.matmul, "allow_tf32", False)
         monkeypatch.setattr(torch.backends.cudnn, "allow_tf32", False)
