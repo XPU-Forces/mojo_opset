@@ -1,4 +1,4 @@
-"""Per-call profiler span/sum, batched stream events and synchronized wall latency."""
+"""Per-call profiler span/sum, adaptive stream events and synchronized wall latency."""
 
 import json
 import math
@@ -11,6 +11,8 @@ from decimal import Decimal
 from pathlib import Path
 
 import torch
+
+from mojo_opset.utils import benchmark as benchmark_utils
 
 SAMPLE_PREFIX = "mojo_perf_sample_"
 
@@ -111,6 +113,12 @@ def measure(
     reduction="span",
     selectors=(),
     match="contains",
+    factory=None,
+    instances=None,
+    event_options=None,
+    event_device=None,
+    event_flush_bytes=None,
+    make_event_flush_buffer=None,
 ):
     if warmup < 1 or repeats < 3:
         raise ValueError("warmup must be >= 1 and repeats >= 3")
@@ -125,13 +133,33 @@ def measure(
     if match == "regex":
         for selector in selectors:
             re.compile(selector)
-    functions = list(fn) if isinstance(fn, (list, tuple)) else []
-    if set(timers) == {"profiler"}:
-        functions = functions[:1]
-        if not functions or not callable(functions[0]):
-            raise ValueError("Requested timers require at least 1 callable workload(s)")
-    elif len(functions) < 2 or not all(callable(function) for function in functions):
-        raise ValueError("rotate requires at least two independent callables")
+    if fn is None and factory is None:
+        raise ValueError("Provide either workload callables or a factory")
+    if fn is not None and factory is not None:
+        raise ValueError("Provide either workload callables or a factory, not both")
+    if factory is not None and not callable(factory):
+        raise ValueError("factory must be callable")
+    if instances is not None and (isinstance(instances, bool) or not isinstance(instances, int) or instances < 1):
+        raise ValueError("instances must be a positive integer")
+
+    owned = []
+    if factory is not None:
+        if "e2e" in timers or "profiler" in timers:
+            needed = instances if instances is not None else (2 if "e2e" in timers else 1)
+            if "e2e" in timers and needed < 2:
+                raise ValueError("rotate requires at least two independent callables")
+            owned = [factory() for _ in range(needed)]
+            if not all(callable(function) for function in owned):
+                raise ValueError("factory() must return a callable workload")
+        functions = owned
+    else:
+        functions = list(fn) if isinstance(fn, (list, tuple)) else []
+        if "e2e" not in timers:
+            functions = functions[:1]
+            if not functions or not callable(functions[0]):
+                raise ValueError("Requested timers require at least 1 callable workload(s)")
+        elif len(functions) < 2 or not all(callable(function) for function in functions):
+            raise ValueError("rotate requires at least two independent callables")
     cursor = 0
 
     def invoke():
@@ -142,11 +170,12 @@ def measure(
 
     synchronize = adapter.runtime.synchronize
 
-    for function in functions:
-        function()  # Initialize every rotated instance, including saved backward state.
-    for _ in range(warmup):
-        invoke()
-    synchronize()  # Includes lazy imports, JIT and autotuning, all outside measurement.
+    if "e2e" in timers or "profiler" in timers:
+        for function in functions:
+            function()  # Initialize every rotated instance, including saved backward state.
+        for _ in range(warmup):
+            invoke()
+        synchronize()  # Includes lazy imports, JIT and autotuning, all outside measurement.
 
     metrics = {}
     if "e2e" in timers:
@@ -161,23 +190,17 @@ def measure(
         metrics["e2e_us"] = summarize(e2e)
 
     if "event" in timers:
-        event_samples = []
-        start_event = adapter.runtime.Event(enable_timing=True)
-        end_event = adapter.runtime.Event(enable_timing=True)
-        # Initialize lazy event resources outside the samples.
-        start_event.record()
-        end_event.record()
-        synchronize()
-        for _ in range(repeats):
-            synchronize()
-            start_event.record()
-            for _ in range(batch):
-                result = invoke()
-                del result
-            end_event.record()
-            synchronize()
-            event_samples.append(start_event.elapsed_time(end_event) * 1000 / batch)
-        metrics["event_us"] = summarize(event_samples)
+        options = benchmark_utils.BenchmarkOptions() if event_options is None else event_options
+        metrics["event_us"] = benchmark_utils.measure(
+            None if factory is not None else functions[0],
+            options,
+            factory=factory,
+            device=event_device,
+            runtime=adapter.runtime,
+            flush_bytes=event_flush_bytes,
+            make_flush_buffer=make_event_flush_buffer,
+            barrier=barrier,
+        ).to_metric_us()
 
     def profile_samples():
         profile_fn = functions[0]

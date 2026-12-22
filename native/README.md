@@ -260,16 +260,20 @@ for NPU providers when `ASCEND_HOME_PATH` is unset.
 
 ```sh
 python -m pip install -e .
-bash build.sh npu_a5/sku_950pr
+bash build.sh --native npu_a5/sku_950pr
 
-# For a selected operator instead of the complete provider:
+# Build selected operators and install the editable lib
+bash build.sh --native npu_a2 --ops rope_fwd,rope_bwd
+
 bash native/build.sh npu_a5/sku_950pr swa        # selected operator
 
 pytest -q tests/functions/test_attention.py --check accuracy -k native_swa_infer \
   --mojo-target npu.a5.950pr --mojo-implementation native
 ```
 
-Root `build.sh <provider>` compiles one provider and installs its lib package
+Cover all required native directories in the existing selection table **paths**, including backward and cross-operator dependencies. **--ops** accepts comma-separated directory names. Each build replaces the extension for that provider. Wheel builds require a complete provider and reject **--ops**.
+
+Root `build.sh --native <provider>` compiles one provider and installs its lib package
 in editable mode. This makes its artifacts importable alongside an editable
 main package, including from outside the checkout. It leaves `dist/` untouched.
 C/C++ edits require a rebuild and a new Python process; Python/Triton edits do not.
@@ -345,10 +349,10 @@ Build each distribution in a separate checkout with its matching environment:
 bash build.sh --wheel
 
 # A2 lib wheel: use the A2 build environment.
-bash build.sh npu_a2 --wheel
+bash build.sh --native npu_a2 --wheel
 
 # 950PR lib wheel: use the 950PR build environment.
-bash build.sh npu_a5/sku_950pr --wheel
+bash build.sh --native npu_a5/sku_950pr --wheel
 ```
 
 Each release command creates only its distribution's wheel in root `dist/`.

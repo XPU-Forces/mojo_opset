@@ -10,14 +10,26 @@ from pathlib import Path, PurePosixPath
 import pytest
 import yaml
 
+_YAML_LOADER = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
 ROOT = Path(__file__).resolve().parents[2]
 HARDWARE = ("910b", "950")
 IMPLEMENTATIONS = ("triton", "torch_npu", "native", "unic")
-VALID_JOBS = {f"{hw}/{impl}" for hw in HARDWARE for impl in (*IMPLEMENTATIONS, "performance")}
+DISTRIBUTED_IMPLEMENTATIONS = ("dist", "hccl")
+DISTRIBUTED_SUITES = ("distributed_accuracy", "distributed_performance")
+VALID_JOBS = {
+    f"{hw}/{job}" for hw in HARDWARE for job in (*IMPLEMENTATIONS, "performance", *DISTRIBUTED_SUITES)
+}
 TEST_PREFIXES = {
     "accuracy": ("tests/functions/", "tests/modules/"),
     "performance": ("tests/performance/functions/", "tests/performance/modules/"),
+    "distributed_accuracy": ("tests/distributed/",),
+    "distributed_performance": ("tests/performance/distributed/",),
 }
+
+
+def _job_suite(job: str) -> str:
+    kind = job.split("/", 1)[1]
+    return kind if kind in TEST_PREFIXES else "accuracy"
 
 
 @lru_cache(maxsize=None)
@@ -118,7 +130,7 @@ def _validate_rule(
         if len(target_value) != len(set(target_value)):
             raise ValueError(f"{scope}:{owner}:{job_key}: duplicate test files in job")
         for job in expanded:
-            suite = "performance" if job.endswith("/performance") else "accuracy"
+            suite = _job_suite(job)
             prefixes = TEST_PREFIXES[suite]
             for test_file in target_value:
                 if not test_file.startswith(prefixes) or test_file not in tracked:
@@ -134,7 +146,7 @@ def _validate_table_text(text: str, *, scope: str, tracked: set[str], blocked: s
             continue
         if any(ch in stripped for ch in "[]{}") and not stripped.endswith((": []", ": {}")):
             raise ValueError(f"{scope} line {lineno}: use block '-' style instead of inline brackets: {line}")
-    data = yaml.safe_load(text)
+    data = yaml.load(text, Loader=_YAML_LOADER)
     if not isinstance(data, dict) or set(data) != {"common", "operators"}:
         raise ValueError(f"{scope}: table must define only 'common' and 'operators'")
     common, operators = data["common"], data["operators"]
@@ -189,9 +201,11 @@ def test_ci_tables_cover_all_npu_operator_bindings():
     from mojo_opset.kernels.torch import OPS as torch_ops
     from mojo_opset.utils._exports import additions
 
-    public = yaml.safe_load((ROOT / "tests/ci/test_selection_public.yaml").read_text(encoding="utf-8"))
+    public = yaml.load((ROOT / "tests/ci/test_selection_public.yaml").read_text(encoding="utf-8"), Loader=_YAML_LOADER)
     private_path = ROOT / "tests/ci/test_selection_private.yaml"
-    private = yaml.safe_load(private_path.read_text(encoding="utf-8")) if private_path.is_file() else None
+    private = (
+        yaml.load(private_path.read_text(encoding="utf-8"), Loader=_YAML_LOADER) if private_path.is_file() else None
+    )
     public_ops = set(public["operators"])
     private_ops = set(private["operators"]) if private is not None else set()
 
@@ -203,12 +217,14 @@ def test_ci_tables_cover_all_npu_operator_bindings():
     assert not (public_ops & private_function_names)
 
     expected_public_ops, expected_private_ops = set(), set()
+    dist_ops_by_hw = {hw: set() for hw in HARDWARE}
     for (arch, impl), package in _PROVIDERS.items():
         if not arch.startswith("npu."):
             continue
         hw = "910b" if arch.startswith("npu.a2") else "950"
-        acc_job = f"{hw}/{impl}"
-        perf_job = f"{hw}/performance"
+        is_dist = impl in DISTRIBUTED_IMPLEMENTATIONS
+        acc_job = f"{hw}/distributed_accuracy" if is_dist else f"{hw}/{impl}"
+        perf_job = f"{hw}/distributed_performance" if is_dist else f"{hw}/performance"
         provider = import_module(package)
         extension = additions(package)
         ext_ops = getattr(extension, "OPS", {}) if extension is not None else {}
@@ -216,6 +232,8 @@ def test_ci_tables_cover_all_npu_operator_bindings():
         for target, bindings in ((None, provider.OPS), *getattr(provider, "OVERRIDES", {}).items()):
             hidden_bindings = ext_ops if target is None else ext_overrides.get(target, {})
             for op, module in bindings.items():
+                if is_dist:
+                    dist_ops_by_hw[hw].add(op)
                 is_private = op in private_function_names or op in hidden_bindings
                 (expected_private_ops if is_private else expected_public_ops).add(op)
                 table = private if is_private else public
@@ -280,12 +298,19 @@ def test_ci_tables_cover_all_npu_operator_bindings():
                     for job in _expand_jobs(job_key)
                 }
                 for hw in HARDWARE:
-                    if any(job.startswith(f"{hw}/") and not job.endswith("/performance") for job in matched_jobs):
+                    if any(f"{hw}/{impl}" in matched_jobs for impl in IMPLEMENTATIONS):
                         assert f"{hw}/performance" in matched_jobs, (
                             scope,
                             op,
                             required_path,
                             f"missing {hw}/performance",
+                        )
+                    if op in dist_ops_by_hw[hw] and f"{hw}/distributed_accuracy" in matched_jobs:
+                        assert f"{hw}/distributed_performance" in matched_jobs, (
+                            scope,
+                            op,
+                            required_path,
+                            f"missing {hw}/distributed_performance",
                         )
 
 

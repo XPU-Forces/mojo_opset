@@ -129,16 +129,20 @@ example_fwd = register_lazy("example")
 
 ```sh
 python -m pip install -e .
-bash build.sh npu_a5/sku_950pr
+bash build.sh --native npu_a5/sku_950pr
 
-# 仅编译选定的单个算子而非完整 provider：
+# 编译指定算子并以 editable 模式安装
+bash build.sh --native npu_a2 --ops rope_fwd,rope_bwd
+
 bash native/build.sh npu_a5/sku_950pr swa        # selected operator
 
 pytest -q tests/functions/test_attention.py --check accuracy -k native_swa_infer \
   --mojo-target npu.a5.950pr --mojo-implementation native
 ```
 
-根目录的 **build.sh &lt;provider&gt;** 会编译单个 provider 并以 editable 模式安装其二进制库包，使编译产物可与 editable 安装的主包配合导入（包括在代码仓目录之外导入），同时保持 **dist/** 目录不变。修改 C/C++ 代码后需重新编译并启动新的 Python 进程；修改 Python/Triton 代码则无需重新编译。
+在选例表原有的 **paths** 中覆盖当前算子用到的所有 native 目录，包括反向和跨算子依赖。**--ops** 接受逗号分隔的目录名，每次编译会替换该 provider 的扩展。生成 wheel 时必须完整构建，不能指定 **--ops**。
+
+根目录的 **build.sh --native &lt;provider&gt;** 会编译单个 provider 并以 editable 模式安装其二进制库包，使编译产物可与 editable 安装的主包配合导入（包括在代码仓目录之外导入），同时保持 **dist/** 目录不变。修改 C/C++ 代码后需重新编译并启动新的 Python 进程；修改 Python/Triton 代码则无需重新编译。
 
 若直接调用 **native/build.sh** 进行单算子编译，需提前执行一次二进制库包的 editable 安装：
 
@@ -186,10 +190,10 @@ native/mojo_opset_lib/<provider>/
 bash build.sh --wheel
 
 # A2 二进制库 Wheel：使用 A2 构建环境。
-bash build.sh npu_a2 --wheel
+bash build.sh --native npu_a2 --wheel
 
 # 950PR 二进制库 Wheel：使用 950PR 构建环境。
-bash build.sh npu_a5/sku_950pr --wheel
+bash build.sh --native npu_a5/sku_950pr --wheel
 ```
 
 每条发布命令仅在根目录 **dist/** 下生成对应发行包的 Wheel；若 **dist/** 中已存在 **.whl** 或 **.tar.gz** 则直接报错，防止混入不同发行产物。不支持默认的 **all** provider 或跨工具链交叉编译。不带 **--wheel** 参数时必须指定 provider，此时命令执行编译并以 editable 模式安装二进制库，算子 CI 即采用该开发流而不生成发布 Wheel。

@@ -52,7 +52,7 @@ def _ops(symbols=("native_swa_infer",)):
         if target.platform == "npu" and target.sku != "950pr":
             raise ImportError(
                 f"Native shared A5 SWA extension is unavailable for {target}: "
-                f"{shared_error}. Build and install bash build.sh npu_a5; "
+                f"{shared_error}. Build and install bash build.sh --native npu_a5; "
                 "the public 950PR provider cannot serve this runtime."
             ) from shared_error
         try:
@@ -62,8 +62,8 @@ def _ops(symbols=("native_swa_infer",)):
                 "Native A5 SWA extension could not be loaded from either "
                 "mojo_opset_lib.npu_a5._native or "
                 "mojo_opset_lib.npu_a5.sku_950pr._native. Build and install "
-                "the provider for your runtime: bash build.sh npu_a5 "
-                f"or bash build.sh npu_a5/sku_950pr. Shared import failed: {shared_error}"
+                "the provider for your runtime: bash build.sh --native npu_a5 "
+                f"or bash build.sh --native npu_a5/sku_950pr. Shared import failed: {shared_error}"
             ) from sku_error
 
 

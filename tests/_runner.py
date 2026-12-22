@@ -35,17 +35,32 @@ def _glob_match(path: str, pattern: str) -> bool:
     return re.fullmatch(".*".join(parts), path) is not None
 
 
+_YAML_LOADER = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
+_SELECTION_RULES_CACHE: dict[tuple[tuple[str, int, int], ...], list[dict]] = {}
+
+
 def _load_selection_rules() -> list[dict]:
-    rules: list[dict] = []
+    key = []
+    paths = []
     for rel in _SELECTION_YAMLS:
         path = Path(rel)
         if not path.is_file():
             continue
-        data = yaml.safe_load(path.read_text()) or {}
+        st = path.stat()
+        key.append((str(path.resolve()), st.st_mtime_ns, st.st_size))
+        paths.append(path)
+    cache_key = tuple(key)
+    cached = _SELECTION_RULES_CACHE.get(cache_key)
+    if cached is not None:
+        return list(cached)
+    rules: list[dict] = []
+    for path in paths:
+        data = yaml.load(path.read_text(), Loader=_YAML_LOADER) or {}
         rules.extend(data.get("common") or [])
         for entry in (data.get("operators") or {}).values():
             rules.extend(entry.get("rules") or [])
-    return rules
+    _SELECTION_RULES_CACHE[cache_key] = rules
+    return list(rules)
 
 
 def _job_matches(job_key: str, target: str | None, implementation: str | None) -> bool:
@@ -98,7 +113,7 @@ def select_test_paths_for_changes(
                     _log(f"full suite: {path} marks {job_key} full")
                     return list(_FULL_SUITE_PATHS)
                 for test_file in tests or ():
-                    if not test_file.startswith(("tests/functions/", "tests/modules/")):
+                    if not test_file.startswith(("tests/functions/", "tests/modules/", "tests/distributed/")):
                         continue
                     if not Path(test_file).is_file():
                         _log(f"full suite: {job_key} selects missing file {test_file}")

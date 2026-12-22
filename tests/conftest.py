@@ -1,6 +1,22 @@
+import argparse
 import os
+import pwd
 
 from pathlib import Path
+
+_orig_getpwuid = pwd.getpwuid
+
+
+def _safe_getpwuid(uid: int) -> pwd.struct_passwd:
+    try:
+        return _orig_getpwuid(uid)
+    except KeyError:
+        name = os.environ.get("USER") or os.environ.get("LOGNAME") or f"uid_{uid}"
+        return pwd.struct_passwd((name, "x", uid, os.getgid(), "", "/tmp", "/bin/bash"))
+
+
+if getattr(pwd.getpwuid, "__name__", "") != "_safe_getpwuid":
+    pwd.getpwuid = _safe_getpwuid
 
 import pytest
 import torch
@@ -60,28 +76,56 @@ def pytest_addoption(parser):
         "--perf-output", default="tests/performance/results/current.json", help="Machine-readable performance report."
     )
     perf.addoption("--perf-timers", default="profiler,e2e", help="Comma-separated profiler,event,e2e.")
-    perf.addoption("--perf-instances", type=int, default=2, help="Independent input instances for Event and E2E rotation.")
+    perf.addoption("--perf-instances", type=int, default=2, help="Independent input instances for E2E rotation.")
     perf.addoption("--perf-warmup", type=int, default=10)
     perf.addoption("--perf-repeats", type=int, default=20)
     perf.addoption("--perf-device", type=int, default=0)
+    perf.addoption(
+        "--perf-regime",
+        choices=("peak", "sustained"),
+        default="peak",
+        help="Adaptive Event timing regime: 'peak' (unthrottled clock) or 'sustained' (continuous TDP).",
+    )
+    perf.addoption(
+        "--perf-flush-l2",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Flush L2 cache before each measured sample for Event and Profiler timers (default: enabled).",
+    )
+    perf.addoption(
+        "--perf-warmup-ms",
+        type=float,
+        default=1_000.0,
+        help="Warmup duration in ms for Event 'sustained' regime.",
+    )
+    perf.addoption(
+        "--perf-rep-ms",
+        type=float,
+        default=5_000.0,
+        help="Measurement duration in ms for Event 'sustained' regime.",
+    )
 
 
 def pytest_ignore_collect(collection_path, config):
-    performance = Path(__file__).parent / "performance"
-    if collection_path != performance:
-        return None
-    # Explicit paths (including files / node IDs) opt in; ordinary pytest excludes benchmarks.
-    return not any(
-        (Path(config.invocation_params.dir) / str(arg).split("::", 1)[0]).resolve().is_relative_to(performance)
-        for arg in config.args
-    )
+    for root in (Path(__file__).parent / "performance", Path(__file__).parent / "distributed"):
+        if collection_path == root:
+            # Explicit paths (including files / node IDs) opt in; ordinary pytest excludes benchmarks and distributed tests.
+            return not any(
+                (Path(config.invocation_params.dir) / str(arg).split("::", 1)[0]).resolve().is_relative_to(root)
+                for arg in config.args
+            )
+    return None
 
 
 def pytest_collection_modifyitems(config, items):
     check = config.getoption("--check")
     if check == "all":
         return
-    operator_roots = (Path(__file__).parent / "functions", Path(__file__).parent / "modules")
+    operator_roots = (
+        Path(__file__).parent / "functions",
+        Path(__file__).parent / "modules",
+        Path(__file__).parent / "distributed",
+    )
     deselected = [
         item
         for item in items
@@ -91,6 +135,20 @@ def pytest_collection_modifyitems(config, items):
         config.hook.pytest_deselected(items=deselected)
         excluded = set(deselected)
         items[:] = [item for item in items if item not in excluded]
+
+
+@pytest.fixture(scope="session", autouse=True)
+def _distributed_session_teardown():
+    yield
+    if int(os.getenv("WORLD_SIZE", "1")) > 1:
+        import torch.distributed as dist
+
+        try:
+            if hasattr(torch, "npu") and getattr(torch.npu, "is_initialized", lambda: False)():
+                torch.npu.synchronize()
+        finally:
+            if dist.is_initialized():
+                dist.destroy_process_group()
 
 
 @pytest.fixture(scope="session")
@@ -133,13 +191,13 @@ def accuracy_backend(pytestconfig):
 @pytest.fixture(scope="session")
 def ep_group(accuracy_backend):
     implementation, target, _ = accuracy_backend
-    if not target.startswith(("npu.a2", "npu.a5")) or implementation not in (None, "native"):
-        pytest.skip("EP tests require A2 or A5 native")
+    if not target.startswith(("npu.a2", "npu.a5")) or implementation not in (None, "dist"):
+        pytest.skip("EP tests require A2 or A5 dist")
     from mojo_opset import Target
     from mojo_opset.functions._dispatch import resolve_implementation
 
-    if (implementation or resolve_implementation("moe_dispatch", Target.parse(target))) != "native":
-        pytest.skip("EP tests require the selected native provider")
+    if (implementation or resolve_implementation("moe_dispatch", Target.parse(target))) != "dist":
+        pytest.skip("EP tests require the selected dist provider")
     allowed_world_sizes = (2, 4, 8, 16) if target.startswith("npu.a2") else (2, 4)
     if int(os.getenv("WORLD_SIZE", "1")) not in allowed_world_sizes:
         pytest.skip(f"launch EP tests with torchrun --nproc_per_node in {allowed_world_sizes}")
@@ -149,7 +207,8 @@ def ep_group(accuracy_backend):
     torch.npu.set_device(int(os.environ["LOCAL_RANK"]))
     dist.init_process_group("gloo")
     yield dist.group.WORLD
-    dist.destroy_process_group()
+    if dist.is_initialized():
+        dist.destroy_process_group()
 
 
 @pytest.fixture(scope="session")
@@ -165,18 +224,63 @@ def _ep_context_cache():
 
 @pytest.fixture(scope="module")
 def ep_context(ep_group, _ep_context_cache, request):
+    import torch.distributed as dist
+
     from mojo_opset.comm import EPContext
+    from mojo_opset.comm.ep import _runtime
 
     hidden, experts, topk, capacity = getattr(request, "param", (128, 16, 2, 33))
     layer = int(os.getenv("MOJO_EP_TEST_LAYER", "0"))
     key = (layer, hidden, experts, topk, capacity)
     if _ep_context_cache[0] != key or _ep_context_cache[1] is None:
-        if _ep_context_cache[1] is not None:
-            _ep_context_cache[1].close()
+        ctx = _ep_context_cache[1]
+        if ctx is not None and not getattr(ctx, "_closed", False) and ctx.info.get("layer") == layer:
+            try:
+                ctx.reconfigure_moe(hidden=hidden, num_experts=experts, num_topk=topk, capacity=capacity)
+                _ep_context_cache[0] = key
+                return ctx
+            except (RuntimeError, ValueError):
+                ctx.close()
+                _ep_context_cache[:] = [None, None]
+        elif ctx is not None:
+            ctx.close()
             _ep_context_cache[:] = [None, None]
-        _ep_context_cache[1] = EPContext.create(
-            ep_group, layer=layer, hidden=hidden, num_experts=experts, num_topk=topk, capacity=capacity
-        )
+
+        configs = {(hidden, experts, topk, capacity)}
+        for item in getattr(request.session, "items", ()):
+            if "ep_context" in getattr(item, "fixturenames", ()):
+                callspec = getattr(item, "callspec", None)
+                param = callspec.params.get("ep_context") if callspec is not None else None
+                if isinstance(param, tuple) and len(param) == 4:
+                    configs.add(param)
+                else:
+                    configs.add((128, 16, 2, 33))
+
+        num_ranks = ep_group.size()
+        native = _runtime()
+        max_workspace, max_buffer = 0, 0
+        for cfg_h, cfg_e, cfg_k, cfg_cap in sorted(configs):
+            try:
+                plan = native.ep_moe_plan(num_ranks, cfg_h, cfg_e, cfg_k, cfg_cap, 60)
+                max_workspace = max(max_workspace, int(plan[1]))
+                max_buffer = max(max_buffer, int(plan[2]))
+            except (RuntimeError, TypeError, ValueError):
+                pass
+
+        sizes = [None] * num_ranks
+        dist.all_gather_object(sizes, (max_workspace, max_buffer), group=ep_group)
+        if len(set(sizes)) == 1 and max_workspace > 0 and max_buffer > 0:
+            ctx = EPContext(ep_group, layer=layer, workspace_bytes=max_workspace, buffer_bytes=max_buffer)
+            try:
+                ctx.reconfigure_moe(hidden=hidden, num_experts=experts, num_topk=topk, capacity=capacity)
+            except Exception:
+                ctx.close()
+                raise
+        else:
+            ctx = EPContext.create(
+                ep_group, layer=layer, hidden=hidden, num_experts=experts, num_topk=topk, capacity=capacity
+            )
+        _ep_context_cache[1] = ctx
         _ep_context_cache[0] = key
     return _ep_context_cache[1]
 

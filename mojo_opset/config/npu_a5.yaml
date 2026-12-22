@@ -6,6 +6,7 @@ npu.a5:
   apply_penalties_temperature: triton
   causal_conv1d: triton
   causal_conv1d_update_state_infer: triton
+  combine_topk_swa_indices: triton
   dequant: triton
   dequant_swiglu_quant: torch_npu
   diffusion_attention: triton
@@ -18,15 +19,19 @@ npu.a5:
   flex_attention_v2: triton
   gelu: triton
   group_gemm: triton
+  group_gemm_wgrad: triton
   group_rms_norm_infer: triton
   hc_collapse: triton
   indexed_gate_infer: triton
+  indexer_k_norm_rope_store: triton
   join_prob_reject_sampling: triton
+  layer_norm_gated: triton
   layer_norm_infer: triton
   layer_norm_quant: torch_npu
   lightning_indexer: triton
   mhc_post: triton
   moe_dynamic_quant: triton
+  moe_finalize_routing: triton
   multimodal_rope_infer: triton
   n_gram_decode: triton
   n_gram_prefill: triton
@@ -52,6 +57,7 @@ npu.a5:
   rope: triton
   rope_cos_sin: triton
   rope_infer: triton
+  rope_quant_insert: triton
   rotate_activation: torch
   sdpa_infer: triton
   silu: triton

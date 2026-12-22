@@ -737,7 +737,7 @@ def _sdpa_infer_kernel(
                 block_shape=(BLOCK_M, BLOCK_D),
                 order=(1, 0),
             )
-            safe_l = tl.maximum(l_i, 1e-30)
+            safe_l = tl.where(l_i == 0, 1.0, l_i)
             accumulator = acc / safe_l[:, None]
             tl.store(cur_o_block_ptr, accumulator.to(o_ptr.type.element_ty), boundary_check=(0, 1))
 
@@ -1152,7 +1152,7 @@ def _swa_paged_prefill_kernel(
                 block_shape=(BLOCK_M, BLOCK_D),
                 order=(1, 0),
             )
-            safe_l = tl.maximum(l_i, 1e-30)
+            safe_l = tl.where(l_i == 0, 1.0, l_i)
             accumulator = acc / safe_l[:, None]
             tl.store(cur_o_block_ptr, accumulator.to(o_ptr.type.element_ty), boundary_check=(0, 1))
 
@@ -1734,7 +1734,7 @@ def _swa_fwd_kernel(
                 block_shape=(BLOCK_M, BLOCK_D),
                 order=(1, 0),
             )
-            safe_l = tl.maximum(l_i, 1e-30)
+            safe_l = tl.where(l_i == 0, 1.0, l_i)
             accumulator = acc / safe_l[:, None]
             tl.store(cur_o_block_ptr, accumulator.to(o_ptr.type.element_ty), boundary_check=(0, 1))
             if OUTPUT_F32:

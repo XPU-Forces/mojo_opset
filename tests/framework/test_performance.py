@@ -2,6 +2,7 @@
 
 import ast
 import copy
+import gc
 import json
 import subprocess
 import sys
@@ -145,7 +146,7 @@ raise SystemExit(status)
         table_path = root / f"tests/ci/test_selection_{scope}.yaml"
         if not table_path.is_file():
             continue
-        table = yaml.safe_load(table_path.read_text(encoding="utf-8"))
+        table = yaml.load(table_path.read_text(encoding="utf-8"), Loader=getattr(yaml, "CSafeLoader", yaml.SafeLoader))
         for op, entry in table["operators"].items():
             perf_files = {
                 test_file
@@ -161,6 +162,7 @@ raise SystemExit(status)
 
 
 def test_benchmark_declaration_and_unregistered_provider_checks(monkeypatch):
+    from mojo_opset import config
     from tests.performance.conftest import benchmark
 
     for declared in ([], [pytest.mark.api("functions.gelu").mark]):
@@ -178,6 +180,24 @@ def test_benchmark_declaration_and_unregistered_provider_checks(monkeypatch):
     )
     with pytest.raises(pytest.skip.Exception, match="no provider"):
         benchmark.__wrapped__(skip_req, (None, "cpu", "npu.a5.950pr", "native"), monkeypatch)
+
+    a5_native_mark = pytest.mark.api(
+        "functions.expert_mlp",
+        ops=["group_gemm"],
+        targets=["npu.a5"],
+        required_implementation="native",
+    ).mark
+    constrained_req = SimpleNamespace(
+        node=SimpleNamespace(nodeid="bf16_moe", iter_markers=lambda _: iter([a5_native_mark])),
+        config=SimpleNamespace(_mojo_perf_report={"cases": []}),
+    )
+    with pytest.raises(pytest.skip.Exception, match="requires target"):
+        benchmark.__wrapped__(constrained_req, (None, "cpu", "npu.a2.910b2", None), monkeypatch)
+    with pytest.raises(pytest.skip.Exception, match="requires implementation='native'"):
+        benchmark.__wrapped__(constrained_req, (None, "cpu", "npu.a5.950pr", "triton"), monkeypatch)
+    benchmark.__wrapped__(constrained_req, (None, "cpu", "npu.a5.950pr", None), monkeypatch)
+    assert config.get_config()["npu.a5"]["group_gemm"] == "native"
+    benchmark.__wrapped__(constrained_req, (None, "cpu", "npu.a2.910b2", "torch"), monkeypatch)
 
 
 def test_trace_span_precision_and_selector_matching():
@@ -670,36 +690,69 @@ def test_timing_measurement_modes_and_input_rotation(monkeypatch):
     assert [v for v in before if isinstance(v, int)] == [0] * 3
     assert prof_res["profiler_span_us"]["samples"] == [2.0] * 3
 
-    # Event-batched timing without per-call sync.
+    # Adaptive Event timing via mojo_opset.utils.benchmark (single workload allowed; profiler flush untouched).
+    monkeypatch.undo()
     event_calls = []
+    ev_flushes = []
 
     class Event:
         def __init__(self, **kwargs):
             pass
 
-        def record(self):
+        def record(self, stream=None):
             event_calls.append("event")
 
-        def elapsed_time(self, other):
-            return 0.008
+        def synchronize(self):
+            event_calls.append("ev_sync")
 
+        def elapsed_time(self, other):
+            return 0.010
+
+    monkeypatch.setattr("mojo_opset.utils.benchmark.time.sleep", lambda _s: None)
     event_adapter = SimpleNamespace(
         runtime=SimpleNamespace(Event=Event, synchronize=lambda: event_calls.append("sync"))
     )
     event_res = timing.measure(
-        [lambda: event_calls.append("a"), lambda: event_calls.append("b")],
+        [lambda: event_calls.append("a")],
         event_adapter,
         timers=["event"],
-        batch=4,
-        make_flush_buffer=lambda: pytest.fail("Event allocated a flush buffer"),
-        barrier=lambda: pytest.fail("Event invoked the profiler barrier"),
+        make_flush_buffer=lambda: pytest.fail("Event must not allocate profiler flush buffer"),
+        make_event_flush_buffer=lambda: SimpleNamespace(zero_=lambda: ev_flushes.append("zero")),
         warmup=1,
         repeats=3,
     )
-    assert event_res == {"event_us": timing.summarize([2.0] * 3)}
-    assert event_calls[-8:] == ["sync", "event", "b", "a", "b", "a", "event", "sync"]
+    assert "event_us" in event_res
+    assert event_res["event_us"]["median"] == pytest.approx(10.0)
+    assert len(event_res["event_us"]["samples"]) >= 3
+    assert event_res["event_us"]["plan"]["tier"] == "peak_burst"
+    assert event_res["event_us"]["plan"]["batch_per_event"] == 1
+    assert ev_flushes
+
+    # Factory mode (fn=None, factory=...) enables Cold-L2 rotated batching for microsecond ops.
+    created = 0
+
+    def event_factory():
+        nonlocal created
+        idx = created
+        created += 1
+        return lambda: event_calls.append(f"f{idx}")
+
+    factory_res = timing.measure(
+        None,
+        event_adapter,
+        factory=event_factory,
+        timers=["event"],
+        make_event_flush_buffer=lambda: SimpleNamespace(zero_=lambda: ev_flushes.append("zero")),
+        warmup=1,
+        repeats=3,
+    )
+    assert factory_res["event_us"]["plan"]["batch_per_event"] == created > 1
+    with pytest.raises(ValueError, match="either workload callables or a factory"):
+        timing.measure(None, event_adapter, timers=["event"])
+    with pytest.raises(ValueError, match="not both"):
+        timing.measure([lambda: None], event_adapter, factory=event_factory, timers=["event"])
     with pytest.raises(ValueError, match="batch must"):
-        timing.measure([lambda: None, lambda: None], event_adapter, timers=["event"], batch=0)
+        timing.measure([lambda: None], event_adapter, timers=["event"], batch=0)
 
 
 def _report(samples=(100, 100, 100)):
@@ -783,7 +836,7 @@ def test_report_comparison_validation_and_cli_contracts(tmp_path):
         with pytest.raises(ValueError):
             compare_reports(_report(), bad)
 
-    # Event-only reports & batch mismatch.
+    # Event-only reports: legacy fixed-batch mismatch and adaptive_event_v2 variable sample counts.
     ev_base = _report()
     ev_base["measurement"].update(timers=["event"], batch=10, cache={"event": {"instances": 2, "flush_bytes": 0}})
     ev_base["cases"][0]["metrics"] = {"event_us": timing.summarize([10, 10, 10])}
@@ -792,6 +845,35 @@ def test_report_comparison_validation_and_cli_contracts(tmp_path):
     ev_curr["measurement"]["batch"] = 20
     with pytest.raises(ValueError, match="Incompatible measurement: batch"):
         compare_reports(ev_base, ev_curr)
+
+    adapt_base = _report()
+    adapt_base["measurement"].update(
+        timers=["event"],
+        event_timer="adaptive_event_v2",
+        cache={"event": {"instances": 1, "flush_bytes": 256 * 1024**2}},
+        event={
+            "regime": "peak",
+            "flush_l2": True,
+            "warmup_ms": 1000.0,
+            "rep_ms": 5000.0,
+            "profile": "npu.a5.950pr",
+            "calibrated": True,
+        },
+    )
+    adapt_base["cases"][0]["metrics"] = {"event_us": timing.summarize([10.0] * 12)}
+    adapt_curr = copy.deepcopy(adapt_base)
+    adapt_curr["cases"][0]["metrics"] = {"event_us": timing.summarize([10.0] * 16)}
+    assert [row["metric"] for row in compare_reports(adapt_base, adapt_curr)] == ["event_us"]
+
+    adapt_too_few = copy.deepcopy(adapt_base)
+    adapt_too_few["cases"][0]["metrics"] = {"event_us": timing.summarize([10.0, 10.0])}
+    with pytest.raises(ValueError, match="Invalid or incomplete samples"):
+        validate(adapt_too_few)
+
+    adapt_mismatch = copy.deepcopy(adapt_base)
+    adapt_mismatch["measurement"]["event"]["regime"] = "sustained"
+    with pytest.raises(ValueError, match="Incompatible measurement: event"):
+        compare_reports(adapt_base, adapt_mismatch)
 
     # CLI exit codes, Markdown output & baseline overwrite protection.
     for mode, expected in (("regression", 0), ("noisy", 0), ("missing", 2), ("new", 0)):
@@ -832,6 +914,39 @@ def test_memory_measurement_and_report_comparison(tmp_path):
     assert calls == ["sync", ("reset", "fake:1"), "run", "sync", "free", "run", "sync", "free"]
     assert measured == _memory_report()["cases"][0]["memory"]
 
+    allocated_bytes = [100]
+
+    class CyclicTensor:
+        def __init__(self, size):
+            self.size = size
+            self.peer = None
+            allocated_bytes[0] += size
+
+        def __del__(self):
+            allocated_bytes[0] -= self.size
+
+    def leak_cycle():
+        left, right = CyclicTensor(64), CyclicTensor(64)
+        left.peer = right
+        right.peer = left
+
+    was_gc_enabled = gc.isenabled()
+    gc.disable()
+    try:
+        leak_cycle()
+        assert allocated_bytes[0] == 228
+        cyclic_runtime = SimpleNamespace(
+            synchronize=lambda: None,
+            memory_allocated=lambda device: allocated_bytes[0],
+            max_memory_allocated=lambda device: allocated_bytes[0] + 50,
+            reset_peak_memory_stats=lambda device: None,
+        )
+        cleaned = measure_memory(lambda: None, SimpleNamespace(runtime=cyclic_runtime), "fake:0")
+    finally:
+        if was_gc_enabled:
+            gc.enable()
+    assert cleaned == _memory_report()["cases"][0]["memory"]
+
     with pytest.raises(RuntimeError, match="memory_allocated"):
         measure_memory(lambda: None, SimpleNamespace(runtime=SimpleNamespace()), "fake")
 
@@ -871,6 +986,7 @@ def test_pytest_options_session_hooks_and_tensor_release(tmp_path):
     from tests.conftest import pytest_addoption
     from tests.performance.conftest import pytest_configure
     from tests.performance.conftest import pytest_runtest_makereport
+    from tests.performance.conftest import pytest_runtest_teardown
     from tests.performance.conftest import pytest_sessionfinish
 
     option_defs = {}
@@ -881,15 +997,33 @@ def test_pytest_options_session_hooks_and_tensor_release(tmp_path):
     assert option_defs["--mojo-implementation"]["default"] is None
     assert option_defs["--perf-output"]["default"] == "tests/performance/results/current.json"
     assert option_defs["--perf-instances"]["default"] >= 2
+    assert option_defs["--perf-regime"]["default"] == "peak"
+    assert option_defs["--perf-flush-l2"]["default"] is True
 
-    for problem in ("output", "xdist"):
+    for problem in ("output", "xdist", "warmup_ms", "rep_ms", "e2e_instances"):
         defaults = {name: kw.get("default") for name, kw in option_defs.items()}
         defaults["--perf-output"] = str(tmp_path / ("current.md" if problem == "output" else "current.json"))
+        if problem == "warmup_ms":
+            defaults["--perf-warmup-ms"] = -1.0
+        elif problem == "rep_ms":
+            defaults["--perf-rep-ms"] = 0.0
+        elif problem == "e2e_instances":
+            defaults["--perf-timers"] = "e2e"
+            defaults["--perf-instances"] = 1
         cfg = SimpleNamespace(getoption=defaults.get, option=SimpleNamespace(collectonly=False))
         if problem == "xdist":
             cfg.option.numprocesses = 2
         with pytest.raises(pytest.UsageError):
             pytest_configure(cfg)
+
+    # Event-only and Profiler-only allow single-instance execution.
+    for solo_timer in ("profiler", "event"):
+        defaults = {name: kw.get("default") for name, kw in option_defs.items()}
+        defaults["--perf-output"] = str(tmp_path / f"{solo_timer}.json")
+        defaults["--perf-timers"] = solo_timer
+        defaults["--perf-instances"] = 1
+        cfg = SimpleNamespace(getoption=defaults.get, option=SimpleNamespace(collectonly=False))
+        pytest_configure(cfg)
 
     for exitstatus in (0, 1):
         out_file = tmp_path / f"report_{exitstatus}.json"
@@ -932,3 +1066,40 @@ def test_pytest_options_session_hooks_and_tensor_release(tmp_path):
         hook.send(SimpleNamespace(get_result=lambda: SimpleNamespace(failed=True, skipped=False)))
     assert all(ref() is None for ref in references)
     assert str(failure.value) == message and failure.value.__traceback__ is not None
+
+    class CyclicNode:
+        pass
+
+    was_gc_enabled = gc.isenabled()
+    gc.disable()
+    try:
+        def make_cycle():
+            left, right = CyclicNode(), CyclicNode()
+            left.peer, right.peer = right, left
+            return weakref.ref(left)
+
+        cycle_ref = make_cycle()
+        assert cycle_ref() is not None
+        teardown = pytest_runtest_teardown(item)
+        next(teardown)
+        with pytest.raises(StopIteration):
+            teardown.send(None)
+        assert cycle_ref() is None
+    finally:
+        if was_gc_enabled:
+            gc.enable()
+
+    import os
+    import pwd
+    import tests.conftest as root_conftest
+
+    entry = pwd.getpwuid(os.getuid())
+    assert entry.pw_uid == os.getuid()
+    missing_uid = 2_147_483_646
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setenv("USER", "mojo-opset")
+        fallback = root_conftest._safe_getpwuid(missing_uid)
+        assert (fallback.pw_name, fallback.pw_uid, fallback.pw_dir) == ("mojo-opset", missing_uid, "/tmp")
+        mp.delenv("USER", raising=False)
+        mp.delenv("LOGNAME", raising=False)
+        assert root_conftest._safe_getpwuid(missing_uid).pw_name == f"uid_{missing_uid}"
