@@ -79,6 +79,8 @@ OPS = {
     "native_swa_infer": "attention",
     "rope": "rope",
     "rope_quant_insert": "rope_quant_insert",
+    "fold_indexer_cache_rows": "fold_indexer_cache_rows",
+    "write_mxfp4_indexer_cache": "write_mxfp4_indexer_cache",
 }
 
 
