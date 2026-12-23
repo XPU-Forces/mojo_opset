@@ -36,6 +36,7 @@ from .indexer import indexer
 from .indexer import lightning_indexer
 from .layernorm_gated import layer_norm_gated
 from .indexer_k_norm_rope_store import indexer_k_norm_rope_store
+from .kv_cache import kpool_seed_tail_cache
 from .kv_cache import store_paged_kv_cache
 from .mhc_post import mhc_post
 from .moe_finalize_routing import moe_finalize_routing
@@ -155,6 +156,7 @@ __all__ = [
     "situ_and_mul",
     "static_quant",
     "store_lowrank",
+    "kpool_seed_tail_cache",
     "store_paged_kv_cache",
     "swa",
     "swa_infer",
