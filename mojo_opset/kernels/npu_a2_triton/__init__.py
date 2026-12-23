@@ -47,6 +47,7 @@ OPS = {
     "dequant": "quant",
     "dynamic_quant": "quant",
     "causal_conv1d_update_state_infer": "convolution",
+    "compressor_from_projected": "compressor",
     "combine_topk_swa_indices": "combine_topk_swa_indices",
     "layer_norm_gated": "layernorm_gated",
     "layer_norm_infer": "layernorm",
