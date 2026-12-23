@@ -21,6 +21,7 @@ OPS = {
     "over_encoding_decode": "over_encoding.fused_over_encoding",
     "indexed_gate_infer": "indexed_gate",
     "lightning_indexer": "lightning_indexer",
+    "triton_convert_req_index_to_global_index": "triton_convert_req_index_to_global_index",
     "store_lowrank": "store_lowrank",
     "store_paged_kv_cache": "kv_cache",
     "rope_infer": "rope",

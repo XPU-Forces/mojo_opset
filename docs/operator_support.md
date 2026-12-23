@@ -80,6 +80,7 @@ supported shapes, dtypes and options.
 | `topk_infer` | — | native |
 | `top_p_filter` | triton | triton |
 | `top_p_sampling` | triton | triton |
+| `triton_convert_req_index_to_global_index` | triton | triton |
 | `varlen_fa_infer` | native | — |
 | `vision_pos_embed_interp` | triton | triton |
 | `vision_pos_embed_interp_batch` | triton | triton |

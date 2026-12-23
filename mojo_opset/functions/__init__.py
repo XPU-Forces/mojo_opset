@@ -81,6 +81,7 @@ from .situ_and_mul import situ_and_mul
 from .store_lowrank import store_lowrank
 from .swiglu import swiglu
 from .topk import topk_infer
+from .triton_convert_req_index_to_global_index import triton_convert_req_index_to_global_index
 from .vision_pos_embed_interp import triton_pos_embed_interpolate  # noqa: F401 - vLLM compatibility
 from .vision_pos_embed_interp import vision_pos_embed_interp
 from .vision_pos_embed_interp import vision_pos_embed_interp_batch
@@ -163,6 +164,7 @@ __all__ = [
     "topk_infer",
     "top_p_filter",
     "top_p_sampling",
+    "triton_convert_req_index_to_global_index",
     "varlen_fa_infer",
     "vision_pos_embed_interp",
     "vision_pos_embed_interp_batch",
