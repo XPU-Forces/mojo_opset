@@ -35,6 +35,8 @@ OPS = {
     "vision_rope_2d_infer": "position_embedding",
     "qk_norm_rope": "qk_norm_rope",
     "qk_norm_rope_infer": "qk_norm_rope",
+    "vision_pos_embed_interp": "vision_pos_embed_interp",
+    "vision_pos_embed_interp_batch": "vision_pos_embed_interp",
     "paged_decode_gqa_infer": "paged_attention",
     "paged_prefill_gqa_infer": "paged_attention",
     "paged_prefill_swa_infer": "paged_attention",
