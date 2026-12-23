@@ -32,6 +32,7 @@ from .gemm import quant_batch_gemm_reduce_sum
 from .gemm import quant_gemm
 from .hc_collapse import hc_collapse
 from .indexed_gate import indexed_gate_infer
+from .indexed_gate_rms_norm_scale_shift import indexed_gate_rms_norm_scale_shift_infer
 from .indexer import indexer
 from .indexer import lightning_indexer
 from .layernorm_gated import layer_norm_gated
@@ -112,6 +113,7 @@ __all__ = [
     "group_rms_norm_infer",
     "hc_collapse",
     "indexed_gate_infer",
+    "indexed_gate_rms_norm_scale_shift_infer",
     "indexer",
     "indexer_k_norm_rope_store",
     "join_prob_reject_sampling",
