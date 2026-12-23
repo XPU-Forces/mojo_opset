@@ -1834,6 +1834,42 @@ operators:
             - tests/performance/modules/test_indexer.py
           950/performance:
             - tests/performance/modules/test_indexer.py
+  mhc_coefficients:
+    rules:
+      - paths:
+          - mojo_opset/functions/mhc_coefficients.py
+          - mojo_opset/kernels/torch/mhc_coefficients.py
+          - tests/functions/test_mhc_coefficients.py
+        jobs:
+          910b/performance:
+            - tests/performance/functions/test_mhc_coefficients.py
+          910b/triton:
+            - tests/functions/test_mhc_coefficients.py
+          950/performance:
+            - tests/performance/functions/test_mhc_coefficients.py
+          950/triton:
+            - tests/functions/test_mhc_coefficients.py
+      - paths:
+          - mojo_opset/kernels/npu_a2_triton/mhc_coefficients.py
+        jobs:
+          910b/performance:
+            - tests/performance/functions/test_mhc_coefficients.py
+          910b/triton:
+            - tests/functions/test_mhc_coefficients.py
+      - paths:
+          - mojo_opset/kernels/npu_a5_triton/mhc_coefficients.py
+        jobs:
+          950/performance:
+            - tests/performance/functions/test_mhc_coefficients.py
+          950/triton:
+            - tests/functions/test_mhc_coefficients.py
+      - paths:
+          - tests/performance/functions/test_mhc_coefficients.py
+        jobs:
+          910b/performance:
+            - tests/performance/functions/test_mhc_coefficients.py
+          950/performance:
+            - tests/performance/functions/test_mhc_coefficients.py
   mhc_post:
     rules:
       - paths:
