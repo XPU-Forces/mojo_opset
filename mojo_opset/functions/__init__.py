@@ -9,6 +9,7 @@ from .attention import swa
 from .attention import swa_infer
 from .attention import varlen_fa_infer
 from .combine_topk_swa_indices import combine_topk_swa_indices
+from .compressor import compressor_from_projected
 from .convolution import causal_conv1d
 from .convolution import causal_conv1d_update_state_infer
 from .fill_short_context_topk import fill_short_context_topk
@@ -94,6 +95,7 @@ __all__ = [
     "causal_conv1d",
     "causal_conv1d_update_state_infer",
     "combine_topk_swa_indices",
+    "compressor_from_projected",
     "dequant",
     "dequant_swiglu_quant",
     "diffusion_attention",

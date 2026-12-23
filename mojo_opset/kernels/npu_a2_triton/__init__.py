@@ -66,6 +66,7 @@ OPS = {
     "swa": "swa",
     "rope": "rope",
     "fill_short_context_topk": "fill_short_context_topk",
+    "compressor_from_projected": "compressor",
 }
 
 
