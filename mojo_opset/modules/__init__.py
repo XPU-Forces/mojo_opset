@@ -25,6 +25,7 @@ from .layernorm_gated import LayerNormGated
 from .layernorm_gated import RMSNormGated
 from .multimodal_rope_infer import MultimodalRoPEInfer
 from .multimodal_rope_infer import MultimodalRoPEInplaceInfer
+from .normalization import FusedRMSNormGated
 from .normalization import GroupRMSNormInfer
 from .normalization import LayerNormInfer
 from .normalization import RMSNorm
@@ -66,6 +67,7 @@ __all__ = [
     "DynamicQuant",
     "GELU",
     "GroupGemm",
+    "FusedRMSNormGated",
     "GroupRMSNormInfer",
     "Indexer",
     "JoinProbRejectSampling",
