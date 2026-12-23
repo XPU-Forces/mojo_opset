@@ -204,6 +204,7 @@ def flex_attention_kernel(
     GQA_SHARED_HEADS,
     HAS_FULL_BLOCKS: tl.constexpr = True,
     USE_PACKED_PARTIAL_MASK: tl.constexpr = False,
+    REORDER_TASKS: tl.constexpr = False,
     DROPOUT_VALUES=None,
     DROPOUT_TABLE=None,
     NUM_DROPOUT_BLOCKS=0,
@@ -217,7 +218,12 @@ def flex_attention_kernel(
     pid = tl.program_id(0).to(tl.int32)
     num_core = tl.num_programs(0).to(tl.int32)
 
-    for task_id in range(pid, NUM_TASKS, num_core):
+    num_zh = NUM_TASKS // NUM_Q_BLOCKS  # Z * Q_HEAD
+    for task_slot in range(pid, NUM_TASKS, num_core):
+        if REORDER_TASKS:
+            task_id = (task_slot % num_zh) * NUM_Q_BLOCKS + task_slot // num_zh
+        else:
+            task_id = task_slot
         q_start = task_id % NUM_Q_BLOCKS
         off_z = (task_id // NUM_Q_BLOCKS) // Q_HEAD
         off_hq = (task_id // NUM_Q_BLOCKS) % Q_HEAD
@@ -2801,6 +2807,7 @@ def _flex_attention_v2_forward_leaf(inputs: list[torch.Tensor], outputs: list[to
         GQA_SHARED_HEADS=integers[37],
         HAS_FULL_BLOCKS=flags[1],
         USE_PACKED_PARTIAL_MASK=flags[0],
+        REORDER_TASKS=flags[5],
         DROPOUT_VALUES=inputs[10], DROPOUT_TABLE=inputs[11],
         NUM_DROPOUT_BLOCKS=integers[38], DROPOUT_THRESHOLD=integers[39],
         DROPOUT_SCALE=floats[1], HAS_DROPOUT=flags[2], DROPOUT_BITPACKED=flags[3],
