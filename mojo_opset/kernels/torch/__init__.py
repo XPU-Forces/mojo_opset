@@ -58,6 +58,7 @@ OPS = {
     "dequant": "quantization",
     "dynamic_quant": "quantization",
     "fill_short_context_topk": "fill_short_context_topk",
+    "quantize_mxfp4_indexer": "quantize_mxfp4_indexer",
     "varlen_fa_infer": "varlen_fa",
     "causal_conv1d_update_state_infer": "convolution",
     "combine_topk_swa_indices": "combine_topk_swa_indices",

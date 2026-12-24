@@ -3219,6 +3219,33 @@ operators:
             - tests/performance/modules/test_gemm.py
           950/performance:
             - tests/performance/modules/test_gemm.py
+  quantize_mxfp4_indexer:
+    rules:
+      - paths:
+          - mojo_opset/functions/quantize_mxfp4_indexer.py
+          - mojo_opset/kernels/torch/quantize_mxfp4_indexer.py
+        jobs:
+          950/performance:
+            - tests/performance/functions/test_quantize_mxfp4_indexer.py
+          950/triton:
+            - tests/functions/test_quantize_mxfp4_indexer.py
+      - paths:
+          - mojo_opset/kernels/npu_a5_triton/quantize_mxfp4_indexer.py
+        jobs:
+          950/performance:
+            - tests/performance/functions/test_quantize_mxfp4_indexer.py
+          950/triton:
+            - tests/functions/test_quantize_mxfp4_indexer.py
+      - paths:
+          - tests/functions/test_quantize_mxfp4_indexer.py
+        jobs:
+          950/triton:
+            - tests/functions/test_quantize_mxfp4_indexer.py
+      - paths:
+          - tests/performance/functions/test_quantize_mxfp4_indexer.py
+        jobs:
+          950/performance:
+            - tests/performance/functions/test_quantize_mxfp4_indexer.py
   reject_sampling:
     rules:
       - paths:

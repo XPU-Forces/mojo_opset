@@ -61,6 +61,7 @@ from .qk_norm_rope import qk_norm_rope_infer
 from .quantization import dequant
 from .quantization import dynamic_quant
 from .quantization import static_quant
+from .quantize_mxfp4_indexer import quantize_mxfp4_indexer
 from .rms_norm import rms_norm
 from .rms_norm_indexed_scale_shift import rms_norm_indexed_scale_shift
 from .rope import rope
@@ -136,6 +137,7 @@ __all__ = [
     "qk_norm_rope_infer",
     "quant_batch_gemm_reduce_sum",
     "quant_gemm",
+    "quantize_mxfp4_indexer",
     "reject_sampling",
     "residual_add_layer_norm_infer",
     "residual_add_layer_norm_quant",
