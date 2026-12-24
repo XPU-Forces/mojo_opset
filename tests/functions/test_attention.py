@@ -396,7 +396,9 @@ def test_swa_shapes_bitwise(
     local_window,
 ):
     implementation, _, device = accuracy_backend
-    selected = check_swa_case(accuracy_backend, dtype=dtype, dim=dim, interleave=interleave)
+    selected = check_swa_case(
+        accuracy_backend, dtype=dtype, dim=dim, interleave=interleave, windows=(local_window, global_window)
+    )
     if max_q > 8192 and (device != "npu" or selected == "torch"):
         pytest.skip("original long cases require an optimized NPU provider")
     inputs, cq, ck = _make_swa_case(device, batch, q_heads, kv_heads, dim, max_q, max_cache, dtype)
@@ -406,7 +408,7 @@ def test_swa_shapes_bitwise(
             local_window_size=local_window,
             global_window_size=global_window,
             gqa_interleave=interleave,
-            output_f32=selected != "torch_npu",
+            output_f32=selected not in ("torch_npu", "tla"),
             implementation=implementation,
         ),
         (*inputs, cq, ck),
@@ -478,15 +480,15 @@ def test_swa_infer_compiles_as_single_leaf(accuracy_backend, operator_test):
 def test_attention_compiles_forward_backward_leaves(accuracy_backend, operator_test, op, output_f32, return_lse):
     implementation, target, device = accuracy_backend
     allowed_impls = (
-        ("triton", "torch_npu", "native")
+        ("triton", "torch_npu", "native", "tla")
         if (op == "swa" and target.startswith("npu.a5"))
         else ("triton", "torch_npu")
     )
     if operator_test[op] not in allowed_impls or not target.startswith("npu."):
         pytest.skip("NPU leaf decomposition contract")
     if op == "swa":
-        implementation = check_swa_case(accuracy_backend, output_f32=output_f32)
-        if return_lse and implementation in ("native", "torch_npu"):
+        implementation = check_swa_case(accuracy_backend, output_f32=output_f32, windows=(63, 4))
+        if return_lse and implementation in ("native", "torch_npu", "tla"):
             pytest.skip(f"{implementation} SWA does not support return_lse=True")
     preload(op, implementation=implementation, target=target)
     nodes = {"forward": [], "backward": []}
@@ -523,7 +525,7 @@ def test_attention_compiles_forward_backward_leaves(accuracy_backend, operator_t
 
     expected_forward = {"swa_fwd"}
     expected_backward = {"swa_preprocess", "swa_dkdv", "swa_dq"}
-    if op == "swa" and implementation in ("torch_npu", "native"):
+    if op == "swa" and implementation in ("torch_npu", "native", "tla"):
         expected_backward = {"swa_bwd"}
     if op == "flash_attention" and implementation == "torch_npu":
         expected_forward = {"flash_attention_fwd"}
@@ -604,8 +606,10 @@ def test_swa_accuracy(accuracy_backend, case, lengths, heads, interleave, local_
         windows=(local_window, global_window),
     )
     if case is not None:
-        output_f32 = selected != "torch_npu"
+        output_f32 = selected not in ("torch_npu", "tla")
     packed_case = case is None and isinstance(lengths[0], list)
+    if selected == "tla" and packed_case and lengths[0] != lengths[1]:
+        pytest.skip("TLA SWA does not support cached KV prefixes")
     if case is None:
         if packed_case:
             torch.manual_seed(43)
@@ -652,7 +656,9 @@ def test_swa_accuracy(accuracy_backend, case, lengths, heads, interleave, local_
 @pytest.mark.bitwise
 def test_swa_bitwise(accuracy_backend, output_f32):
     implementation, _, device = accuracy_backend
-    check_swa_case(accuracy_backend, output_f32=output_f32)
+    selected = check_swa_case(accuracy_backend, output_f32=output_f32, windows=(1023, 4))
+    if selected == "tla":
+        pytest.skip("TLA SWA does not support cached KV prefixes")
     inputs = tuple(
         torch.randn(tokens, heads, 128, device=device, dtype=torch.bfloat16, requires_grad=True)
         for tokens, heads in ((129, 8), (257, 1), (257, 1))
@@ -670,7 +676,7 @@ def test_swa_bitwise(accuracy_backend, output_f32):
 @pytest.mark.parametrize("interleave", [False, True])
 def test_swa_backward_varlen_matches_fp64(accuracy_backend, lengths, dtype, interleave):
     implementation, _, device = accuracy_backend
-    selected = check_swa_case(accuracy_backend, dtype=dtype, interleave=interleave)
+    selected = check_swa_case(accuracy_backend, dtype=dtype, interleave=interleave, windows=(128, 32))
     generator = torch.Generator().manual_seed(17)
     q_heads, kv_heads, dim = 4, 2, 128
     local_window, global_window = 128, 32
@@ -856,11 +862,11 @@ def test_external_context(accuracy_backend, op):
 
     impl, _, device = accuracy_backend
     if op == "swa":
-        impl = check_swa_case(accuracy_backend)
+        impl = check_swa_case(accuracy_backend, windows=(63, 4))
     function = attention.SwaFunction if op == "swa" else attention.FlashAttentionFunction
     cu = torch.tensor([0, 128], device=device, dtype=torch.int32)
     options = (
-        (cu, cu, True, 63, 4, 128**-0.5, False, impl != "torch_npu", impl)
+        (cu, cu, True, 63, 4, 128**-0.5, False, impl not in ("torch_npu", "tla"), impl)
         if op == "swa"
         else (None, cu, cu, 128, 128, 0.0, 128**-0.5, True, True, impl)
     )
@@ -1031,7 +1037,7 @@ def test_swa_return_lse_and_dlse_accuracy(
         interleave=interleave,
         windows=(local_window, global_window),
     )
-    if selected in ("native", "torch_npu"):
+    if selected in ("native", "torch_npu", "tla"):
         pytest.skip(f"{selected} SWA does not support return_lse=True")
     generator = torch.Generator().manual_seed(29)
     cq = torch.tensor([0, 97, 256], dtype=torch.int32, device=device)
