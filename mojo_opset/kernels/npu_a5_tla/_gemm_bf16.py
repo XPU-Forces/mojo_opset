@@ -26,6 +26,8 @@
 import triton.language as tl
 import triton.language.extra.tla as tla
 
+from . import _core_counts
+
 
 @tla.jit
 def _matmul(
@@ -45,7 +47,7 @@ def _matmul(
     UNROLL: tl.constexpr = 2 if TRANSPOSE else 1
     MT: tl.constexpr = M // TILE_M
     NT: tl.constexpr = (N + TILE_N - 1) // TILE_N
-    FULL: tl.constexpr = MT * NT // CORES * CORES
+    FULL: tl.constexpr = MT * NT // CORES * CORES if TRANSPOSE else MT * NT
     REST: tl.constexpr = MT * NT - FULL
     DMA: tl.constexpr = tla.FixpipeDMAMode.NZ2DN if TRANSPOSE else tla.FixpipeDMAMode.NZ2ND
     FIX: tl.constexpr = tla.FixpipeL0C2GMParams(dma_mode=DMA, pre_quant=tla.FixpipePreQuantMode.F322BF16)
@@ -113,6 +115,7 @@ def gemm(a, b):
     c = a.new_empty((m, n))
     opts = dict(enable_auto_bind_sub_block=False, enable_preload=False, sanitize_overflow=False, multibuffer=False)
     bm, bn, bk = {256: (64, 64, 128), 1024: (128, 208, 64), 32: (32, 128, 128), 4096: (256, 256, 128)}[m]
-    cores = 28 if m == 4096 else (m // bm) * ((n + bn - 1) // bn)
+    cube, _ = _core_counts(a.device)
+    cores = min(cube, (m // bm) * ((n + bn - 1) // bn))
     _matmul[(cores,)](a, b, c, m, n, k, bm, bn, bk, cores, **opts)
     return c

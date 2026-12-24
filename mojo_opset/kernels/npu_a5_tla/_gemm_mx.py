@@ -6,6 +6,8 @@ import triton.language.extra.tla as tla
 
 from mojo_opset.kernels._weight_cache import PreparedWeightCache
 
+from . import _core_counts
+
 
 @tla.jit
 def _mx(
@@ -95,7 +97,8 @@ def _run(a, b, sa, sb, config, packed):
     k = a.size(1) * (2 if fp4 else 1)
     c = a.new_empty((m, n), dtype=torch.bfloat16)
     bm, bn, bk = config
-    _mx[(28,)](
+    cube, _ = _core_counts(a.device)
+    _mx[(cube,)](
         a,
         b,
         sa,
@@ -164,7 +167,8 @@ def _scale(x, *, transposed=False):
     y = x.new_empty(x.shape, dtype=torch.uint8)
     size = x.numel()
     block = max(64, min(size // 32, 2048))
-    _exponents[(min(size // block, 56),)](x, y, size, block)
+    _, vector = _core_counts(x.device)
+    _exponents[(min(size // block, vector),)](x, y, size, block)
     return y
 
 
@@ -173,7 +177,8 @@ def _expand_weight(weight, *, transposed=False):
     data = weight.new_empty(weight.shape, dtype=torch.uint16)
     size = weight.numel()
     block = min(8192, size // 32)
-    _expand[(min(56, size // block),)](weight.view(torch.uint8), data, size, block)
+    _, vector = _core_counts(weight.device)
+    _expand[(min(vector, size // block),)](weight.view(torch.uint8), data, size, block)
     return data.view(torch.float8_e4m3fn)
 
 

@@ -4,14 +4,11 @@ from typing import Optional
 
 import torch
 
-from ._device import check_schedule
-
 
 def _run(x: torch.Tensor, k: int, order: bool, values: bool) -> tuple[Optional[torch.Tensor], torch.Tensor]:
     if x.device.type != "npu":
         raise NotImplementedError("TLA TopK requires an Ascend NPU")
     with torch.npu.device(x.device):
-        check_schedule(x.device, "topk")
         if not x.shape[0]:
             return _fake(x, k, order, values)
         if x.dtype == torch.float32 and x.shape[1] == 640 and k == 8 and x.shape[0] >= 4:

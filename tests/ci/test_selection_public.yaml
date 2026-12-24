@@ -23,7 +23,6 @@ common:
       - pyproject.toml
       - pytest.ini
       - setup.py
-      - mojo_opset/functions/_dispatch.py
       - tests/_checks.py
       - tests/_dual_cache.py
       - tests/_fixtures.py
@@ -1004,12 +1003,11 @@ operators:
             - tests/performance/modules/test_activation.py
   gemm:
     rules:
-      - paths:
-          - mojo_opset/functions/gemm.py
+      - &tla_dense_gemm
+        paths:
+          - mojo_opset/kernels/npu_a5_tla/__init__.py
           - mojo_opset/kernels/npu_a5_tla/dense_gemm.py
           - mojo_opset/kernels/npu_a5_tla/_gemm_*.py
-          - mojo_opset/kernels/npu_a5_tla/__init__.py
-          - mojo_opset/kernels/npu_a5_tla/_device.py
           - tests/functions/test_dense_gemm_tla.py
         jobs:
           950/tla:
@@ -2094,18 +2092,7 @@ operators:
             - tests/performance/modules/test_position_embedding.py
   mxfp4_gemm:
     rules:
-      - paths:
-          - mojo_opset/functions/gemm.py
-          - mojo_opset/kernels/npu_a5_tla/dense_gemm.py
-          - mojo_opset/kernels/npu_a5_tla/_gemm_*.py
-          - mojo_opset/kernels/npu_a5_tla/__init__.py
-          - mojo_opset/kernels/npu_a5_tla/_device.py
-          - tests/functions/test_dense_gemm_tla.py
-        jobs:
-          950/tla:
-            - tests/functions/test_dense_gemm_tla.py
-          950/performance:
-            - tests/performance/functions/test_dense_gemm.py
+      - *tla_dense_gemm
       - paths:
           - mojo_opset/functions/gemm.py
           - mojo_opset/kernels/_dense_gemm.py
@@ -2131,18 +2118,7 @@ operators:
             - tests/performance/functions/test_dense_gemm.py
   mxfp8_dequant_gemm:
     rules:
-      - paths:
-          - mojo_opset/functions/gemm.py
-          - mojo_opset/kernels/npu_a5_tla/dense_gemm.py
-          - mojo_opset/kernels/npu_a5_tla/_gemm_*.py
-          - mojo_opset/kernels/npu_a5_tla/__init__.py
-          - mojo_opset/kernels/npu_a5_tla/_device.py
-          - tests/functions/test_dense_gemm_tla.py
-        jobs:
-          950/tla:
-            - tests/functions/test_dense_gemm_tla.py
-          950/performance:
-            - tests/performance/functions/test_dense_gemm.py
+      - *tla_dense_gemm
       - paths:
           - mojo_opset/functions/gemm.py
           - mojo_opset/kernels/_dense_gemm.py
@@ -4707,10 +4683,9 @@ operators:
   swa:
     rules:
       - paths:
-          - mojo_opset/functions/attention.py
+          - mojo_opset/kernels/npu_a5_tla/__init__.py
           - mojo_opset/kernels/npu_a5_tla/swa.py
           - mojo_opset/kernels/npu_a5_tla/_swa_*.py
-          - mojo_opset/kernels/npu_a5_tla/__init__.py
           - tests/functions/test_swa_tla.py
         jobs:
           950/tla:
@@ -5287,11 +5262,9 @@ operators:
   topk_infer:
     rules:
       - paths:
-          - mojo_opset/functions/topk.py
+          - mojo_opset/kernels/npu_a5_tla/__init__.py
           - mojo_opset/kernels/npu_a5_tla/topk.py
           - mojo_opset/kernels/npu_a5_tla/_topk_*.py
-          - mojo_opset/kernels/npu_a5_tla/__init__.py
-          - mojo_opset/kernels/npu_a5_tla/_device.py
           - tests/functions/test_topk_tla.py
         jobs:
           950/tla:

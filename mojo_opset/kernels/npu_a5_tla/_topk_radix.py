@@ -24,6 +24,7 @@ import triton
 import triton.language as tl
 import triton.language.extra.tla as tla
 
+from . import _core_counts
 from ._topk_wide import _filter
 
 simd = tla.simd
@@ -450,7 +451,7 @@ def _select(
                     tla.store_ub_to_gm(indices, tla.view(out_indices, (K * index_words,), offsets=(row * IS,)))
 
 
-def _tile_width(batch, n, k, fp, index_order):
+def _tile_width(batch, n, k, fp, index_order, vector):
     """Bound the number of compiled widths as the request batch changes."""
     if fp:
         return 11264 if k == 512 and n >= 11264 and (not n % 11264 or n % 11264 >= k) else 4096
@@ -459,7 +460,7 @@ def _tile_width(batch, n, k, fp, index_order):
     if k == 4096:
         return 32768 if n == 32768 else 16384
     # Aim for one wave of tiles, leaving at least K entries in the last tile.
-    target = triton.cdiv(n, max(1, 56 // batch))
+    target = triton.cdiv(n, max(1, vector // batch))
     if k == 1024 and target >= 8192:
         target = max(11264, target)
     for width in (8192, 11264, 16384, 18944):
@@ -471,14 +472,15 @@ def _tile_width(batch, n, k, fp, index_order):
 def topk(x, k, index_order=False, ret=True):
     batch, n = x.shape
     fp = x.dtype == torch.float32
-    chunk = _tile_width(batch, n, k, fp, index_order)
-    filtered = fp and n in (155136, 155648) and k <= 100 and batch >= 56 and not index_order
+    _, vector = _core_counts(x.device)
+    chunk = _tile_width(batch, n, k, fp, index_order, vector)
+    filtered = fp and n in (155136, 155648) and k <= 100 and batch >= vector and not index_order
     counts = None
     if filtered:
-        counts = x.new_empty((batch + 56, 8), dtype=torch.int32)
+        counts = x.new_empty((batch + vector, 8), dtype=torch.int32)
         output = x.new_empty_strided((batch, k), (triton.cdiv(k, 8) * 8, 1))
         indices = x.new_empty_strided((batch, k), (triton.cdiv(k, 4) * 4, 1), dtype=torch.int64)
-        _filter[(56,)](
+        _filter[(vector,)](
             x,
             output,
             triton.reinterpret(indices, tl.int32),
@@ -514,7 +516,7 @@ def topk(x, k, index_order=False, ret=True):
         storage = triton.reinterpret(i, tl.int32) if wide else i
         if prev is None and not fp and last:
             storage = triton.reinterpret(i, tl.uint32)
-        _select[(min(rows, 56),)](
+        _select[(min(rows, vector),)](
             x,
             v,
             storage,

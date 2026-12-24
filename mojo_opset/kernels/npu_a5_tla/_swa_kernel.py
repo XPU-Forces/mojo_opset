@@ -23,11 +23,11 @@
 
 """Sliding window training on Ascend 950PR, TND bf16. Based on the TLA SWA column schedule."""
 
-from functools import lru_cache
-
 import torch
 import triton.language as tl
 import triton.language.extra.tla as tla
+
+from . import _core_counts
 
 
 @tla.jit(do_not_specialize=["S", "B", "radius", "REAL_S"])
@@ -350,21 +350,6 @@ def _forward(
                                 tla.simd.vsts(accumulator[row, col * 64], update)
 
 
-@lru_cache(maxsize=16)
-def device_cores(device):
-    from triton.runtime import driver
-
-    if not hasattr(tla, "pipeline") or not hasattr(tla.simd, "vcadd"):
-        raise RuntimeError("SWA requires TLA pipeline and SIMD vcadd support")
-
-    with torch.npu.device(device):
-        props = driver.active.utils.get_device_properties(device)
-    cube = props["num_aicore"]
-    if cube <= 0 or props["num_vectorcore"] != 2 * cube:
-        raise RuntimeError("Expected one Cube and two Vector sub-blocks per core")
-    return cube
-
-
 OPTIONS = dict(sanitize_overflow=False, enable_auto_bind_sub_block=False, enable_preload=False)
 
 
@@ -377,7 +362,8 @@ def _window_variant(window):
 def _forward_impl(q, k, v, batch, window, interleave):
     t, h, d = q.shape
     s = t // batch
-    cores = min(device_cores(q.device), t * h // 128)
+    cube, _ = _core_counts(q.device)
+    cores = min(cube, t * h // 128)
     out = torch.empty_like(q)
     lse = torch.empty((h, t), dtype=torch.float32, device=q.device)
     group = 512 if batch == 1 and window == 1023 and s >= 16384 else 2
@@ -695,7 +681,8 @@ def _merge_halo(Accum, Packed, S, B, G: tl.constexpr, SPLITS: tl.constexpr):
 
 def _backward_impl(do, q, k, v, out, lse, batch, window, interleave):
     t, h, d = q.shape
-    cores = min(device_cores(q.device), t * h // 128)
+    cube, vector = _core_counts(q.device)
+    cores = min(cube, t * h // 128)
     single_tile = t == 128 * batch and batch * k.shape[1] <= cores
     deterministic = single_tile or torch.are_deterministic_algorithms_enabled()
     length = t // batch
@@ -745,7 +732,7 @@ def _backward_impl(do, q, k, v, out, lse, batch, window, interleave):
     )
     if splits > 1:
         packed = k.new_empty((2, *k.shape))
-        _merge_halo[(2 * device_cores(q.device),)](
+        _merge_halo[(vector,)](
             dkv,
             packed,
             length,
@@ -783,7 +770,8 @@ def forward(q, k, v, batch, window, interleave):
         return _forward_impl(q, k, v, batch, window, interleave)
     t, h, _ = q.shape
     padded = length + (-length % 128)
-    cores = min(device_cores(q.device), batch * h * (padded // 128))
+    cube, _ = _core_counts(q.device)
+    cores = min(cube, batch * h * (padded // 128))
     group = 512 if batch == 1 and window == 1023 and padded >= 16384 else 2
     out = torch.empty_like(q)
     lse = q.new_empty((h, t), dtype=torch.float32)

@@ -6,8 +6,6 @@ import torch
 
 from mojo_opset.kernels._dense_gemm import logical_shape
 
-from ._device import check_schedule
-
 _TILES = ((256, 256, 256), (1024, 1024, 1024), (32, 4096, 4096), (4096, 4096, 4096))
 
 
@@ -15,7 +13,6 @@ def _run(a: torch.Tensor, b: torch.Tensor, sa: Optional[torch.Tensor], sb: Optio
     if a.device.type != "npu":
         raise NotImplementedError("TLA dense GEMM requires an Ascend NPU")
     with torch.npu.device(a.device):
-        check_schedule(a.device, "gemm" if sa is None else "mx")
         if sa is None:
             from ._gemm_bf16 import gemm
 

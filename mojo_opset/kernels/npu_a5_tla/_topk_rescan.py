@@ -5,6 +5,8 @@ import triton
 import triton.language as tl
 import triton.language.extra.tla as tla
 
+from . import _core_counts
+
 simd = tla.simd
 
 
@@ -78,5 +80,6 @@ def run(x):
     b = 6 if r >= 4096 else 4
     v = x.new_empty((r, 8))
     i = x.new_empty((r, 8), dtype=torch.int64)
-    _pick[(min(triton.cdiv(r, b), 56),)](x, v, triton.reinterpret(i, tl.int32), r, b, multibuffer=False)
+    _, vector = _core_counts(x.device)
+    _pick[(min(triton.cdiv(r, b), vector),)](x, v, triton.reinterpret(i, tl.int32), r, b, multibuffer=False)
     return v, i
