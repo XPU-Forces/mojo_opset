@@ -8,6 +8,7 @@ OPS = {
     "swa_infer": "swa",
     "moe_dynamic_quant": "quant",
     "moe_finalize_routing": "moe_finalize_routing",
+    "moe_router_topk": "moe_router_topk",
     "flex_attention": "flex_attention",
     "flex_attention_v2": "flex_attention_v2",
     "rope_cos_sin": "rope",
