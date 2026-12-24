@@ -28,138 +28,83 @@ import triton.language.extra.tla as tla
 
 
 @tla.jit
-def _tile(job, MT: tl.constexpr, NT: tl.constexpr, BM: tl.constexpr, BN: tl.constexpr, GROUP_M: tl.constexpr):
-    first_m = job // (GROUP_M * NT) * GROUP_M
-    intra = job % (GROUP_M * NT)
-    if MT % GROUP_M == 0:
-        return (first_m + intra % GROUP_M) * BM, (intra // GROUP_M) * BN
-    rows = tl.minimum(MT - first_m, GROUP_M)
-    return (first_m + intra % rows) * BM, (intra // rows) * BN
-
-
-@tla.jit
-def _accumulate(
-    a,
-    w,
-    acc,
-    K: tl.constexpr,
-    BM: tl.constexpr,
-    BN: tl.constexpr,
-    STEP: tl.constexpr,
-    AX: tl.constexpr,
-    WX: tl.constexpr,
-    TRANSPOSE: tl.constexpr,
-    UNROLL: tl.constexpr,
-):
-    tl.static_assert(K % (2 * STEP) == 0)
-    a0 = tla.alloc(AX, tl.bfloat16, space="l1")
-    a1 = tla.alloc(AX, tl.bfloat16, space="l1")
-    w0 = tla.alloc(WX, tl.bfloat16, space="l1")
-    w1 = tla.alloc(WX, tl.bfloat16, space="l1")
-    lhs0, rhs0 = (w0, a0) if TRANSPOSE else (a0, w0)
-    lhs1, rhs1 = (w1, a1) if TRANSPOSE else (a1, w1)
-
-    # Start both L1 slots before the steady-state loop.
-    tla.load_gm_to_l1(tla.view(a, (BM, STEP), strides=(K, 1)), a0)
-    tla.load_gm_to_l1(tla.view(w, (BN, STEP), strides=(K, 1)), w0)
-    tla.load_gm_to_l1(tla.view(a + STEP, (BM, STEP), strides=(K, 1)), a1)
-    tla.load_gm_to_l1(tla.view(w + STEP, (BN, STEP), strides=(K, 1)), w1)
-    tla.cube.mmad(lhs0, rhs0, acc, transpose_b=True, clear_accum=True)
-    for i in tl.range(2, K // STEP, 2, loop_unroll_factor=UNROLL):
-        tla.load_gm_to_l1(tla.view(a + i * STEP, (BM, STEP), strides=(K, 1)), a0)
-        tla.load_gm_to_l1(tla.view(w + i * STEP, (BN, STEP), strides=(K, 1)), w0)
-        tla.cube.mmad(lhs1, rhs1, acc, transpose_b=True)
-        tla.load_gm_to_l1(tla.view(a + (i + 1) * STEP, (BM, STEP), strides=(K, 1)), a1)
-        tla.load_gm_to_l1(tla.view(w + (i + 1) * STEP, (BN, STEP), strides=(K, 1)), w1)
-        tla.cube.mmad(lhs0, rhs0, acc, transpose_b=True)
-    tla.cube.mmad(lhs1, rhs1, acc, transpose_b=True)
-
-
-@tla.jit
-def _large(
+def _matmul(
     A,
     W,
     C,
     M: tl.constexpr,
     N: tl.constexpr,
     K: tl.constexpr,
+    TILE_M: tl.constexpr,
+    TILE_N: tl.constexpr,
     BK: tl.constexpr,
-    TAIL_K: tl.constexpr,
-    TAIL_M: tl.constexpr,
-    TAIL_N: tl.constexpr,
-    UNROLL: tl.constexpr,
-    TRANSPOSE: tl.constexpr,
     CORES: tl.constexpr,
 ):
-    MT: tl.constexpr = M // 256
-    NT: tl.constexpr = N // 256
+    # Split the last wave of the large square across N to use more cores.
+    TRANSPOSE: tl.constexpr = M == 4096
+    UNROLL: tl.constexpr = 2 if TRANSPOSE else 1
+    MT: tl.constexpr = M // TILE_M
+    NT: tl.constexpr = (N + TILE_N - 1) // TILE_N
     FULL: tl.constexpr = MT * NT // CORES * CORES
-    TAIL: tl.constexpr = MT * NT - FULL
+    REST: tl.constexpr = MT * NT - FULL
     DMA: tl.constexpr = tla.FixpipeDMAMode.NZ2DN if TRANSPOSE else tla.FixpipeDMAMode.NZ2ND
     FIX: tl.constexpr = tla.FixpipeL0C2GMParams(dma_mode=DMA, pre_quant=tla.FixpipePreQuantMode.F322BF16)
-
     with tla.scope.cube():
-        for phase in tl.static_range(2):
-            for job in range(tl.program_id(0), FULL if phase == 0 else TAIL * TAIL_M * TAIL_N, CORES):
-                BM: tl.constexpr = 256 if phase == 0 else 256 // TAIL_M
-                BN: tl.constexpr = 256 if phase == 0 else 256 // TAIL_N
-                STEP: tl.constexpr = BK if phase == 0 else TAIL_K
+        for phase in tl.static_range(2 if REST else 1):
+            for job in range(tl.program_id(0), FULL if phase == 0 else REST * 4, CORES):
+                BM: tl.constexpr = TILE_M
+                BN: tl.constexpr = TILE_N if phase == 0 else TILE_N // 4
+                STEP: tl.constexpr = BK if phase == 0 else 256
+                TAIL: tl.constexpr = N % BN
                 AX: tl.constexpr = (STEP // 16, BM // 16, 16, 16)
                 WX: tl.constexpr = (STEP // 16, BN // 16, 16, 16)
                 CX: tl.constexpr = (BM // 16, BN // 16, 16, 16) if TRANSPOSE else (BN // 16, BM // 16, 16, 16)
-                if phase == 0:
-                    m, n = _tile(job, MT, NT, 256, 256, 4)
+                if TRANSPOSE:
+                    tile = job if phase == 0 else FULL + job // 4
+                    m = (tile // (4 * NT) * 4 + tile % 4) * BM
+                    n = tile // 4 % NT * TILE_N
+                    if phase == 1:
+                        n += job % 4 * BN
                 else:
-                    m, n = _tile(FULL + job // (TAIL_M * TAIL_N), MT, NT, 256, 256, 4)
-                    m += job // TAIL_N % TAIL_M * BM
-                    n += job % TAIL_N * BN
+                    m = job // NT * BM
+                    n = job % NT * BN
                 a = A + m * K
-                w = W + n * K
+                w = W + tl.minimum(n, N - BN) * K
+                c = C + m * N + n
                 acc = tla.alloc(CX, tl.float32, space="l0c")
-                _accumulate(a, w, acc, K, BM, BN, STEP, AX, WX, TRANSPOSE, UNROLL)
-                tla.store_l0c_to_gm(acc, tla.view(C + m * N + n, (BM, BN), strides=(N, 1)), FIX)
+                tl.static_assert(K % (2 * STEP) == 0)
+                a0 = tla.alloc(AX, tl.bfloat16, space="l1")
+                a1 = tla.alloc(AX, tl.bfloat16, space="l1")
+                w0 = tla.alloc(WX, tl.bfloat16, space="l1")
+                w1 = tla.alloc(WX, tl.bfloat16, space="l1")
+                lhs0, rhs0 = (w0, a0) if TRANSPOSE else (a0, w0)
+                lhs1, rhs1 = (w1, a1) if TRANSPOSE else (a1, w1)
 
+                # Start both L1 slots before the steady-state loop.
+                tla.load_gm_to_l1(tla.view(a, (BM, STEP), strides=(K, 1)), a0)
+                tla.load_gm_to_l1(tla.view(w, (BN, STEP), strides=(K, 1)), w0)
+                tla.load_gm_to_l1(tla.view(a + STEP, (BM, STEP), strides=(K, 1)), a1)
+                tla.load_gm_to_l1(tla.view(w + STEP, (BN, STEP), strides=(K, 1)), w1)
+                tla.cube.mmad(lhs0, rhs0, acc, transpose_b=True, clear_accum=True)
+                for i in tl.range(2, K // STEP, 2, loop_unroll_factor=UNROLL):
+                    tla.load_gm_to_l1(tla.view(a + i * STEP, (BM, STEP), strides=(K, 1)), a0)
+                    tla.load_gm_to_l1(tla.view(w + i * STEP, (BN, STEP), strides=(K, 1)), w0)
+                    tla.cube.mmad(lhs1, rhs1, acc, transpose_b=True)
+                    tla.load_gm_to_l1(tla.view(a + (i + 1) * STEP, (BM, STEP), strides=(K, 1)), a1)
+                    tla.load_gm_to_l1(tla.view(w + (i + 1) * STEP, (BN, STEP), strides=(K, 1)), w1)
+                    tla.cube.mmad(lhs0, rhs0, acc, transpose_b=True)
+                tla.cube.mmad(lhs1, rhs1, acc, transpose_b=True)
 
-@tla.jit
-def _single(
-    A,
-    W,
-    C,
-    M: tl.constexpr,
-    N: tl.constexpr,
-    K: tl.constexpr,
-    BM: tl.constexpr,
-    BN: tl.constexpr,
-    STEP: tl.constexpr,
-    TRANSPOSE: tl.constexpr,
-    UNROLL: tl.constexpr,
-):
-    DMA: tl.constexpr = tla.FixpipeDMAMode.NZ2DN if TRANSPOSE else tla.FixpipeDMAMode.NZ2ND
-    FIX: tl.constexpr = tla.FixpipeL0C2GMParams(dma_mode=DMA, pre_quant=tla.FixpipePreQuantMode.F322BF16)
-    NT: tl.constexpr = (N + BN - 1) // BN
-    TAIL: tl.constexpr = N % BN
-    AX: tl.constexpr = (STEP // 16, BM // 16, 16, 16)
-    WX: tl.constexpr = (STEP // 16, BN // 16, 16, 16)
-    CX: tl.constexpr = (BM // 16, BN // 16, 16, 16) if TRANSPOSE else (BN // 16, BM // 16, 16, 16)
-    with tla.scope.cube():
-        job = tl.program_id(0)
-        m = job // NT * BM
-        n = job % NT * BN
-        a = A + m * K
-        w = W + tl.minimum(n, N - BN) * K
-        c = C + m * N + n
-        acc = tla.alloc(CX, tl.float32, space="l0c")
-        _accumulate(a, w, acc, K, BM, BN, STEP, AX, WX, TRANSPOSE, UNROLL)
-        if TAIL == 0:
-            tla.store_l0c_to_gm(acc, tla.view(c, (BM, BN), strides=(N, 1)), FIX)
-        elif n == N - TAIL:
-            if TRANSPOSE:
-                valid = tla.subview(acc, (0, (BN - TAIL) // 16, 0, 0), (BM // 16, TAIL // 16, 16, 16))
-            else:
-                valid = tla.subview(acc, ((BN - TAIL) // 16, 0, 0, 0), (TAIL // 16, BM // 16, 16, 16))
-            tla.store_l0c_to_gm(valid, tla.view(c, (BM, TAIL), strides=(N, 1)), FIX)
-        else:
-            tla.store_l0c_to_gm(acc, tla.view(c, (BM, BN), strides=(N, 1)), FIX)
+                if TAIL == 0:
+                    tla.store_l0c_to_gm(acc, tla.view(c, (BM, BN), strides=(N, 1)), FIX)
+                elif n == N - TAIL:
+                    if TRANSPOSE:
+                        valid = tla.subview(acc, (0, (BN - TAIL) // 16, 0, 0), (BM // 16, TAIL // 16, 16, 16))
+                    else:
+                        valid = tla.subview(acc, ((BN - TAIL) // 16, 0, 0, 0), (TAIL // 16, BM // 16, 16, 16))
+                    tla.store_l0c_to_gm(valid, tla.view(c, (BM, TAIL), strides=(N, 1)), FIX)
+                else:
+                    tla.store_l0c_to_gm(acc, tla.view(c, (BM, BN), strides=(N, 1)), FIX)
 
 
 def gemm(a, b):
@@ -167,9 +112,7 @@ def gemm(a, b):
     n = b.shape[0]
     c = a.new_empty((m, n))
     opts = dict(enable_auto_bind_sub_block=False, enable_preload=False, sanitize_overflow=False, multibuffer=False)
-    if m == 4096:
-        _large[(28,)](a, b, c, m, n, k, 128, 256, 1, 4, 2, True, 28, **opts)
-    else:
-        bm, bn, bk = {256: (64, 64, 128), 1024: (128, 208, 64), 32: (32, 128, 128)}[m]
-        _single[(m // bm * ((n + bn - 1) // bn),)](a, b, c, m, n, k, bm, bn, bk, False, 1, **opts)
+    bm, bn, bk = {256: (64, 64, 128), 1024: (128, 208, 64), 32: (32, 128, 128), 4096: (256, 256, 128)}[m]
+    cores = 28 if m == 4096 else (m // bm) * ((n + bn - 1) // bn)
+    _matmul[(cores,)](a, b, c, m, n, k, bm, bn, bk, cores, **opts)
     return c

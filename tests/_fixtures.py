@@ -51,11 +51,6 @@ def check_swa_case(
     implementation, target, _ = backend
     target = Target.parse(target)
     selected = implementation or _dispatch.resolve_implementation(op, target)
-    if selected == "tla":
-        if dtype != torch.bfloat16 or dim != 128 or output_f32:
-            pytest.skip("TLA SWA requires BF16 head_dim=128 without FP32 output caching")
-        if windows[0] is None or windows[1] != 4:
-            pytest.skip("TLA SWA requires an explicit local radius and four global keys")
     if selected == "native" and target.arch_key == "npu.a5":
         if dtype != torch.bfloat16 or dim not in (128, 256):
             pytest.skip("A5 native SWA requires BF16 head_dim in (128, 256)")

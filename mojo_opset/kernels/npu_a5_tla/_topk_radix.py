@@ -29,17 +29,6 @@ from ._topk_wide import _filter
 simd = tla.simd
 
 
-@tla.jit
-def _load_row(source, data, previous, indices, offset, WIDTH: tl.constexpr):
-    # A large first-pass tile is read once. Keep small merge buffers in L2.
-    streaming: tl.constexpr = previous is None and WIDTH * source.dtype.element_ty.primitive_bitwidth >= 16384 * 8
-    policy: tl.constexpr = tla.LoadL2CachePolicy.NOTALLOC_CLEAN if streaming else tla.LoadL2CachePolicy.NORMAL_FV
-    params: tl.constexpr = tla.LoadGM2UBParams(l2_cache_ctrl=policy)
-    tla.load_gm_to_ub(tla.view(source, (WIDTH,), offsets=(offset,)), tla.subview(data, (0,), (WIDTH,)), params)
-    if previous is not None:
-        tla.load_gm_to_ub(tla.view(previous, (WIDTH,), offsets=(offset,)), tla.subview(indices, (0,), (WIDTH,)))
-
-
 @tla.jit(do_not_specialize=["ROWS"])
 def _select(
     source,
@@ -111,14 +100,28 @@ def _select(
                 base_gm = row * N
                 if LAST_N:
                     base_gm -= row // GROUPS * (N - LAST_N)
-                    if row % GROUPS == GROUPS - 1:
-                        _load_row(source, data, previous, source_indices, base_gm, LAST_N)
-                    else:
-                        _load_row(source, data, previous, source_indices, base_gm, N)
                     row_n = tla.select(row % GROUPS == GROUPS - 1, LAST_N, N)
                 else:
-                    _load_row(source, data, previous, source_indices, base_gm, N)
                     row_n = N
+                # Use a static DMA size for both the full tile and its tail.
+                widths: tl.constexpr = (N, LAST_N)
+                streaming: tl.constexpr = previous is None and N * bits >= 16384 * 8
+                policy: tl.constexpr = (
+                    tla.LoadL2CachePolicy.NOTALLOC_CLEAN if streaming else tla.LoadL2CachePolicy.NORMAL_FV
+                )
+                params: tl.constexpr = tla.LoadGM2UBParams(l2_cache_ctrl=policy)
+                for part in tl.static_range(2 if LAST_N else 1):
+                    if row_n == widths[part]:
+                        tla.load_gm_to_ub(
+                            tla.view(source, (widths[part],), offsets=(base_gm,)),
+                            tla.subview(data, (0,), (widths[part],)),
+                            params,
+                        )
+                        if previous is not None:
+                            tla.load_gm_to_ub(
+                                tla.view(previous, (widths[part],), offsets=(base_gm,)),
+                                tla.subview(source_indices, (0,), (widths[part],)),
+                            )
 
                 with tla.scope.simd():
                     lanes = simd.vbitcast(simd.vci(0), "uint32")
@@ -447,68 +450,6 @@ def _select(
                     tla.store_ub_to_gm(indices, tla.view(out_indices, (K * index_words,), offsets=(row * IS,)))
 
 
-@tla.jit(do_not_specialize=["batch"])
-def _tiled(
-    source,
-    scratch_v,
-    scratch_i,
-    values,
-    indices,
-    counts,
-    batch,
-    N: tl.constexpr,
-    K: tl.constexpr,
-    TILE: tl.constexpr,
-    GROUPS: tl.constexpr,
-    FP: tl.constexpr,
-    ORDER: tl.constexpr,
-    VS: tl.constexpr,
-    IS: tl.constexpr,
-):
-    if counts is not None:
-        _filter(source, values, indices, counts, batch, N, K, 512, 20480, 16 if K <= 32 else 41, 4)
-        tla.sync.sync_all(False)
-    _select(
-        source,
-        scratch_v,
-        scratch_i,
-        batch * GROUPS,
-        TILE,
-        K,
-        N % TILE,
-        False,
-        None,
-        True,
-        False,
-        False,
-        GROUPS,
-        K,
-        K,
-        False,
-        counts,
-    )
-    tla.sync.sync_all(False)
-    _select(
-        scratch_v,
-        values,
-        indices,
-        batch,
-        GROUPS * K,
-        K,
-        0,
-        FP,
-        scratch_i,
-        False,
-        FP or ORDER,
-        False,
-        1,
-        VS,
-        IS,
-        ORDER,
-        counts,
-    )
-
-
 def _tile_width(batch, n, k, fp, index_order):
     """Bound the number of compiled widths as the request batch changes."""
     if fp:
@@ -532,35 +473,26 @@ def topk(x, k, index_order=False, ret=True):
     fp = x.dtype == torch.float32
     chunk = _tile_width(batch, n, k, fp, index_order)
     filtered = fp and n in (155136, 155648) and k <= 100 and batch >= 56 and not index_order
-    groups = triton.cdiv(n, chunk)
-    if groups > 1 and groups * k <= 8192:
-        vs = triton.cdiv(k, 8 if fp else 16) * (8 if fp else 16)
-        stride = triton.cdiv(k, 4 if fp else 8) * (4 if fp else 8)
-        v = x.new_empty_strided((batch, k), (vs, 1)) if ret else None
-        i = x.new_empty_strided((batch, k), (stride, 1), dtype=torch.int64 if fp else torch.int32)
-        scratch_v = x.new_empty((batch * groups, k))
-        scratch_i = x.new_empty((batch * groups, k), dtype=torch.int32)
-        counts = x.new_empty((batch + 56, 8), dtype=torch.int32) if filtered else None
-        storage = triton.reinterpret(i, tl.int32) if fp else i
-        _tiled[(min(batch * groups, 56),)](
+    counts = None
+    if filtered:
+        counts = x.new_empty((batch + 56, 8), dtype=torch.int32)
+        output = x.new_empty_strided((batch, k), (triton.cdiv(k, 8) * 8, 1))
+        indices = x.new_empty_strided((batch, k), (triton.cdiv(k, 4) * 4, 1), dtype=torch.int64)
+        _filter[(56,)](
             x,
-            scratch_v,
-            scratch_i,
-            v,
-            storage,
+            output,
+            triton.reinterpret(indices, tl.int32),
             counts,
             batch,
             n,
             k,
-            chunk,
-            groups,
-            fp,
-            index_order,
-            vs,
-            stride * (2 if fp else 1),
+            512,
+            20480,
+            16 if k <= 32 else 41,
+            4,
             multibuffer=False,
         )
-        return v, i
+
     prev = None
     while True:
         width = min(chunk, n)
@@ -574,8 +506,11 @@ def topk(x, k, index_order=False, ret=True):
         rows = batch * groups
         vs = triton.cdiv(k, 8 if fp else 16) * (8 if fp else 16) if last else k
         stride = triton.cdiv(k, 4 if wide else 8) * (4 if wide else 8) if last else k
-        v = x.new_empty_strided((rows, k), (vs, 1)) if ret or not last else None
-        i = x.new_empty_strided((rows, k), (stride, 1), dtype=torch.int64 if wide else torch.int32)
+        if filtered and last:
+            v, i = output, indices
+        else:
+            v = x.new_empty_strided((rows, k), (vs, 1)) if ret or not last else None
+            i = x.new_empty_strided((rows, k), (stride, 1), dtype=torch.int64 if wide else torch.int32)
         storage = triton.reinterpret(i, tl.int32) if wide else i
         if prev is None and not fp and last:
             storage = triton.reinterpret(i, tl.uint32)
@@ -596,7 +531,7 @@ def topk(x, k, index_order=False, ret=True):
             VS=vs,
             IS=stride * (2 if wide else 1),
             INDEX_ORDER=index_order and last,
-            counts=None,
+            counts=counts,
         )
         if last:
             return v, i

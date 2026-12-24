@@ -12,26 +12,7 @@ import triton.language.extra.tla as tla
 simd = tla.simd
 
 
-@tla.jit
-def _scan(data, base, buf, offsets, where, keep, T: tl.constexpr, UNROLL: tl.constexpr):
-    with tla.scope.simd():
-        cut = simd.vlds(buf[0])
-        used = simd.vlds(offsets[0])
-        lanes = simd.vbitcast(simd.vci(0), "uint32")
-        for j in range(0, T, 64 * UNROLL):
-            for u in tl.static_range(UNROLL):
-                off = j + u * 64
-                v = simd.vlds(data[off])
-                high = simd.vcmp(v, cut, op=simd.CMP.GT)
-                index = simd.vadds(lanes, tl.cast(base + off, tl.uint32))
-                valid = simd.vcmps(used, 1536, mask=high, op=simd.CMP.LT)
-                simd.vscatter(index, where, used, valid)
-                simd.vscatter(simd.vbitcast(v, "uint32"), keep, used, valid)
-                used = simd.vsel(high, simd.vadds(used, 64), used)
-        simd.vsts(offsets[0], used)
-
-
-@tla.jit
+@tla.jit(do_not_specialize=["ROWS"])
 def _filter(
     X,
     V,
@@ -96,31 +77,45 @@ def _filter(
                 for j in range(0, CAP, 64):
                     simd.vsts(packed[j], simd.vbitcast(neg, "uint32"))
                     simd.vsts(pos[j], simd.vdup(0, tl.uint32))
-            # Prefetch the next page while scanning the previous one.
-            if K > 32:
-                _scan(data0, 0, buf, offsets, where, keep, T, UNROLL)
-                tla.load_gm_to_ub(tla.view(X + row * N + 2 * T, (T,)), data0, stream)
-                _scan(data1, T, buf, offsets, where, keep, T, UNROLL)
-            for page in range(2 if K > 32 else 0, 6, 2):
-                tla.load_gm_to_ub(tla.view(X + row * N + (page + 1) * T, (T,)), data1, stream)
-                _scan(data0, page * T, buf, offsets, where, keep, T, UNROLL)
-                tla.load_gm_to_ub(tla.view(X + row * N + (page + 2) * T, (T,)), data0, stream)
-                _scan(data1, (page + 1) * T, buf, offsets, where, keep, T, UNROLL)
-            tla.load_gm_to_ub(tla.view(X + row * N + 7 * T, (N % T,)), tla.subview(data1, (0,), (N % T,)), stream)
-            _scan(data0, 6 * T, buf, offsets, where, keep, T, UNROLL)
-            _scan(data1, 7 * T, buf, offsets, where, keep, N % T, UNROLL)
+            # Double-buffer eight pages. For K > 32 both sampling pages
+            # have already been loaded to compute the threshold.
+            for page in tl.static_range(8):
+                if page == 6:
+                    tla.load_gm_to_ub(
+                        tla.view(X + row * N + 7 * T, (N % T,)), tla.subview(data1, (0,), (N % T,)), stream
+                    )
+                elif page < 6 and (page > 0 or K <= 32):
+                    other = data1 if page % 2 == 0 else data0
+                    tla.load_gm_to_ub(tla.view(X + row * N + (page + 1) * T, (T,)), other, stream)
+                data = data0 if page % 2 == 0 else data1
+                with tla.scope.simd():
+                    cut = simd.vlds(buf[0])
+                    used = simd.vlds(offsets[0])
+                    lanes = simd.vbitcast(simd.vci(0), "uint32")
+                    for j in range(0, T if page < 7 else N % T, 64 * UNROLL):
+                        for u in tl.static_range(UNROLL):
+                            off = j + u * 64
+                            v = simd.vlds(data[off])
+                            high = simd.vcmp(v, cut, op=simd.CMP.GT)
+                            index = simd.vadds(lanes, tl.cast(page * T + off, tl.uint32))
+                            valid = simd.vcmps(used, 1536, mask=high, op=simd.CMP.LT)
+                            simd.vscatter(index, where, used, valid)
+                            simd.vscatter(simd.vbitcast(v, "uint32"), keep, used, valid)
+                            used = simd.vsel(high, simd.vadds(used, 64), used)
+                    simd.vsts(offsets[0], used)
+
             with tla.scope.simd():
                 lanes = simd.vbitcast(simd.vci(0), "uint32")
                 heights = simd.vlds(offsets[0])
                 used = simd.vdup(0, tl.uint32)
                 ones = simd.vdup(1, tl.uint32)
-                for base in range(0, 1536, 64):
-                    high = simd.vcmp(heights, simd.vadds(lanes, tl.cast(base, tl.uint32)), op=simd.CMP.GT)
+                for bucket in range(0, 1536, 64):
+                    high = simd.vcmp(heights, simd.vadds(lanes, tl.cast(bucket, tl.uint32)), op=simd.CMP.GT)
                     num = simd.vdupv(simd.vreduce(ones, "add", mask=high))
                     dest = simd.vadd(lanes, used)
                     valid = simd.vcmps(dest, CAP, mask=simd.vcmp(lanes, num, op=simd.CMP.LT), op=simd.CMP.LT)
-                    simd.vscatter(simd.vsqz(simd.vlds(keep[base]), high), packed, dest, valid)
-                    simd.vscatter(simd.vsqz(simd.vlds(where[base]), high), pos, dest, valid)
+                    simd.vscatter(simd.vsqz(simd.vlds(keep[bucket]), high), packed, dest, valid)
+                    simd.vscatter(simd.vsqz(simd.vlds(where[bucket]), high), pos, dest, valid)
                     used = simd.vadd(used, num)
                 # The next free slot for a full lane is 1536 + lane.
                 # One extra hit puts its offset at or above 1600.
