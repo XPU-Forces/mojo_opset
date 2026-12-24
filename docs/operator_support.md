@@ -53,6 +53,7 @@ supported shapes, dtypes and options.
 | `qk_norm_rope_infer` | triton, torch_npu | triton, torch_npu |
 | `quant_batch_gemm_reduce_sum` | — | — |
 | `quant_gemm` | triton, torch_npu | triton, torch_npu |
+| `recurrent_gated_delta_rule_decode` | triton | triton |
 | `reject_sampling` | triton | triton |
 | `residual_add_layer_norm_infer` | triton | triton |
 | `residual_add_layer_norm_quant` | torch_npu | torch_npu |

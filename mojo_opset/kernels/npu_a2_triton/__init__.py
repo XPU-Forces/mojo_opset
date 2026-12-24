@@ -65,6 +65,7 @@ OPS = {
     "rms_norm": "rmsnorm",
     "swa": "swa",
     "rope": "rope",
+    "recurrent_gated_delta_rule_decode": "recurrent_gated_delta_rule_decode",
     "fill_short_context_topk": "fill_short_context_topk",
 }
 
