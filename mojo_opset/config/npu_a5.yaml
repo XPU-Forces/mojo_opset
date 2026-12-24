@@ -62,6 +62,7 @@ npu.a5:
   rope_quant_insert: triton
   rotate_activation: torch
   sdpa_infer: triton
+  shared_expert_gate: triton
   silu: triton
   situ_and_mul: triton
   static_quant: triton
