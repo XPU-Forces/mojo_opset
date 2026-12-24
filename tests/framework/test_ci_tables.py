@@ -16,7 +16,7 @@ HARDWARE = ("910b", "950")
 IMPLEMENTATIONS = ("triton", "torch_npu", "native", "unic")
 DISTRIBUTED_IMPLEMENTATIONS = ("dist", "hccl")
 DISTRIBUTED_SUITES = ("distributed_accuracy", "distributed_performance")
-VALID_JOBS = {
+VALID_JOBS = {"950/tla"} | {
     f"{hw}/{job}" for hw in HARDWARE for job in (*IMPLEMENTATIONS, "performance", *DISTRIBUTED_SUITES)
 }
 TEST_PREFIXES = {

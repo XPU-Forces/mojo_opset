@@ -13,6 +13,7 @@ from mojo_opset.utils.target import detect_target
 _PROVIDERS = {
     ("npu.a2", "triton"): "mojo_opset.kernels.npu_a2_triton",
     ("npu.a5", "triton"): "mojo_opset.kernels.npu_a5_triton",
+    ("npu.a5", "tla"): "mojo_opset.kernels.npu_a5_tla",
     ("npu.a2", "torch_npu"): "mojo_opset.kernels.npu_torch_npu",
     ("npu.a5", "torch_npu"): "mojo_opset.kernels.npu_torch_npu",
     ("npu.a2", "native"): "mojo_opset.kernels.npu_a2_native",
