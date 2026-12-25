@@ -23,6 +23,9 @@ def _dkdv_cache_options():
 _DKDV_CACHE_OPTIONS = _dkdv_cache_options()
 
 TILE_BLOCK_SIZE = 128
+# Largest number of KV tiles a forward task may walk over for the Q-block-outermost
+# task order to be used; see flex_attention_kernel and _max_kv_blocks_per_task.
+MAX_KV_BLOCKS_FOR_TASK_REORDER = 4
 
 
 def _get_num_aicore():
@@ -90,11 +93,17 @@ def flex_attention_kernel(
     GQA_SHARED_HEADS,
     HAS_FULL_BLOCKS: tl.constexpr = True,
     USE_PACKED_PARTIAL_MASK: tl.constexpr = False,
+    REORDER_TASKS: tl.constexpr = False,
 ):
     pid = tl.program_id(0).to(tl.int32)
     num_core = tl.num_programs(0).to(tl.int32)
 
-    for task_id in range(pid, NUM_TASKS, num_core):
+    num_zh = NUM_TASKS // NUM_Q_BLOCKS  # Z * Q_HEAD
+    for task_slot in range(pid, NUM_TASKS, num_core):
+        if REORDER_TASKS:
+            task_id = (task_slot % num_zh) * NUM_Q_BLOCKS + task_slot // num_zh
+        else:
+            task_id = task_slot
         q_start = task_id % NUM_Q_BLOCKS
         off_z = (task_id // NUM_Q_BLOCKS) // Q_HEAD
         off_hq = (task_id // NUM_Q_BLOCKS) % Q_HEAD
@@ -1554,6 +1563,28 @@ def _get_mask_block_sizes(block_mask):
 
     return sparse_q_block_size, sparse_kv_block_size
 
+
+def _max_kv_blocks_per_task(block_mask, bm, sparse_kv_block_size, block_n):
+    """Largest number of KV tiles a single forward task walks over.
+
+    This is a property of the block mask, and masks are built once and reused
+    across calls, so the reduction is cached on the mask and runs once per mask
+    rather than once per launch.
+    """
+    cached = getattr(block_mask, "_max_kv_blocks_per_task", None)
+    if cached is None:
+        total = bm["kv_num_blks"].to(torch.int64)
+        if bm["has_full_blocks"]:
+            total = total + bm["full_kv_num_blks"].to(torch.int64)
+        kv_multiple = max(sparse_kv_block_size // block_n, 1)
+        cached = int(total.max().item()) * kv_multiple
+        try:
+            block_mask._max_kv_blocks_per_task = cached
+        except AttributeError:
+            pass
+    return cached
+
+
 def flex_attention_fwd_impl(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -1585,10 +1616,17 @@ def flex_attention_fwd_impl(
 
     bm = _prepare_block_mask_attrs(block_mask, q, num_sparse_q_blocks, SPARSE_Q_BLOCK_SIZE, SPARSE_KV_BLOCK_SIZE)
 
+    # Only a mask whose tasks stay within a few KV tiles benefits from the
+    # Q-block-outermost task order; see flex_attention_kernel for why.
+    reorder_tasks = (
+        _max_kv_blocks_per_task(block_mask, bm, SPARSE_KV_BLOCK_SIZE, BLOCK_N)
+        <= MAX_KV_BLOCKS_FOR_TASK_REORDER
+    )
+
     num_tasks = num_q_blocks * Z * Hq
     grid, num_tasks = _persistent_launch_config(num_tasks)
 
-    _flex_attention_forward_leaf([q, k, v, bm['kv_num_blks'], bm['kv_idx'], bm['full_kv_num_blks'], bm['full_kv_idx'], bm['dense_mask'], bm['packed_partial_mask'], bm['partial_mask_offsets']], [output, lse], [bm['dense_mask'].stride(2), bm['dense_mask'].stride(3), bm['packed_partial_mask'].stride(0), bm['packed_partial_mask'].stride(1), bm['packed_partial_mask'].stride(2), bm['partial_mask_offsets'].stride(2), q.stride(0), q.stride(1), q.stride(2), q.stride(3), k.stride(0), k.stride(1), k.stride(2), k.stride(3), v.stride(0), v.stride(1), v.stride(2), v.stride(3), output.stride(0), output.stride(1), output.stride(2), output.stride(3), lse.stride(0), lse.stride(1), lse.stride(2), bm['kv_idx'].stride(2), D, Dv, BLOCK_M, BLOCK_N, num_tasks, num_q_blocks, Hq, SPARSE_Q_BLOCK_SIZE, SPARSE_KV_BLOCK_SIZE, M, N, GQA_SHARED_HEADS], [sm_scale], [bm['use_packed_partial_mask'], bm['has_full_blocks']], list(grid))
+    _flex_attention_forward_leaf([q, k, v, bm['kv_num_blks'], bm['kv_idx'], bm['full_kv_num_blks'], bm['full_kv_idx'], bm['dense_mask'], bm['packed_partial_mask'], bm['partial_mask_offsets']], [output, lse], [bm['dense_mask'].stride(2), bm['dense_mask'].stride(3), bm['packed_partial_mask'].stride(0), bm['packed_partial_mask'].stride(1), bm['packed_partial_mask'].stride(2), bm['partial_mask_offsets'].stride(2), q.stride(0), q.stride(1), q.stride(2), q.stride(3), k.stride(0), k.stride(1), k.stride(2), k.stride(3), v.stride(0), v.stride(1), v.stride(2), v.stride(3), output.stride(0), output.stride(1), output.stride(2), output.stride(3), lse.stride(0), lse.stride(1), lse.stride(2), bm['kv_idx'].stride(2), D, Dv, BLOCK_M, BLOCK_N, num_tasks, num_q_blocks, Hq, SPARSE_Q_BLOCK_SIZE, SPARSE_KV_BLOCK_SIZE, M, N, GQA_SHARED_HEADS], [sm_scale], [bm['use_packed_partial_mask'], bm['has_full_blocks'], reorder_tasks], list(grid))
 
     return output, lse
 
@@ -2823,6 +2861,7 @@ def _flex_attention_forward_leaf(inputs: list[torch.Tensor], outputs: list[torch
         GQA_SHARED_HEADS=integers[37],
         HAS_FULL_BLOCKS=flags[1],
         USE_PACKED_PARTIAL_MASK=flags[0],
+        REORDER_TASKS=flags[2],
         limit_auto_multi_buffer_buffer='no-limit',
         hfusion_enable_multiple_consumer_fusion=True,
         intra_cache_num=3,
