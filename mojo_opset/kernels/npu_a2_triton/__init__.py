@@ -3,6 +3,9 @@
 from mojo_opset.utils._exports import extend_bindings as _extend_bindings
 
 OPS = {
+    "chunk_kda": "chunk_kda",
+    "chunk_kda_infer": "chunk_kda",
+    "fused_recurrent_kda_infer": "fused_recurrent_kda",
     "vision_pos_embed_interp": "vision_pos_embed_interp",
     "vision_pos_embed_interp_batch": "vision_pos_embed_interp",
     "swa_infer": "swa",
