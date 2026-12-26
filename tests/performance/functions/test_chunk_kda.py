@@ -3,8 +3,8 @@
 import pytest
 
 from mojo_opset import functions
-from tests._chunk_kda import PERF_CASES
-from tests._chunk_kda import make_inputs
+from tests.functions.test_chunk_kda import PERF_CASES
+from tests.functions.test_chunk_kda import make_inputs
 from tests.performance._workload import training
 
 

@@ -38,9 +38,9 @@ operators:
     rules:
       - paths:
           - mojo_opset/functions/chunk_kda.py
-          - mojo_opset/kernels/chunk_kda.py
+          - mojo_opset/kernels/_chunk_kda_impl.py
           - mojo_opset/kernels/torch/chunk_kda.py
-          - tests/_chunk_kda.py
+          - tests/functions/test_chunk_kda.py
         jobs:
           910b/performance:
             - tests/performance/functions/test_chunk_kda.py
@@ -65,13 +65,6 @@ operators:
           950/triton:
             - tests/functions/test_chunk_kda.py
       - paths:
-          - tests/functions/test_chunk_kda.py
-        jobs:
-          910b/triton:
-            - tests/functions/test_chunk_kda.py
-          950/triton:
-            - tests/functions/test_chunk_kda.py
-      - paths:
           - tests/performance/functions/test_chunk_kda.py
         jobs:
           910b/performance:
@@ -83,9 +76,9 @@ operators:
     rules:
       - paths:
           - mojo_opset/functions/fused_recurrent_kda.py
-          - mojo_opset/kernels/fused_recurrent_kda.py
+          - mojo_opset/kernels/_fused_recurrent_kda_impl.py
           - mojo_opset/kernels/torch/fused_recurrent_kda.py
-          - tests/_fused_recurrent_kda.py
+          - tests/functions/test_fused_recurrent_kda.py
         jobs:
           910b/performance:
             - tests/performance/functions/test_fused_recurrent_kda.py
@@ -107,13 +100,6 @@ operators:
         jobs:
           950/performance:
             - tests/performance/functions/test_fused_recurrent_kda.py
-          950/triton:
-            - tests/functions/test_fused_recurrent_kda.py
-      - paths:
-          - tests/functions/test_fused_recurrent_kda.py
-        jobs:
-          910b/triton:
-            - tests/functions/test_fused_recurrent_kda.py
           950/triton:
             - tests/functions/test_fused_recurrent_kda.py
       - paths:

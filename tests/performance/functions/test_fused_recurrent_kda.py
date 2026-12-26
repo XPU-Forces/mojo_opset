@@ -3,8 +3,8 @@
 import pytest
 
 from mojo_opset import functions
-from tests._fused_recurrent_kda import CASES
-from tests._fused_recurrent_kda import make_inputs
+from tests.functions.test_fused_recurrent_kda import CASES
+from tests.functions.test_fused_recurrent_kda import make_inputs
 
 
 @pytest.mark.api("functions.fused_recurrent_kda_infer")
