@@ -34,6 +34,81 @@ common:
       910b/*: full
       950/*: full
 operators:
+  chunk_kda: &chunk_kda_suite
+    rules:
+      - paths:
+          - mojo_opset/functions/chunk_kda.py
+          - mojo_opset/kernels/_chunk_kda_impl.py
+          - mojo_opset/kernels/torch/chunk_kda.py
+          - tests/functions/test_chunk_kda.py
+        jobs:
+          910b/performance:
+            - tests/performance/functions/test_chunk_kda.py
+          910b/triton:
+            - tests/functions/test_chunk_kda.py
+          950/performance:
+            - tests/performance/functions/test_chunk_kda.py
+          950/triton:
+            - tests/functions/test_chunk_kda.py
+      - paths:
+          - mojo_opset/kernels/npu_a2_triton/chunk_kda.py
+        jobs:
+          910b/performance:
+            - tests/performance/functions/test_chunk_kda.py
+          910b/triton:
+            - tests/functions/test_chunk_kda.py
+      - paths:
+          - mojo_opset/kernels/npu_a5_triton/chunk_kda.py
+        jobs:
+          950/performance:
+            - tests/performance/functions/test_chunk_kda.py
+          950/triton:
+            - tests/functions/test_chunk_kda.py
+      - paths:
+          - tests/performance/functions/test_chunk_kda.py
+        jobs:
+          910b/performance:
+            - tests/performance/functions/test_chunk_kda.py
+          950/performance:
+            - tests/performance/functions/test_chunk_kda.py
+  chunk_kda_infer: *chunk_kda_suite
+  fused_recurrent_kda_infer:
+    rules:
+      - paths:
+          - mojo_opset/functions/fused_recurrent_kda.py
+          - mojo_opset/kernels/_fused_recurrent_kda_impl.py
+          - mojo_opset/kernels/torch/fused_recurrent_kda.py
+          - tests/functions/test_fused_recurrent_kda.py
+        jobs:
+          910b/performance:
+            - tests/performance/functions/test_fused_recurrent_kda.py
+          910b/triton:
+            - tests/functions/test_fused_recurrent_kda.py
+          950/performance:
+            - tests/performance/functions/test_fused_recurrent_kda.py
+          950/triton:
+            - tests/functions/test_fused_recurrent_kda.py
+      - paths:
+          - mojo_opset/kernels/npu_a2_triton/fused_recurrent_kda.py
+        jobs:
+          910b/performance:
+            - tests/performance/functions/test_fused_recurrent_kda.py
+          910b/triton:
+            - tests/functions/test_fused_recurrent_kda.py
+      - paths:
+          - mojo_opset/kernels/npu_a5_triton/fused_recurrent_kda.py
+        jobs:
+          950/performance:
+            - tests/performance/functions/test_fused_recurrent_kda.py
+          950/triton:
+            - tests/functions/test_fused_recurrent_kda.py
+      - paths:
+          - tests/performance/functions/test_fused_recurrent_kda.py
+        jobs:
+          910b/performance:
+            - tests/performance/functions/test_fused_recurrent_kda.py
+          950/performance:
+            - tests/performance/functions/test_fused_recurrent_kda.py
   apply_penalties_temperature:
     rules:
       - paths:

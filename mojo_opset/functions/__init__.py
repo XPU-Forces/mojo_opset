@@ -8,6 +8,8 @@ from .attention import native_swa_infer
 from .attention import swa
 from .attention import swa_infer
 from .attention import varlen_fa_infer
+from .chunk_kda import chunk_kda
+from .chunk_kda import chunk_kda_infer
 from .combine_topk_swa_indices import combine_topk_swa_indices
 from .convolution import causal_conv1d
 from .convolution import causal_conv1d_update_state_infer
@@ -22,6 +24,7 @@ from .fused_quantization import moe_dynamic_quant
 from .fused_quantization import residual_add_layer_norm_quant
 from .fused_quantization import residual_add_rms_norm_quant
 from .fused_quantization import rms_norm_quant
+from .fused_recurrent_kda import fused_recurrent_kda_infer
 from .gelu import gelu
 from .gemm import gemm
 from .gemm import group_gemm
@@ -34,9 +37,9 @@ from .hc_collapse import hc_collapse
 from .indexed_gate import indexed_gate_infer
 from .indexer import indexer
 from .indexer import lightning_indexer
-from .layernorm_gated import layer_norm_gated
 from .indexer_k_norm_rope_store import indexer_k_norm_rope_store
 from .kv_cache import store_paged_kv_cache
+from .layernorm_gated import layer_norm_gated
 from .mhc_post import mhc_post
 from .moe_finalize_routing import moe_finalize_routing
 from .multimodal_rope_infer import multimodal_rope_infer
@@ -93,6 +96,8 @@ __all__ = [
     "apply_penalties_temperature",
     "causal_conv1d",
     "causal_conv1d_update_state_infer",
+    "chunk_kda",
+    "chunk_kda_infer",
     "combine_topk_swa_indices",
     "dequant",
     "dequant_swiglu_quant",
@@ -106,6 +111,7 @@ __all__ = [
     "flex_attention_v2",
     "flex_attention_v2_bwd",
     "flex_attention_v2_fwd",
+    "fused_recurrent_kda_infer",
     "gelu",
     "group_gemm",
     "group_gemm_wgrad",

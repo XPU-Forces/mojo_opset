@@ -9,6 +9,8 @@ supported shapes, dtypes and options.
 | `apply_penalties_temperature` | triton | triton |
 | `causal_conv1d` | triton | triton |
 | `causal_conv1d_update_state_infer` | triton | triton |
+| `chunk_kda` | triton | triton |
+| `chunk_kda_infer` | triton | triton |
 | `combine_topk_swa_indices` | triton | triton |
 | `dequant` | triton | triton |
 | `dequant_swiglu_quant` | torch_npu | torch_npu |
@@ -22,6 +24,7 @@ supported shapes, dtypes and options.
 | `flex_attention_v2` | triton | triton |
 | `flex_attention_v2_fwd` | triton | triton |
 | `flex_attention_v2_bwd` | triton | triton |
+| `fused_recurrent_kda_infer` | triton | triton |
 | `gelu` | triton, torch_npu | triton, torch_npu |
 | `gemm`, `mxfp8_dequant_gemm`, `mxfp4_gemm` | — | native |
 | `group_gemm` | triton, torch_npu, native | triton, torch_npu |
@@ -85,3 +88,7 @@ supported shapes, dtypes and options.
 | `vision_pos_embed_interp_batch` | triton | triton |
 | `vision_rope_2d_infer` | triton, torch_npu | triton, torch_npu |
 | `vision_rope_cos_sin_2d` | triton | triton |
+
+KDA supports eager prefill and single-token paged decode. Training with
+`chunk_kda` is experimental. Gradients can exceed Tier 1 limits on A2 and A5,
+and backward autotuning can stall on A5.

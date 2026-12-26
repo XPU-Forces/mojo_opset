@@ -1,4 +1,7 @@
 npu.a5:
+  chunk_kda: triton
+  chunk_kda_infer: triton
+  fused_recurrent_kda_infer: triton
   gemm: native
   mxfp8_dequant_gemm: native
   mxfp4_gemm: native
