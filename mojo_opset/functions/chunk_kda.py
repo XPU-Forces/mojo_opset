@@ -27,7 +27,6 @@ def _run(
     state_v_first=False,
     cu_seqlens=None,
     cu_seqlens_cpu=None,
-    cp_context=None,
     *,
     A_log=None,
     dt_bias=None,
@@ -37,7 +36,7 @@ def _run(
 ):
     if op_id == "chunk_kda_infer":
         _require_inference(op_id, q, k, v, g, beta, initial_state, A_log, dt_bias)
-    if cp_context is not None or return_intermediate_states or chunk_size != 64:
+    if return_intermediate_states or chunk_size != 64:
         raise ValueError("Mojo KDA supports single-device, 64-token chunks and public outputs only.")
     if transpose_state_layout is not None:
         if state_v_first:

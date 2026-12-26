@@ -10,13 +10,12 @@ def chunk_kda_fwd(q, k, v, g, beta, **kwargs):
     if q.dtype not in (torch.float16, torch.bfloat16):
         raise TypeError("Ascend chunk_kda supports fp16 or bf16 q, k and v.")
 
-    from .._kda._arch import is_arch35
-
     with torch.npu.device(q.device):
+        from ..chunk_kda import chunk_kda
+        from ..chunk_kda import is_arch35
+
         if is_arch35():
             raise RuntimeError("chunk_kda A2 provider does not match the active Ascend architecture.")
-        from .._kda.chunk_kda import chunk_kda
-
         return chunk_kda(q, k, v, g, beta, **kwargs)
 
 
@@ -29,7 +28,7 @@ def __getattr__(name):
     # Expose the exact backward callback used by the upstream .apply() without
     # initializing the Ascend driver when the provider module is imported.
     if name == "chunk_kda_bwd":
-        from .._kda.chunk_kda import ChunkKDAFunction
+        from ..chunk_kda import ChunkKDAFunction
 
         return ChunkKDAFunction.backward
     raise AttributeError(name)

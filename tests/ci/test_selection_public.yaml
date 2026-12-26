@@ -38,26 +38,7 @@ operators:
     rules:
       - paths:
           - mojo_opset/functions/chunk_kda.py
-          - mojo_opset/kernels/_kda/__init__.py
-          - mojo_opset/kernels/_kda/_arch.py
-          - mojo_opset/kernels/_kda/beta_sigmoid_kda.py
-          - mojo_opset/kernels/_kda/cache.py
-          - mojo_opset/kernels/_kda/chunk_bwd.py
-          - mojo_opset/kernels/_kda/chunk_delta_h_kda.py
-          - mojo_opset/kernels/_kda/chunk_fwd.py
-          - mojo_opset/kernels/_kda/chunk_intra.py
-          - mojo_opset/kernels/_kda/chunk_intra_token_parallel.py
-          - mojo_opset/kernels/_kda/chunk_kda.py
-          - mojo_opset/kernels/_kda/cp/**
-          - mojo_opset/kernels/_kda/cumsum_kda.py
-          - mojo_opset/kernels/_kda/fla_utils.py
-          - mojo_opset/kernels/_kda/gate.py
-          - mojo_opset/kernels/_kda/gla_chunk_kda.py
-          - mojo_opset/kernels/_kda/l2norm_kda.py
-          - mojo_opset/kernels/_kda/op.py
-          - mojo_opset/kernels/_kda/softplus.py
-          - mojo_opset/kernels/_kda/utils.py
-          - mojo_opset/kernels/_kda/wy_fast.py
+          - mojo_opset/kernels/chunk_kda.py
           - mojo_opset/kernels/torch/chunk_kda.py
           - tests/_chunk_kda.py
         jobs:
@@ -102,7 +83,7 @@ operators:
     rules:
       - paths:
           - mojo_opset/functions/fused_recurrent_kda.py
-          - mojo_opset/kernels/_kda/fused_recurrent_kda.py
+          - mojo_opset/kernels/fused_recurrent_kda.py
           - mojo_opset/kernels/torch/fused_recurrent_kda.py
           - tests/_fused_recurrent_kda.py
         jobs:
