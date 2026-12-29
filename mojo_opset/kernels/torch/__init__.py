@@ -17,6 +17,7 @@ OPS = {
     "rotate_activation": "rotate_activation",
     "flex_attention": "flex_attention",
     "flex_attention_v2": "flex_attention_v2",
+    "fused_moe_gate": "fused_moe_gate",
     "rope_cos_sin": "rope_cos_sin",
     "vision_rope_cos_sin_2d": "rope_cos_sin",
     "multimodal_rope_infer": "multimodal_rope_infer",
