@@ -133,6 +133,7 @@ __all__ = [
     "rope_infer",
     "rotate_activation",
     "sdpa_infer",
+    "shared_expert_gate",
     "silu",
     "situ_and_mul",
     "static_quant",
