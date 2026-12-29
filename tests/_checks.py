@@ -977,82 +977,58 @@ def check_queued_storage_resize(function, inputs, *, backward=False, nondefault_
 
 
 def check_stream_storage_retirement(function, inputs, *, backward=False, handoff="same"):
-    """Scenario 4: verify removing recordStream leaves zero pending-free bytes and reuses freed storage immediately."""
+    """Check storage retirement before synchronization and results after reallocation."""
     import time
 
     device = next(t.device for t in inputs if isinstance(t, torch.Tensor))
-    grad_flags = tuple(isinstance(t, torch.Tensor) and t.requires_grad for t in inputs)
-    seeds = tuple(_clone_preserving_layout(t, "cpu", False) for t in inputs)
-
-    warm_inputs = tuple(_clone_preserving_layout(s, device, req) for s, req in zip(seeds, grad_flags))
-    _, warm_outs = _invoke_with_optional_backward(function, warm_inputs, backward=backward)
-    torch.npu.synchronize()
-    expected = tuple(t.detach().cpu().clone() for t in warm_outs)
-    saved_outputs = tuple(torch.empty_like(t, device=device) for t in warm_outs)
-    del warm_inputs, warm_outs
-
-    left = torch.ones((2048, 2048), device=device, dtype=torch.bfloat16)
-    right = torch.ones_like(left)
-    tail_out = torch.empty_like(left)
-    torch.mm(left, right, out=tail_out)
-    torch.npu.synchronize()
-    torch.npu.empty_cache()
-
     consumer = torch.npu.current_stream(device)
     producer = consumer if handoff == "same" else torch.npu.Stream(device=device)
-    producer.wait_stream(consumer)
-    base_stats = torch.npu.memory_stats(device)
-    base_allocated = base_stats["allocated_bytes.all.current"]
-    base_pending = base_stats["active_bytes.all.current"] - base_allocated
+    matrix = torch.ones((2048, 2048), device=device, dtype=torch.bfloat16)
+    scratch = torch.empty_like(matrix)
 
-    with torch.npu.stream(producer):
-        live_inputs = tuple(_clone_preserving_layout(s, device, req) for s, req in zip(seeds, grad_flags))
-        tensor_inputs = [t for t in live_inputs if isinstance(t, torch.Tensor) and t.numel() > 0]
-        input_specs = [(t.untyped_storage().nbytes(), t.dtype) for t in tensor_inputs]
-        old_ptrs = {t.untyped_storage().data_ptr() for t in tensor_inputs}
+    def usage():
+        stats = torch.npu.memory_stats(device)
+        allocated = stats["allocated_bytes.all.current"]
+        return allocated, stats["active_bytes.all.current"] - allocated
 
-    consumer.wait_stream(producer)
-    with torch.npu.stream(consumer):
-        all_tensors, result_tensors = _invoke_with_optional_backward(function, live_inputs, backward=backward)
-        output_specs = [(t.untyped_storage().nbytes(), t.dtype) for t in all_tensors if t.numel() > 0]
-        old_ptrs.update(t.untyped_storage().data_ptr() for t in all_tensors if t.numel() > 0)
-        for dst, src in zip(saved_outputs, result_tensors):
+    def run(*, tail_mm, saved=None):
+        # Keep temporary tensors local so they are released together on return.
+        producer.wait_stream(consumer)
+        with torch.npu.stream(producer):
+            live = tuple(_clone_preserving_layout(t, device, getattr(t, "requires_grad", False)) for t in inputs)
+        consumer.wait_stream(producer)
+        _, results = _invoke_with_optional_backward(function, live, backward=backward)
+        if saved is None:
+            saved = tuple(torch.empty_like(t) for t in results)
+        for dst, src in zip(saved, results, strict=True):
             dst.copy_(src.detach())
-        for _ in range(32):
-            torch.mm(left, right, out=tail_out)
+        # Keep the consumer busy so an unnecessary recordStream is observable.
+        for _ in range(tail_mm):
+            torch.mm(matrix, matrix, out=scratch)
+        producer.wait_stream(consumer)
+        return saved
 
-    producer.wait_stream(consumer)
-    del live_inputs, tensor_inputs, all_tensors, result_tensors
+    saved = run(tail_mm=1)
+    torch.npu.synchronize(device)
+    expected = tuple(t.cpu().clone() for t in saved)
+    torch.npu.empty_cache()  # Retire warmup events before measuring pending frees.
+    base_allocated, base_pending = usage()
 
-    # Wait briefly for the background OpCommand queue thread to run payload->reset()
-    # while the NPU hardware is still executing the 32 trailing 2048x2048 GEMMs.
-    deadline = time.perf_counter() + 0.05
-    while torch.npu.memory_stats(device)["allocated_bytes.all.current"] > base_allocated:
-        if time.perf_counter() >= deadline:
-            break
+    run(tail_mm=32, saved=saved)
+    deadline = time.monotonic() + 0.05
+    allocated, pending = usage()
+    while allocated > base_allocated and time.monotonic() < deadline:
         time.sleep(0.0002)
+        allocated, pending = usage()
 
-    specs = input_specs + output_specs
+    detail = f"{handoff=}, allocated delta={allocated - base_allocated}, pending-free delta={pending - base_pending}"
+    assert allocated <= base_allocated, detail
+    assert pending <= base_pending, detail
+
+    # Apply reuse pressure only after sampling the allocator.
     with torch.npu.stream(producer):
-        input_replacements = [
-            torch.zeros(nbytes // dtype.itemsize, device=device, dtype=dtype) for nbytes, dtype in input_specs
-        ]
-    with torch.npu.stream(consumer):
-        # Allocate a small batch matching input/output block sizes so that even if the operator
-        # freed internal workspace blocks of the same size bin, LIFO freelist pops reach old_ptrs.
-        output_replacements = [
-            torch.zeros(nbytes // dtype.itemsize, device=device, dtype=dtype)
-            for _ in range(4)
-            for nbytes, dtype in specs
-        ]
-    stats = torch.npu.memory_stats(device)
-    pending_bytes = stats["active_bytes.all.current"] - stats["allocated_bytes.all.current"]
-    assert pending_bytes <= base_pending, f"unexpected pending-free bytes ({pending_bytes - base_pending}) for handoff={handoff}"
-    new_ptrs = {
-        t.untyped_storage().data_ptr() for t in (*input_replacements, *output_replacements) if t.numel() > 0
-    }
-    assert old_ptrs & new_ptrs, "expected freed storage to be reusable immediately"
-    torch.npu.synchronize()
-    del input_replacements, output_replacements
-    assert_bitwise_equal(tuple(t.cpu() for t in saved_outputs), expected, phase="stream_storage_retirement")
+        buffers = [torch.zeros_like(t, device=device) for t in inputs if isinstance(t, torch.Tensor)]
+    buffers.extend(torch.zeros_like(t) for t in saved)
+    torch.npu.synchronize(device)
+    assert_bitwise_equal(tuple(t.cpu() for t in saved), expected, phase="stream_storage_retirement")
 

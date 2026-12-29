@@ -37,25 +37,61 @@ def _mul32_i32(val, mult_lo: tl.constexpr, mult_hi: tl.constexpr):
 
 
 @triton.jit
-def philox4x32_10(c0, c1, c2, c3, k0, k1):
+def philox4x32_10(
+    c0,
+    c1,
+    c2,
+    c3,
+    k0,
+    k1,
+    USE_NATIVE: tl.constexpr = NATIVE_PHILOX,
+    UNROLL: tl.constexpr = True,
+):
     """Ten-round Philox-4x32 micro-kernel returning ``(r0, r1, r2, r3)`` in ``c0.dtype``."""
     out_dtype: tl.constexpr = c0.dtype
-    if NATIVE_PHILOX:
-        seed64 = k0.to(tl.uint32, bitcast=True).to(tl.uint64) | (k1.to(tl.uint32, bitcast=True).to(tl.uint64) << 32)
-        r0, r1, r2, r3 = tl.philox(seed64, c0, c1, c2, c3)
-        return r0.to(out_dtype, bitcast=True), r1.to(out_dtype, bitcast=True), r2.to(out_dtype, bitcast=True), r3.to(out_dtype, bitcast=True)
+    if USE_NATIVE:
+        seed_i64 = (k1.to(tl.int32, bitcast=True).to(tl.int64) << 32) | (
+            k0.to(tl.int32, bitcast=True).to(tl.int64) & 0xFFFFFFFF
+        )
+        seed64 = seed_i64.to(tl.uint64, bitcast=True)
+        r0, r1, r2, r3 = tl.philox(
+            seed64,
+            c0.to(tl.uint32, bitcast=True),
+            c1.to(tl.uint32, bitcast=True),
+            c2.to(tl.uint32, bitcast=True),
+            c3.to(tl.uint32, bitcast=True),
+        )
+        return (
+            r0.to(out_dtype, bitcast=True),
+            r1.to(out_dtype, bitcast=True),
+            r2.to(out_dtype, bitcast=True),
+            r3.to(out_dtype, bitcast=True),
+        )
     s0, s1 = c0.to(tl.int32, bitcast=True), c1.to(tl.int32, bitcast=True)
     s2, s3 = c2.to(tl.int32, bitcast=True), c3.to(tl.int32, bitcast=True)
     rk0 = tl.full(c0.shape, 0, tl.int32) + k0.to(tl.int32, bitcast=True)
     rk1 = tl.full(c0.shape, 0, tl.int32) + k1.to(tl.int32, bitcast=True)
-    for r in tl.static_range(10):
-        if r > 0:
+    if UNROLL:
+        for r in tl.static_range(10):
+            if r > 0:
+                rk0 = rk0 + (-1640531527)  # 0x9E3779B9
+                rk1 = rk1 + (-1150833019)  # 0xBB67AE85
+            al, ah = _mul32_i32(s0, 0x1F53, 0xD251)
+            bl, bh = _mul32_i32(s2, 0x8D57, 0xCD9E)
+            s0, s1, s2, s3 = bh ^ s1 ^ rk0, bl, ah ^ s3 ^ rk1, al
+    else:
+        for _ in range(10):
+            al, ah = _mul32_i32(s0, 0x1F53, 0xD251)
+            bl, bh = _mul32_i32(s2, 0x8D57, 0xCD9E)
+            s0, s1, s2, s3 = bh ^ s1 ^ rk0, bl, ah ^ s3 ^ rk1, al
             rk0 = rk0 + (-1640531527)  # 0x9E3779B9
             rk1 = rk1 + (-1150833019)  # 0xBB67AE85
-        al, ah = _mul32_i32(s0, 0x1F53, 0xD251)
-        bl, bh = _mul32_i32(s2, 0x8D57, 0xCD9E)
-        s0, s1, s2, s3 = bh ^ s1 ^ rk0, bl, ah ^ s3 ^ rk1, al
-    return s0.to(out_dtype, bitcast=True), s1.to(out_dtype, bitcast=True), s2.to(out_dtype, bitcast=True), s3.to(out_dtype, bitcast=True)
+    return (
+        s0.to(out_dtype, bitcast=True),
+        s1.to(out_dtype, bitcast=True),
+        s2.to(out_dtype, bitcast=True),
+        s3.to(out_dtype, bitcast=True),
+    )
 
 
 @triton.jit

@@ -14,8 +14,8 @@ _DISPATCH_DEVICES = {"PrivateUse1": ("npu", "privateuseone"), "CPU": ("cpu",)}
 _ACTIVE = threading.local()
 
 
-def define(schema: str) -> str:
-    return _LIBRARY.define(schema, tags=_CUSTOM_OP_TAGS)
+def define(schema: str, *, tags=_CUSTOM_OP_TAGS) -> str:
+    return _LIBRARY.define(schema, tags=tags)
 
 
 def _check_dispatch_device(qualname: str, dispatch_key: str, args, kwargs) -> None:
@@ -67,7 +67,7 @@ def load_ops(
     except (ImportError, AttributeError) as error:
         raise ImportError(
             f"Native extension {module} could not be loaded or does not register "
-            f"{namespace} operators {', '.join(symbols)}. Build and install it: bash build.sh {provider}"
+            f"{namespace} operators {', '.join(symbols)}. Build and install it: bash build.sh --native {provider}"
         ) from error
 
 

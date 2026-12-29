@@ -22,7 +22,8 @@ void LaunchRopeBackwardInplace(const at::Tensor &input, const at::Tensor &sin, c
   void *const in_ptr = input.data_ptr();
   void *const sin_ptr = sin.data_ptr();
   void *const cos_ptr = cos.data_ptr();
-  submit("mojo_a2_rope_bwd", [input, sin, cos, in_ptr, sin_ptr, cos_ptr, in_dtype, sin_dtype, tiling, cores, stream]() mutable {
+  submit("mojo_a2_rope_bwd", input.get_device(), retain_storages({&input, &sin, &cos}),
+         [in_ptr, sin_ptr, cos_ptr, in_dtype, sin_dtype, tiling, cores, stream]() {
     if (in_dtype == at::kBFloat16 && (sin_dtype == at::kBFloat16 || sin_dtype == at::kFloat)) {
       CheckAcl(LaunchRopeBackward(cores, stream, 0, sin_dtype == at::kFloat, in_ptr, sin_ptr, cos_ptr, tiling),
                "A2 rope backward");

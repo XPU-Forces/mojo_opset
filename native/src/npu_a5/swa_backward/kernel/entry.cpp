@@ -12,11 +12,11 @@
 #define SWA_BWD_ENTRY_IS_CAUSAL 1
 #endif
 
-namespace SWA_v5::Backward {
+namespace SWA_v5::SWA_BWD_NS {
 
-static constexpr uint32_t TILE_Q = 128U;
-static constexpr uint32_t TILE_K = 128U;
-static constexpr uint32_t DIM = 128U;
+static constexpr uint32_t TILE_Q = BWD_TILE_Q;
+static constexpr uint32_t TILE_K = BWD_TILE_K;
+static constexpr uint32_t DIM = BWD_DIM;
 static constexpr uint32_t PIPELINE_DISTANCE = 2U;
 static constexpr uint32_t MM_SLOTS = 2U;
 static constexpr uint32_t P_DS_SLOTS = 2U;
@@ -306,18 +306,19 @@ __aicore__ inline bool scheduled_contiguous_group(
     return linear_group < group_count;
 }
 
-}  // namespace SWA_v5::Backward
+}  // namespace SWA_v5::SWA_BWD_NS
 
-extern "C" __global__ __aicore__ void SWA_BWD_ENTRY_KERNEL(
+template<bool HAS_SOFTCAP = false>
+__global__ __aicore__ void SWA_BWD_ENTRY_KERNEL(
     GM_ADDR q, GM_ADDR k, GM_ADDR v, GM_ADDR out, GM_ADDR dout, GM_ADDR softmax_lse,
     GM_ADDR dq, GM_ADDR dk, GM_ADDR dv, GM_ADDR workspace, GM_ADDR cu_q_lens, GM_ADDR cu_kv_lens,
     uint32_t batch, uint32_t num_q_heads, uint32_t num_kv_heads, uint32_t total_q_tokens,
     uint32_t total_kv_tokens, uint32_t max_q_len, uint32_t max_kv_len, uint32_t window_left,
     uint32_t window_right, uint32_t global_window_size, uint32_t gqa_layout,
     uint32_t active_aic_cores, uint32_t dim, float scale,
-    uint32_t output_is_f32, uint32_t color_chunk_rows) {
+    uint32_t output_is_f32, uint32_t color_chunk_rows, float softcap = 0.0F) {
     KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_MIX_AIC_1_2);
-    using namespace SWA_v5::Backward;
+    using namespace SWA_v5::SWA_BWD_NS;
 
     if (num_q_heads == 0U || num_kv_heads == 0U || num_q_heads % num_kv_heads != 0U ||
         (window_left == 0U && global_window_size == 0U) ||
@@ -362,7 +363,7 @@ extern "C" __global__ __aicore__ void SWA_BWD_ENTRY_KERNEL(
     const uint64_t workspace_elems =
         dq_storage_elems + dk_storage_elems + dv_storage_elems;
     const uint64_t dkv_color_workspace_limit_elems =
-        num_q_heads == 1U && num_kv_heads == 1U ?
+        DIM == 128U && num_q_heads == 1U && num_kv_heads == 1U ?
             DKV_COLOR_SINGLE_HEAD_WORKSPACE_LIMIT_ELEMS :
         num_kv_heads == 1U ?
             DKV_COLOR_MQA_WORKSPACE_LIMIT_ELEMS :
@@ -427,6 +428,7 @@ extern "C" __global__ __aicore__ void SWA_BWD_ENTRY_KERNEL(
         num_q_heads > num_kv_heads &&
         num_q_heads <= 8U * num_kv_heads;
     const bool use_kv_owned_mha =
+        DIM == 128U &&
         use_bf16_dkv_color_partials &&
         total_q_tokens == total_kv_tokens &&
         kv_stride == DIM;
@@ -1403,8 +1405,8 @@ extern "C" __global__ __aicore__ void SWA_BWD_ENTRY_KERNEL(
                     aiv.prepare_q_from_cached_d(task, true);
                     const AivStageTask stage =
                         make_aiv_stage(task, issue_idx);
-                    aiv.run_v2_v3_v4(
-                        stage, window_left, window_right, 0U, scale);
+                    aiv.template run_v2_v3_v4<HAS_SOFTCAP>(
+                        stage, window_left, window_right, 0U, scale, softcap);
                     aiv.release_mm_slot(stage);
                     ++issue_idx;
                 }
@@ -1655,8 +1657,8 @@ extern "C" __global__ __aicore__ void SWA_BWD_ENTRY_KERNEL(
                             }
                             const AivStageTask current =
                                 make_aiv_stage(task, issue_idx);
-                            aiv.run_v2_v3_v4(
-                                current, window_left, window_right, 0U, scale);
+                            aiv.template run_v2_v3_v4<HAS_SOFTCAP>(
+                                current, window_left, window_right, 0U, scale, softcap);
                             aiv.release_mm_slot(current);
                             ++issue_idx;
                         }
@@ -1669,9 +1671,9 @@ extern "C" __global__ __aicore__ void SWA_BWD_ENTRY_KERNEL(
                                         task_at<TILE_K>(
                                             global_group, ordinal),
                                         issue_idx);
-                                aiv.run_v2_v3_v4(
+                                aiv.template run_v2_v3_v4<HAS_SOFTCAP>(
                                     current, window_left, window_right,
-                                    global_window_size, scale);
+                                    global_window_size, scale, softcap);
                                 aiv.release_mm_slot(current);
                                 ++issue_idx;
                             }
@@ -1737,8 +1739,8 @@ extern "C" __global__ __aicore__ void SWA_BWD_ENTRY_KERNEL(
                         }
                         const AivStageTask current =
                             make_aiv_stage(task, issue_idx);
-                        aiv.run_v2_v3_v4(
-                            current, window_left, window_right, 0U, scale);
+                        aiv.template run_v2_v3_v4<HAS_SOFTCAP>(
+                            current, window_left, window_right, 0U, scale, softcap);
                         aiv.release_mm_slot(current);
                         ++issue_idx;
                     }
@@ -1878,8 +1880,8 @@ extern "C" __global__ __aicore__ void SWA_BWD_ENTRY_KERNEL(
                              ordinal < group.kv_range.tile_count; ++ordinal) {
                             const AivStageTask stage = make_aiv_stage(
                                 task_at<TILE_K>(group, ordinal), issue_idx);
-                            aiv.run_v2_v3_v4(
-                                stage, window_left, window_right, 0U, scale);
+                            aiv.template run_v2_v3_v4<HAS_SOFTCAP>(
+                                stage, window_left, window_right, 0U, scale, softcap);
                             aiv.release_mm_slot(stage);
                             ++issue_idx;
                         }
@@ -1911,9 +1913,9 @@ extern "C" __global__ __aicore__ void SWA_BWD_ENTRY_KERNEL(
                      ordinal < group.kv_range.tile_count; ++ordinal) {
                     const AivStageTask stage = make_aiv_stage(
                         task_at<TILE_K>(group, ordinal), issue_idx);
-                    aiv.run_v2_v3_v4(
+                    aiv.template run_v2_v3_v4<HAS_SOFTCAP>(
                         stage, window_left, window_right,
-                        global_window_size, scale);
+                        global_window_size, scale, softcap);
                     aiv.release_mm_slot(stage);
                     ++issue_idx;
                 }

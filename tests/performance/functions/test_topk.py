@@ -69,3 +69,32 @@ def test_fp32_rescan(benchmark, perf_environment, shape, k):
 
     benchmark(factory=factory, op="topk_infer", shape=list(shape), k=k,
               dtype=str(torch.float32), sorted=True, indices_type=str(torch.int64))
+
+
+@pytest.mark.api("functions.topk_infer")
+@pytest.mark.parametrize(
+    "shape,k",
+    [
+        ((8, 155136), 512),
+        ((120, 155136), 20),
+        ((4096, 155136), 32),
+        ((4096, 155136), 100),
+        ((4096, 155648), 32),
+    ],
+)
+def test_fp32_large_vocab_topk_infer(benchmark, perf_environment, shape, k):
+    _, device, _, implementation = perf_environment
+
+    def factory():
+        x = torch.randn(shape, dtype=torch.float32, device=device)
+        return lambda: functions.topk_infer(x, k, sorted=True, indices_type=torch.int64, implementation=implementation)
+
+    benchmark(
+        factory=factory,
+        op="topk_infer",
+        shape=list(shape),
+        k=k,
+        dtype=str(torch.float32),
+        sorted=True,
+        indices_type=str(torch.int64),
+    )

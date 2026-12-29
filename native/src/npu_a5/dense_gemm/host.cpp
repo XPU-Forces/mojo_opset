@@ -124,14 +124,11 @@ static Tensor dense_gemm(const Tensor& input, const Tensor& weight,
         .outer_stride_d=static_cast<uint64_t>(out.stride(0)),
     };
     const int kind = bf16 ? 0 : a.scalar_type() == at::kChar ? 3 : b.scalar_type() == at::kChar ? 2 : 1;
-    std::array<c10::Storage, 6> keep{
-        a.storage(), b.storage(), out.storage(),
-        sfa.defined() ? sfa.storage() : c10::Storage{},
-        sfb.defined() ? sfb.storage() : c10::Storage{},
-        bias ? c->storage() : c10::Storage{},
-    };
-    const auto stream = c10_npu::getCurrentNPUStream(input.device().index()).stream(false);
-    deep_gemm::launch_aot_gemm(desc, kind, stream, std::move(keep));
+    auto storages = mojo::native::retain_storages({&a, &b, &out, &sfa, &sfb});
+    if (bias) mojo::native::append_storage(storages, *c);
+    const auto device_index = input.device().index();
+    const auto stream = c10_npu::getCurrentNPUStream(device_index).stream(false);
+    deep_gemm::launch_aot_gemm(desc, kind, device_index, stream, std::move(storages));
     return out;
 }
 

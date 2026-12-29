@@ -44,14 +44,16 @@ def check_implementation(op_ids, implementation, target):
     return selections
 
 
-def check_swa_case(backend, *, dtype=torch.bfloat16, dim=128, interleave=False, output_f32=False, windows=(128, 16)):
+def check_swa_case(
+    backend, *, dtype=torch.bfloat16, dim=128, interleave=False, output_f32=False, windows=(128, 16), op="swa"
+):
     """Select a SWA provider and exclude only its documented unsupported parameters."""
     implementation, target, _ = backend
     target = Target.parse(target)
-    selected = implementation or _dispatch.resolve_implementation("swa", target)
+    selected = implementation or _dispatch.resolve_implementation(op, target)
     if selected == "native" and target.arch_key == "npu.a5":
-        if dtype != torch.bfloat16 or dim != 128:
-            pytest.skip("A5 native SWA requires BF16 head_dim=128")
+        if dtype != torch.bfloat16 or dim not in (128, 256):
+            pytest.skip("A5 native SWA requires BF16 head_dim in (128, 256)")
     if selected == "torch_npu":
         if dtype != torch.bfloat16 or dim != 128:
             pytest.skip("torch_npu SWA requires BF16 head_dim=128")

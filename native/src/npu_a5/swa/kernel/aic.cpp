@@ -113,8 +113,8 @@ public:
         const AicL0TileScalars& tile, bool has_next_task, const AicL0TileScalars& next_tile) {
         static_assert(TILE_L1 % TILE_L0 == 0 && TILE_L1 >= TILE_L0,
             "FullPathAIC expects TILE_L1 to be a multiple of TILE_L0");
-        static_assert((TILE_Q == 64 || TILE_Q == 128) && TILE_L0 == 128 && DIM == 128,
-            "FullPathAIC is currently specialized for 128x128 tiles");
+        static_assert((TILE_Q == 64 || TILE_Q == 128) && TILE_L0 == 128 && (DIM == 128 || DIM == 256),
+            "FullPathAIC requires TILE_Q in {64, 128}, TILE_L0=128, DIM in {128, 256}");
 
         const uint32_t qk_slot = tile.global_l0_idx % CUBE2_QK_SLOTS;
         const uint32_t following_local_l0_idx = tile.local_l0_idx + 1U;
@@ -162,8 +162,8 @@ public:
         const AicL0TileScalars& future_tile) {
         static_assert(TILE_L1 % TILE_L0 == 0 && TILE_L1 >= TILE_L0,
             "FullPathAIC expects TILE_L1 to be a multiple of TILE_L0");
-        static_assert((TILE_Q == 64 || TILE_Q == 128) && TILE_L0 == 128 && DIM == 128,
-            "FullPathAIC is currently specialized for 128x128 tiles");
+        static_assert((TILE_Q == 64 || TILE_Q == 128) && TILE_L0 == 128 && (DIM == 128 || DIM == 256),
+            "FullPathAIC requires TILE_Q in {64, 128}, TILE_L0=128, DIM in {128, 256}");
 
         const uint32_t p_slot = tile.global_l0_idx % CUBE2_P_SLOTS;
         const uint32_t bmm2_slot = tile.global_l0_idx % CUBE2_BMM2_SLOTS;

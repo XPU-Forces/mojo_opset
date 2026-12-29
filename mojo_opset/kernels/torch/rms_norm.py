@@ -1,11 +1,26 @@
 import torch
 
 
-def rms_norm_fwd(x: torch.Tensor, weight: torch.Tensor, eps: float) -> tuple[torch.Tensor, torch.Tensor]:
+def _effective_weight(weight: torch.Tensor, weight_bf16: bool, compute_dtype: torch.dtype) -> torch.Tensor:
+    if weight_bf16 and weight.dtype != torch.bfloat16:
+        return weight.to(torch.bfloat16).to(compute_dtype)
+    return weight
+
+
+def rms_norm_fwd(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    eps: float,
+    weight_bf16: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor]:
     compute_dtype = torch.float32 if x.dtype in (torch.float16, torch.bfloat16) else x.dtype
     values = x.to(compute_dtype)
     rstd = torch.rsqrt(values.pow(2).mean(dim=-1, keepdim=True) + eps)
-    return (weight * (values * rstd)).to(x.dtype).contiguous(), rstd
+    w_eff = _effective_weight(weight, weight_bf16, compute_dtype)
+    return (w_eff * (values * rstd)).to(x.dtype).contiguous(), rstd
+
+
+rms_norm_fwd.supports_weight_bf16 = True
 
 
 def rms_norm_bwd(
@@ -13,12 +28,14 @@ def rms_norm_bwd(
     x: torch.Tensor,
     weight: torch.Tensor,
     rstd: torch.Tensor,
+    weight_bf16: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     compute_dtype = torch.float32 if x.dtype in (torch.float16, torch.bfloat16) else x.dtype
     values = x.to(compute_dtype)
     grad = grad_output.to(torch.promote_types(compute_dtype, weight.dtype))
     normalized = values * rstd
-    weighted_grad = (grad * weight).to(compute_dtype)
+    w_eff = _effective_weight(weight, weight_bf16, compute_dtype)
+    weighted_grad = (grad * w_eff).to(compute_dtype)
     grad_rstd = (weighted_grad * values).sum(dim=-1, keepdim=True)
     grad_variance = grad_rstd * -0.5 * rstd.pow(3)
     # Preserve PowBackward0's pow(1): CANN can round it differently from values.

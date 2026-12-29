@@ -74,12 +74,15 @@ set(_npu_link_dirs
     "${TORCH_LIB_DIR}"
     "${TORCH_NPU_LIB_DIR}"
 )
+if(NOT DEFINED MOJO_EXTENSION_TARGET)
+    set(MOJO_EXTENSION_TARGET _native)
+endif()
 # Also inherited by CANN's generated host-stub projects.
 link_directories(${_npu_link_dirs})
-target_link_directories(_native PRIVATE ${_npu_link_dirs})
-target_include_directories(_native PRIVATE ${MOJO_ASCEND_INCLUDE_DIRS} "${TORCH_NPU_ROOT}/include")
-target_link_libraries(_native PRIVATE torch_npu ascendcl dl)
-set_property(TARGET _native APPEND PROPERTY INSTALL_RPATH
+target_link_directories(${MOJO_EXTENSION_TARGET} PRIVATE ${_npu_link_dirs})
+target_include_directories(${MOJO_EXTENSION_TARGET} PRIVATE ${MOJO_ASCEND_INCLUDE_DIRS} "${TORCH_NPU_ROOT}/include")
+target_link_libraries(${MOJO_EXTENSION_TARGET} PRIVATE torch_npu ascendcl dl)
+set_property(TARGET ${MOJO_EXTENSION_TARGET} APPEND PROPERTY INSTALL_RPATH
     "${TORCH_NPU_LIB_DIR}" "${ASCEND_CANN_PACKAGE_PATH}/lib64")
 
 function(mojo_native_asc_library target)

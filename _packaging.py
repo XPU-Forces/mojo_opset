@@ -17,6 +17,17 @@ def native_provider(root):
     return provider
 
 
+def dist_provider(root):
+    """Select exactly one dist distribution for the current build environment."""
+    root = Path(root)
+    provider = os.environ.get("MOJO_DIST_PROVIDER", "")
+    if (not re.fullmatch(r"[a-z][a-z0-9]*_[a-z0-9_]+(?:/sku_[a-z0-9_]+)?", provider)
+            or not (root / "distributed/mojo_opset_dist" / provider / "__init__.py").is_file()
+            or not (root / "distributed/src" / provider / "bindings.cpp").is_file()):
+        raise ValueError(f"MOJO_DIST_PROVIDER must select one supported provider: {provider!r}")
+    return provider
+
+
 _STRINGS = {"name", "version", "description", "requires_python", "readme"}
 _FIELDS = _STRINGS | {"urls", "dependencies", "optional_dependencies"}
 
@@ -90,12 +101,49 @@ def _lib_metadata(root):
     return providers
 
 
+def _dist_metadata(root):
+    directory = Path(root) / "distributed"
+    if not directory.is_dir():
+        return {}
+    candidates = [
+        path for path in [directory / "packaging.json", *sorted(directory.glob("packaging_*.json"))]
+        if path.is_file()
+    ]
+    if not candidates:
+        return {}
+    versions = {}
+    for path in candidates:
+        label = f"distributed/{path.name}"
+        try:
+            entries = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as error:
+            raise ValueError(f"Cannot read {label}") from error
+        if not isinstance(entries, dict) or not entries:
+            raise ValueError(f"{label}: expected provider versions")
+        for provider, version in entries.items():
+            if (not re.fullmatch(r"[a-z][a-z0-9]*_[a-z0-9_]+(?:/sku_[a-z0-9_]+)?", provider)
+                    or not isinstance(version, str) or not version.strip()):
+                raise ValueError(f"{label}: expected a version for {provider!r}")
+        versions.update(entries)
+    providers = {}
+    names = set()
+    for provider, version in versions.items():
+        name = provider.replace("/sku_", "-").replace("_", "-")
+        if name in names:
+            raise ValueError(f"distributed/packaging.json: duplicate dist name {name!r}")
+        names.add(name)
+        providers[provider] = {"name": name, "version": version}
+    return providers
+
+
 def setup_metadata(root):
     metadata = load_metadata(root)
     extras = {group: list(requirements) for group, requirements in metadata["optional_dependencies"].items()}
     for provider, lib in _lib_metadata(root).items():
         platform = provider.split("_", 1)[0]
         extras.setdefault(platform, []).append(f"{metadata['name']}-lib-{lib['name']}=={lib['version']}")
+    for _provider, dist_lib in _dist_metadata(root).items():
+        extras.setdefault("dist", []).append(f"{metadata['name']}-dist-{dist_lib['name']}=={dist_lib['version']}")
     return {
         "name": metadata["name"],
         "version": metadata["version"],
@@ -124,6 +172,29 @@ def lib_setup_metadata(root, provider):
         "python_requires": main["requires_python"],
         "project_urls": main["urls"],
         "long_description": (root / "native/README.md").read_text(encoding="utf-8"),
+        "long_description_content_type": "text/markdown",
+        "install_requires": [],
+    }
+
+
+def dist_setup_metadata(root, provider):
+    """Dist releases have their own versions; the main dist extra pins compatible releases."""
+    root = Path(root)
+    main = load_metadata(root)
+    providers = _dist_metadata(root)
+    if provider not in providers:
+        raise ValueError(f"distributed/packaging.json: missing provider {provider!r}")
+    lib = providers[provider]
+    readme = root / "distributed/README.md"
+    if not readme.is_file():
+        readme = root / "native/README.md"
+    return {
+        "name": main["name"] + "-dist-" + lib["name"],
+        "version": lib["version"],
+        "description": f"Prebuilt Mojo distributed communication libraries for {lib['name']}",
+        "python_requires": main["requires_python"],
+        "project_urls": main["urls"],
+        "long_description": readme.read_text(encoding="utf-8"),
         "long_description_content_type": "text/markdown",
         "install_requires": [],
     }

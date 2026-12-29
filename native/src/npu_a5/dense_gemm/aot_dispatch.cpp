@@ -24,7 +24,8 @@ struct AotTuning {
 namespace deep_gemm {
 #include "tuning.inc"
 
-void launch_aot_gemm(const GemmDesc& d, int kind, aclrtStream stream, std::array<c10::Storage, 6> keep) {
+void launch_aot_gemm(const GemmDesc& d, int kind, c10::DeviceIndex device_index, aclrtStream stream,
+                     mojo::native::StorageList storages) {
     const bool bias = dynamic_cast<const BiasEpilogue*>(d.epilogue_class.get()) != nullptr;
     const bool alpha = dynamic_cast<const AlphaEpilogue*>(d.epilogue_class.get()) != nullptr;
     DG_HOST_ASSERT(bias || alpha || dynamic_cast<const IdentityEpilogue*>(d.epilogue_class.get()));
@@ -84,7 +85,8 @@ void launch_aot_gemm(const GemmDesc& d, int kind, aclrtStream stream, std::array
         d.epilogue_class->make_epilogue_operator_args(d.n)};
     const auto launch = best->launch;
     const auto cores = d.num_cores;
-    mojo::native::submit("mojo_a5_dense_gemm", [keep = std::move(keep), args, launch, cores, stream]() {
+    mojo::native::submit("mojo_a5_dense_gemm", device_index, std::move(storages),
+                         [args, launch, cores, stream]() {
         launch(args, cores, stream);
     });
 }

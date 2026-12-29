@@ -1,5 +1,6 @@
 mojo_native_asc_library(mojo_topk
     kernel/deepselect_bf16.asc
+    kernel/deepselect_fp32.asc
     kernel/topk_rescan_fp32.asc
     COMPILE_OPTIONS -O2 -std=c++20
         -U__cpp_concepts -U__cpp_impl_three_way_comparison

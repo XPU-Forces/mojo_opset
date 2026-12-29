@@ -4,6 +4,7 @@ import torch
 from mojo_opset import functions as F
 from mojo_opset import modules
 from tests._checks import check_dual_reference
+from tests._fixtures import check_swa_case
 
 
 def make_varlen_fa_inputs(device, dtype, lengths, heads):
@@ -62,6 +63,7 @@ def test_swa_infer_accuracy(
     accuracy_backend, batch, q_heads, kv_heads, dim, max_q, max_cache, dtype, layout, global_window, local_window
 ):
     implementation, _, device = accuracy_backend
+    check_swa_case(accuracy_backend, dtype=dtype, dim=dim, interleave=layout == "ABAB", op="swa_infer")
     inputs = make_swa_infer_case(batch, q_heads, kv_heads, dim, max_q, max_cache, dtype, device)
     check_dual_reference(
         lambda *xs, implementation: modules.SWAInfer(

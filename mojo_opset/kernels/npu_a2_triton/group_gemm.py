@@ -388,6 +388,32 @@ def _group_wgrad_fake(grad, input, group_list):
     return input.new_empty((group_list.numel(), input.shape[1], grad.shape[1]))
 
 
+def group_gemm_wgrad_fwd(
+    input,
+    grad_output,
+    group_list,
+    trans_weight=False,
+    group_list_type="counts",
+    out=None,
+    accumulate=False,
+    output_dtype=None,
+):
+    if (
+        group_list_type != "counts"
+        or out is not None
+        or accumulate
+        or (output_dtype is not None and output_dtype != input.dtype)
+    ):
+        raise NotImplementedError(
+            "npu_a2_triton group_gemm_wgrad only supports group_list_type='counts', "
+            "out=None, accumulate=False, and output_dtype=input.dtype"
+        )
+    dw = _group_wgrad(grad_output, input, group_list)
+    if trans_weight:
+        dw = dw.transpose(1, 2).contiguous()
+    return dw
+
+
 def group_gemm_bwd(grad, input, weight, group_list, trans_weight, need_input, need_weight):
     dx = group_gemm_fwd(grad, weight, group_list, not trans_weight) if need_input else None
     dw = _group_wgrad(grad, input, group_list) if need_weight else None

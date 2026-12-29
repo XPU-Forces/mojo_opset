@@ -32,11 +32,12 @@ public:
 
 private:
 
-    template<bool FIRST_TILE, bool IS_CAUSAL, typename RT, uint32_t TILE_Q, uint32_t TILE_L0, uint32_t DIM>
+    template<bool FIRST_TILE, bool IS_CAUSAL, bool HAS_SOFTCAP, typename RT, uint32_t TILE_Q, uint32_t TILE_L0, uint32_t DIM>
     __aicore__ inline void run_softmax(RT& rt,
         uint32_t qk_slot, uint32_t p_stage_slot, uint32_t summax_slot, uint32_t exp_slot,
         uint32_t q0_abs, uint32_t k0_local, uint32_t active_rows, uint32_t kv_len,
-        uint32_t window_left, uint32_t window_right, uint32_t global_window_size, float scale) {
+        uint32_t window_left, uint32_t window_right, uint32_t global_window_size, float scale,
+        float softcap) {
         constexpr uint32_t LOCAL_ROWS = TILE_Q / AIV_SUBCORES_PER_AIC;
         const uint32_t local_radius = window_left > 0U ? window_left - 1U : 0U;
         const bool local_all_valid =
@@ -59,17 +60,17 @@ private:
         const SWA_v5::Compute::online_softmax::Buffers<typename RT::InputType> softmax_buffers =
             rt.vec.VEC1_SOFTMAX_BUFFERS.get(qk_slot, p_stage_slot, summax_slot, exp_slot);
         if (prefix_only) {
-            SWA_v5::Compute::online_softmax::compute_prefix_tile<typename RT::InputType, FIRST_TILE, LOCAL_ROWS>(
-                softmax_buffers, prefix_cols, scale);
+            SWA_v5::Compute::online_softmax::compute_prefix_tile<typename RT::InputType, FIRST_TILE, LOCAL_ROWS, HAS_SOFTCAP>(
+                softmax_buffers, prefix_cols, scale, softcap);
         } else if (all_valid) {
             if constexpr (FIRST_TILE) {
                 SWA_v5::Compute::online_softmax::VFimpl::compute_all_valid_fused<
-                    typename RT::InputType, true, LOCAL_ROWS>(
+                    typename RT::InputType, true, LOCAL_ROWS, HAS_SOFTCAP>(
                     softmax_buffers.p_stage, softmax_buffers.qk, softmax_buffers.sum,
-                    softmax_buffers.max, softmax_buffers.expmax, scale);
+                    softmax_buffers.max, softmax_buffers.expmax, scale, softcap);
             } else {
-                SWA_v5::Compute::online_softmax::compute_all_valid<typename RT::InputType, FIRST_TILE, LOCAL_ROWS>(
-                    softmax_buffers, scale);
+                SWA_v5::Compute::online_softmax::compute_all_valid<typename RT::InputType, FIRST_TILE, LOCAL_ROWS, HAS_SOFTCAP>(
+                    softmax_buffers, scale, softcap);
             }
         } else {
             if (active_rows == LOCAL_ROWS && k0_local + TILE_L0 <= kv_len) {
@@ -88,48 +89,48 @@ private:
                     k0_local + TILE_L0 / 2U > last_upper_end;
                 if (fill_first_half) {
                     SWA_v5::Compute::online_softmax::compute_full_tile<
-                        typename RT::InputType, FIRST_TILE, IS_CAUSAL, LOCAL_ROWS, true, false, true, false>(
-                        softmax_buffers, q0_abs, k0_local, window_left, window_right, global_window_size, scale);
+                        typename RT::InputType, FIRST_TILE, IS_CAUSAL, LOCAL_ROWS, true, false, true, false, HAS_SOFTCAP>(
+                        softmax_buffers, q0_abs, k0_local, window_left, window_right, global_window_size, scale, softcap);
                 } else if (fill_second_half) {
                     SWA_v5::Compute::online_softmax::compute_full_tile<
-                        typename RT::InputType, FIRST_TILE, IS_CAUSAL, LOCAL_ROWS, false, true, false, true>(
-                        softmax_buffers, q0_abs, k0_local, window_left, window_right, global_window_size, scale);
+                        typename RT::InputType, FIRST_TILE, IS_CAUSAL, LOCAL_ROWS, false, true, false, true, HAS_SOFTCAP>(
+                        softmax_buffers, q0_abs, k0_local, window_left, window_right, global_window_size, scale, softcap);
                 } else if (no_lower) {
                     SWA_v5::Compute::online_softmax::compute_full_tile<
-                        typename RT::InputType, FIRST_TILE, IS_CAUSAL, LOCAL_ROWS, false, true>(
-                        softmax_buffers, q0_abs, k0_local, window_left, window_right, global_window_size, scale);
+                        typename RT::InputType, FIRST_TILE, IS_CAUSAL, LOCAL_ROWS, false, true, false, false, HAS_SOFTCAP>(
+                        softmax_buffers, q0_abs, k0_local, window_left, window_right, global_window_size, scale, softcap);
                 } else if (no_upper) {
                     SWA_v5::Compute::online_softmax::compute_full_tile<
-                        typename RT::InputType, FIRST_TILE, IS_CAUSAL, LOCAL_ROWS, true, false>(
-                        softmax_buffers, q0_abs, k0_local, window_left, window_right, global_window_size, scale);
+                        typename RT::InputType, FIRST_TILE, IS_CAUSAL, LOCAL_ROWS, true, false, false, false, HAS_SOFTCAP>(
+                        softmax_buffers, q0_abs, k0_local, window_left, window_right, global_window_size, scale, softcap);
                 } else {
                     SWA_v5::Compute::online_softmax::compute_full_tile<
-                        typename RT::InputType, FIRST_TILE, IS_CAUSAL, LOCAL_ROWS, true, true>(
-                        softmax_buffers, q0_abs, k0_local, window_left, window_right, global_window_size, scale);
+                        typename RT::InputType, FIRST_TILE, IS_CAUSAL, LOCAL_ROWS, true, true, false, false, HAS_SOFTCAP>(
+                        softmax_buffers, q0_abs, k0_local, window_left, window_right, global_window_size, scale, softcap);
                 }
             } else {
                 const bool no_lower = active_rows == 0U || (window_left > 0U &&
                     q0_abs + active_rows - 1U <= k0_local + local_radius);
                 if (global_window_size == 0U && no_lower) {
                     SWA_v5::Compute::online_softmax::compute_partial_tile<
-                        typename RT::InputType, FIRST_TILE, IS_CAUSAL, LOCAL_ROWS, false, true>(
+                        typename RT::InputType, FIRST_TILE, IS_CAUSAL, LOCAL_ROWS, false, true, false, HAS_SOFTCAP>(
                         softmax_buffers, q0_abs, k0_local, active_rows, kv_len,
-                        window_left, window_right, global_window_size, scale);
+                        window_left, window_right, global_window_size, scale, softcap);
                 } else if (global_window_size == 0U) {
                     SWA_v5::Compute::online_softmax::compute_partial_tile<
-                        typename RT::InputType, FIRST_TILE, IS_CAUSAL, LOCAL_ROWS, true, true>(
+                        typename RT::InputType, FIRST_TILE, IS_CAUSAL, LOCAL_ROWS, true, true, false, HAS_SOFTCAP>(
                         softmax_buffers, q0_abs, k0_local, active_rows, kv_len,
-                        window_left, window_right, global_window_size, scale);
+                        window_left, window_right, global_window_size, scale, softcap);
                 } else if (no_lower) {
                     SWA_v5::Compute::online_softmax::compute_partial_tile<
-                        typename RT::InputType, FIRST_TILE, IS_CAUSAL, LOCAL_ROWS, false, true, true>(
+                        typename RT::InputType, FIRST_TILE, IS_CAUSAL, LOCAL_ROWS, false, true, true, HAS_SOFTCAP>(
                         softmax_buffers, q0_abs, k0_local, active_rows, kv_len,
-                        window_left, window_right, global_window_size, scale);
+                        window_left, window_right, global_window_size, scale, softcap);
                 } else {
                     SWA_v5::Compute::online_softmax::compute_partial_tile<
-                        typename RT::InputType, FIRST_TILE, IS_CAUSAL, LOCAL_ROWS, true, true, true>(
+                        typename RT::InputType, FIRST_TILE, IS_CAUSAL, LOCAL_ROWS, true, true, true, HAS_SOFTCAP>(
                         softmax_buffers, q0_abs, k0_local, active_rows, kv_len,
-                        window_left, window_right, global_window_size, scale);
+                        window_left, window_right, global_window_size, scale, softcap);
                 }
             }
         }
@@ -156,8 +157,8 @@ private:
     template<typename RT, uint32_t TILE_Q, uint32_t TILE_L0, uint32_t DIM>
     __aicore__ inline void copy_p_to_a1(RT& rt,
         uint32_t p_stage_slot, uint32_t p_slot) {
-        static_assert((TILE_Q == 64 || TILE_Q == 128) && TILE_L0 == 128 && DIM == 128,
-            "Cube2 P staging currently uses 3 slots of 128x128 P");
+        static_assert((TILE_Q == 64 || TILE_Q == 128) && TILE_L0 == 128 && (DIM == 128 || DIM == 256),
+            "Cube2 P staging expects TILE_Q in {64, 128}, TILE_L0=128, DIM in {128, 256}");
         constexpr uint32_t LOCAL_ROWS = TILE_Q / AIV_SUBCORES_PER_AIC;
         constexpr uint32_t MMAD_UNIT = SWA_v5::prim::MMAD_UNIT;
         constexpr uint32_t K_BLOCKS = TILE_L0 / MMAD_UNIT;
@@ -188,15 +189,15 @@ public:
     }
 
 
-    template<typename RT, uint32_t TILE_Q, uint32_t TILE_L0, uint32_t DIM, bool IS_CAUSAL>
+    template<typename RT, uint32_t TILE_Q, uint32_t TILE_L0, uint32_t DIM, bool IS_CAUSAL, bool HAS_SOFTCAP = false>
     __aicore__ inline void run_vec1(RT& rt,
         GMTensor_ND<uint8_t>& atten_mask_gm, uint32_t ordinal, uint32_t tile_idx,
         uint32_t q_abs_tile_base, uint32_t q_rows, uint32_t kv_len,
         uint32_t window_left, uint32_t window_right, uint32_t global_window_size, float scale,
-        uint32_t issue_idx, uint32_t q_owner_idx) {
+        uint32_t issue_idx, uint32_t q_owner_idx, float softcap = 0.0F) {
         (void)atten_mask_gm;
-        static_assert((TILE_Q == 64 || TILE_Q == 128) && TILE_L0 == 128 && DIM == 128,
-            "FullPathAIV is currently specialized for 128x128 Q/L0/D tiles");
+        static_assert((TILE_Q == 64 || TILE_Q == 128) && TILE_L0 == 128 && (DIM == 128 || DIM == 256),
+            "FullPathAIV requires TILE_Q in {64, 128}, TILE_L0=128, DIM in {128, 256}");
         const uint32_t qk_slot = issue_idx % CUBE2_QK_SLOTS;
         const uint32_t p_slot = issue_idx % CUBE2_P_SLOTS;
         const uint32_t p_stage_slot = issue_idx % RT::VEC_RT::P_STAGE_SLOTS;
@@ -215,28 +216,28 @@ public:
         AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(
             rt.vec.p_stage_copy_done[p_stage_slot]);
         if (ordinal == 0) {
-            run_softmax<true, IS_CAUSAL, RT, TILE_Q, TILE_L0, DIM>(
+            run_softmax<true, IS_CAUSAL, HAS_SOFTCAP, RT, TILE_Q, TILE_L0, DIM>(
                 rt, qk_slot, p_stage_slot, summax_slot, exp_slot, q0_abs, k0_local, active_rows, kv_len,
-                window_left, window_right, global_window_size, scale);
+                window_left, window_right, global_window_size, scale, softcap);
         } else {
-            run_softmax<false, IS_CAUSAL, RT, TILE_Q, TILE_L0, DIM>(
+            run_softmax<false, IS_CAUSAL, HAS_SOFTCAP, RT, TILE_Q, TILE_L0, DIM>(
                 rt, qk_slot, p_stage_slot, summax_slot, exp_slot, q0_abs, k0_local, active_rows, kv_len,
-                window_left, window_right, global_window_size, scale);
+                window_left, window_right, global_window_size, scale, softcap);
         }
         rt.template notify_aic<PIPE_V>(event_slot(CUBE2_QK_CONSUMED_BASE, qk_slot));
         copy_p_to_a1<RT, TILE_Q, TILE_L0, DIM>(rt, p_stage_slot, p_slot);
     }
 
     template<typename RT, uint32_t TILE_Q, uint32_t TILE_L0, uint32_t DIM,
-        bool IS_FORWARD, bool OUTPUT_FP16, bool OUTPUT_BF16, typename OutputT>
+        bool WRITE_LSE, bool OUTPUT_FP16, bool OUTPUT_BF16, typename OutputT>
     __aicore__ inline void run_vec2(RT& rt,
         GMTensor_ND<OutputT>& out_gm, GMTensor_ND<float>& output_cache_gm,
         GMTensor_ND<float>& softmax_lse_gm, bool write_output_cache,
         uint32_t q_global_begin, uint32_t q_head, uint32_t q_rows, uint32_t total_q_tokens,
         uint32_t ordinal, uint32_t valid_l0_count, uint32_t output_stride, uint32_t issue_idx,
         uint32_t q_owner_idx) {
-        static_assert((TILE_Q == 64 || TILE_Q == 128) && TILE_L0 == 128 && DIM == 128,
-            "FullPathAIV is currently specialized for 128x128 Q/L0/D tiles");
+        static_assert((TILE_Q == 64 || TILE_Q == 128) && TILE_L0 == 128 && (DIM == 128 || DIM == 256),
+            "FullPathAIV requires TILE_Q in {64, 128}, TILE_L0=128, DIM in {128, 256}");
         constexpr uint32_t LOCAL_ROWS = TILE_Q / AIV_SUBCORES_PER_AIC;
         const uint32_t bmm2_slot = issue_idx % CUBE2_BMM2_SLOTS;
         const uint32_t exp_slot = issue_idx % RT::VEC_RT::EXPMAX_SLOTS;
@@ -268,14 +269,17 @@ public:
         const uint16_t vec2_rows = static_cast<uint16_t>(
             remaining_rows < LOCAL_ROWS ? remaining_rows : LOCAL_ROWS);
         constexpr bool WRITE_CAST = OUTPUT_FP16 || OUTPUT_BF16;
+        constexpr bool DEDICATED_CAST_UB = RT::VEC_RT::HAS_DEDICATED_OUT_CAST;
         const uint32_t cast_stage_slot = issue_idx % RT::VEC_RT::P_STAGE_SLOTS;
+        const uint32_t out_cast_addr = DEDICATED_CAST_UB ?
+            rt.vec.out_cast_ub_offset() : rt.vec.p_stage_ub_offset(cast_stage_slot);
         AscendC::LocalTensor<OutputT> out_cast_tensor(
-            AscendC::TPosition::VECCALC, rt.vec.p_stage_ub_offset(cast_stage_slot),
+            AscendC::TPosition::VECCALC, out_cast_addr,
             RT::VEC_RT::VEC2_OUT_SLOT_ELEMS);
         __ubuf__ OutputT *out_cast_ub = reinterpret_cast<__ubuf__ OutputT *>(
             WRITE_CAST ? out_cast_tensor.GetPhyAddr() :
                 rt.vec.VEC2_OUT_UB[out_slot].tensor.GetPhyAddr());
-        if constexpr (WRITE_CAST) {
+        if constexpr (WRITE_CAST && !DEDICATED_CAST_UB) {
             if (last_tile) {
                 AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(
                     rt.vec.p_stage_copy_done[cast_stage_slot]);
@@ -285,37 +289,37 @@ public:
             const uint32_t prev_bmm2_slot = (issue_idx - 1U) % CUBE2_BMM2_SLOTS;
             const uint32_t prev_exp_slot = (issue_idx - 1U) % RT::VEC_RT::EXPMAX_SLOTS;
             if (ordinal == 1U && last_tile) {
-                SWA_v5::Compute::online_softmax::finalize_pair<OutputT, true, true, WRITE_CAST, IS_FORWARD, LOCAL_ROWS>(
+                SWA_v5::Compute::online_softmax::finalize_pair<OutputT, true, true, WRITE_CAST, WRITE_LSE, LOCAL_ROWS, DIM>(
                     rt.vec.VEC2_OUT_UB[out_slot], out_cast_ub, rt.vec.LSE_UB,
                     rt.vec.BMM2_UB[prev_bmm2_slot], rt.vec.BMM2_UB[bmm2_slot],
                     rt.vec.EXPMAX_UB_DB[prev_exp_slot], rt.vec.EXPMAX_UB_DB[exp_slot],
                     rt.vec.SUM_UB_DB[summax_slot], rt.vec.MAX_UB_DB[summax_slot], write_output_cache, vec2_rows);
             } else if (ordinal == 1U) {
-                SWA_v5::Compute::online_softmax::finalize_pair<OutputT, true, false, WRITE_CAST, false, LOCAL_ROWS>(
+                SWA_v5::Compute::online_softmax::finalize_pair<OutputT, true, false, WRITE_CAST, false, LOCAL_ROWS, DIM>(
                     rt.vec.VEC2_OUT_UB[out_slot], out_cast_ub, rt.vec.LSE_UB,
                     rt.vec.BMM2_UB[prev_bmm2_slot], rt.vec.BMM2_UB[bmm2_slot],
                     rt.vec.EXPMAX_UB_DB[prev_exp_slot], rt.vec.EXPMAX_UB_DB[exp_slot],
                     rt.vec.SUM_UB_DB[summax_slot], rt.vec.MAX_UB_DB[summax_slot], false, vec2_rows);
             } else if (last_tile) {
-                SWA_v5::Compute::online_softmax::finalize_pair<OutputT, false, true, WRITE_CAST, IS_FORWARD, LOCAL_ROWS>(
+                SWA_v5::Compute::online_softmax::finalize_pair<OutputT, false, true, WRITE_CAST, WRITE_LSE, LOCAL_ROWS, DIM>(
                     rt.vec.VEC2_OUT_UB[out_slot], out_cast_ub, rt.vec.LSE_UB,
                     rt.vec.BMM2_UB[prev_bmm2_slot], rt.vec.BMM2_UB[bmm2_slot],
                     rt.vec.EXPMAX_UB_DB[prev_exp_slot], rt.vec.EXPMAX_UB_DB[exp_slot],
                     rt.vec.SUM_UB_DB[summax_slot], rt.vec.MAX_UB_DB[summax_slot], write_output_cache, vec2_rows);
             } else {
-                SWA_v5::Compute::online_softmax::finalize_pair<OutputT, false, false, WRITE_CAST, false, LOCAL_ROWS>(
+                SWA_v5::Compute::online_softmax::finalize_pair<OutputT, false, false, WRITE_CAST, false, LOCAL_ROWS, DIM>(
                     rt.vec.VEC2_OUT_UB[out_slot], out_cast_ub, rt.vec.LSE_UB,
                     rt.vec.BMM2_UB[prev_bmm2_slot], rt.vec.BMM2_UB[bmm2_slot],
                     rt.vec.EXPMAX_UB_DB[prev_exp_slot], rt.vec.EXPMAX_UB_DB[exp_slot],
                     rt.vec.SUM_UB_DB[summax_slot], rt.vec.MAX_UB_DB[summax_slot], false, vec2_rows);
             }
         } else if (first_tile && last_tile) {
-            SWA_v5::Compute::online_softmax::finalize<OutputT, true, true, WRITE_CAST, IS_FORWARD, LOCAL_ROWS>(
+            SWA_v5::Compute::online_softmax::finalize<OutputT, true, true, WRITE_CAST, WRITE_LSE, LOCAL_ROWS, DIM>(
                 rt.vec.VEC2_OUT_UB[out_slot], out_cast_ub, rt.vec.LSE_UB, rt.vec.BMM2_UB[bmm2_slot],
                 rt.vec.EXPMAX_UB_DB[exp_slot], rt.vec.SUM_UB_DB[summax_slot],
                 rt.vec.MAX_UB_DB[summax_slot], write_output_cache, vec2_rows);
         } else {
-            SWA_v5::Compute::online_softmax::finalize<OutputT, false, true, WRITE_CAST, IS_FORWARD, LOCAL_ROWS>(
+            SWA_v5::Compute::online_softmax::finalize<OutputT, false, true, WRITE_CAST, WRITE_LSE, LOCAL_ROWS, DIM>(
                 rt.vec.VEC2_OUT_UB[out_slot], out_cast_ub, rt.vec.LSE_UB, rt.vec.BMM2_UB[bmm2_slot],
                 rt.vec.EXPMAX_UB_DB[exp_slot], rt.vec.SUM_UB_DB[summax_slot],
                 rt.vec.MAX_UB_DB[summax_slot], write_output_cache, vec2_rows);
@@ -345,13 +349,13 @@ public:
                     output_cache_gm.tensor[cache_offset],
                     rt.vec.VEC2_OUT_UB[out_slot].tensor, cache_copy_params);
             }
-            if constexpr (WRITE_CAST) {
+            if constexpr (WRITE_CAST && !DEDICATED_CAST_UB) {
                 AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(
                     rt.vec.p_stage_copy_done[cast_stage_slot]);
             }
         }
         if (last_tile) {
-            maybe_write_softmax_lse<RT, IS_FORWARD, TILE_Q>(
+            maybe_write_softmax_lse<RT, WRITE_LSE, TILE_Q>(
                 rt, softmax_lse_gm, q_global_begin, q_head, q_rows, total_q_tokens);
         }
         AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(rt.vec.qk_dump_done);

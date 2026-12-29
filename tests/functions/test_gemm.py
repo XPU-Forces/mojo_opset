@@ -340,3 +340,20 @@ def test_group_gemm_native_queue_and_guard(accuracy_backend, operator_test):
     check_interleaved_streams(fn, contiguous_inputs, alt_inputs, backward=True)
     check_queued_storage_resize(fn, contiguous_inputs, backward=True)
     check_stream_storage_retirement(fn, contiguous_inputs, backward=True)
+
+
+@pytest.mark.api("functions.group_gemm_wgrad")
+@pytest.mark.accuracy
+@pytest.mark.parametrize("trans_weight", [False, True])
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+def test_group_gemm_wgrad_accuracy(accuracy_backend, trans_weight, dtype):
+    impl, _, device = accuracy_backend
+    counts = torch.tensor([16, 0, 64, 32], dtype=torch.int32, device=device)
+    rows, k, n = int(counts.sum().item()), 64, 96
+    x = torch.randn((rows, k), dtype=dtype, device=device) * 0.25
+    dy = torch.randn((rows, n), dtype=dtype, device=device) * 0.25
+    actual = F.group_gemm_wgrad(x, dy, counts, trans_weight=trans_weight, implementation=impl)
+    expected = F.group_gemm_wgrad(x.cpu(), dy.cpu(), counts.cpu(), trans_weight=trans_weight, implementation="torch")
+    assert actual.shape == expected.shape and actual.dtype == dtype
+    assert_close(actual, expected, dtype)
+    assert torch.all(actual[1] == 0)

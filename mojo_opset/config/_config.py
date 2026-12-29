@@ -91,12 +91,19 @@ def _load_directory(path) -> dict[str, dict[str, str]]:
     return _merge_configs([(str(config_path), _load_file(config_path)) for config_path in config_paths])
 
 
+def _expand_group_gemm_defaults(overrides: dict[str, dict[str, str]]) -> None:
+    for ops in overrides.values():
+        if isinstance(ops, dict) and "group_gemm" in ops:
+            ops.setdefault("group_gemm_wgrad", ops["group_gemm"])
+
+
 def _load_config(path: Optional[str] = None) -> dict[str, dict[str, str]]:
     config = _load_directory(files(__package__))
     configured_path = path or os.getenv(_CONFIG_PATH_ENV)
     if configured_path:
         config_path = Path(configured_path)
         overrides = _load_directory(config_path) if config_path.is_dir() else _load_file(config_path)
+        _expand_group_gemm_defaults(overrides)
         for target, ops in overrides.items():
             config.setdefault(target, {}).update(ops)
     return config
@@ -132,6 +139,7 @@ def configure(config: Mapping[str, Any]) -> None:
 
     global _CONFIG
     normalized = _normalize_config(config)
+    _expand_group_gemm_defaults(normalized)
     with _CONFIG_LOCK:
         _CONFIG = normalized
 

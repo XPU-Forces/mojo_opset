@@ -625,7 +625,7 @@ private:
                                                                      uint16_t mSize, uint32_t dstStride,
                                                                      uint16_t srcStride) {
     if constexpr (ATMOIC_ADD) {
-      AscendC::SetAtomicType<float>();
+      AscendC::SetAtomicAdd<float>();
     }
 
     copy_matrix_cc_to_gm((__gm__ float *)tmp_fp32_gm_tensor.GetPhyAddr() + outOffset,

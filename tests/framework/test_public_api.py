@@ -51,7 +51,7 @@ def test_declared_accuracy_coverage(collected_suite_metadata):
         for name in module.__all__
     }
     for item in collected_suite_metadata:
-        if item["suite"] not in ("functions", "modules") or item["reference"]:
+        if item["suite"] not in ("functions", "modules", "distributed") or item["reference"]:
             continue
         markers = item["api"]
         assert markers, f"{item['nodeid']}: missing api mark"

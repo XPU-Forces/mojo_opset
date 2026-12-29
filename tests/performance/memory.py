@@ -1,5 +1,7 @@
 """Allocator-tracked device memory, measured separately from timing/profiling."""
 
+import gc
+
 
 def measure_memory(workload, adapter, device):
     runtime = adapter.runtime
@@ -11,6 +13,9 @@ def measure_memory(workload, adapter, device):
     if not functions or not all(callable(fn) for fn in functions):
         raise ValueError("Provide at least one memory workload")
     runtime.synchronize()
+    # Reclaim unreachable cyclic references left by prior cases or timing/autotune
+    # before snapshotting the live allocator baseline.
+    gc.collect()
     allocated = int(runtime.memory_allocated(device))
     runtime.reset_peak_memory_stats(device)
     # Timing already warmed every instance. Keep outputs alive through completion.

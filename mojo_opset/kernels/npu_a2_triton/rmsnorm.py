@@ -39,14 +39,15 @@ def rms_norm_fwd_heuristics(args):
         return 4
 
 
-def rms_norm_bwd_heuristics(args):
-    rows_per_task = ceil_div(4096, args["n_cols"])
-    active_rows = triton.next_power_of_2(max(1, args["n_rows"]))
+def _rmsnorm_bwd_block_size_m(n_rows, n_cols):
+    # Pass the tile as a constexpr so libentry keys on it while n_rows stays dynamic.
+    rows_per_task = ceil_div(4096, n_cols)
+    active_rows = triton.next_power_of_2(max(1, n_rows))
     return min(rows_per_task, active_rows)
 
 
 @libentry()
-@triton.jit
+@triton.jit(do_not_specialize=["n_rows"])
 def _rmsnorm_infer_small_cols_kernel(
     X_ptr,
     Y_ptr,
@@ -62,10 +63,10 @@ def _rmsnorm_infer_small_cols_kernel(
     pid = tl.program_id(axis=0)
     grid_size = tl.num_programs(axis=0)
 
-    num_row_tasks = (n_rows + BLOCK_SIZE_M - 1) // BLOCK_SIZE_M
+    num_row_tasks = tl.cdiv(n_rows.to(tl.int64), BLOCK_SIZE_M)
 
     for row_task_id in range(pid, num_row_tasks, grid_size):
-        block_start_row = row_task_id * BLOCK_SIZE_M
+        block_start_row = row_task_id.to(tl.int64) * BLOCK_SIZE_M
 
         current_row_offsets = block_start_row + tl.arange(0, BLOCK_SIZE_M)
         col_offsets = tl.arange(0, BLOCK_SIZE_N)
@@ -90,7 +91,7 @@ def _rmsnorm_infer_small_cols_kernel(
 
 @libentry()
 @triton.heuristics({"BLOCK_SIZE_M": rms_norm_fwd_heuristics})
-@triton.jit
+@triton.jit(do_not_specialize=["n_rows"])
 def _rmsnorm_infer_kernel(
     X_ptr,
     Y_ptr,
@@ -106,10 +107,10 @@ def _rmsnorm_infer_kernel(
     pid = tl.program_id(axis=0)
     grid_size = tl.num_programs(axis=0)
 
-    num_row_tasks = (n_rows + BLOCK_SIZE_M - 1) // BLOCK_SIZE_M
+    num_row_tasks = tl.cdiv(n_rows.to(tl.int64), BLOCK_SIZE_M)
 
     for row_task_id in range(pid, num_row_tasks, grid_size):
-        block_start_row = row_task_id * BLOCK_SIZE_M
+        block_start_row = row_task_id.to(tl.int64) * BLOCK_SIZE_M
 
         current_row_offsets = block_start_row + tl.arange(0, BLOCK_SIZE_M)
         row_mask = current_row_offsets < n_rows
@@ -170,6 +171,8 @@ def rmsnorm_infer_impl(
     n_rows, n_cols = X_2d.shape
 
     y = torch.empty_like(X_2d)
+    if n_rows == 0:
+        return y.reshape(shape)
 
     if n_cols > COL_BLOCKING_THRESHOLD:
         BLOCK_SIZE_N = COL_BLOCKING_THRESHOLD
@@ -225,7 +228,7 @@ def rmsnorm_infer_impl(
 
 @libentry()
 @triton.heuristics({"BLOCK_SIZE_M": rms_norm_fwd_heuristics})
-@triton.jit
+@triton.jit(do_not_specialize=["n_rows"])
 def _rmsnorm_fwd_kernel(
     Y_ptr,
     Y_row_stride,
@@ -245,10 +248,10 @@ def _rmsnorm_fwd_kernel(
     pid = tl.program_id(axis=0)
     grid_size = tl.num_programs(axis=0)
 
-    num_row_tasks = (n_rows + BLOCK_SIZE_M - 1) // BLOCK_SIZE_M
+    num_row_tasks = tl.cdiv(n_rows.to(tl.int64), BLOCK_SIZE_M)
 
     for row_task_id in range(pid, num_row_tasks, grid_size):
-        block_start_row = row_task_id * BLOCK_SIZE_M
+        block_start_row = row_task_id.to(tl.int64) * BLOCK_SIZE_M
         rows_off = block_start_row + tl.arange(0, BLOCK_SIZE_M)
         rows_mask = rows_off < n_rows
 
@@ -296,8 +299,7 @@ def _rmsnorm_fwd_kernel(
 
 
 @libentry()
-@triton.heuristics({"BLOCK_SIZE_M": rms_norm_bwd_heuristics})
-@triton.jit
+@triton.jit(do_not_specialize=["n_rows"])
 def _rmsnorm_bwd_kernel(
     dY_ptr,
     dY_row_stride,
@@ -321,7 +323,7 @@ def _rmsnorm_bwd_kernel(
     pid = tl.program_id(axis=0)
     grid_size = tl.num_programs(axis=0)
 
-    num_row_tasks = (n_rows + BLOCK_SIZE_M - 1) // BLOCK_SIZE_M
+    num_row_tasks = tl.cdiv(n_rows.to(tl.int64), BLOCK_SIZE_M)
 
     dW_acc = tl.zeros((BLOCK_SIZE_N,), dtype=tl.float32)
 
@@ -331,7 +333,7 @@ def _rmsnorm_bwd_kernel(
     W_row_offset = W_row + offset
 
     for row_task_id in range(pid, num_row_tasks, grid_size):
-        block_start_row = row_task_id * BLOCK_SIZE_M
+        block_start_row = row_task_id.to(tl.int64) * BLOCK_SIZE_M
 
         rows_off = block_start_row + tl.arange(0, BLOCK_SIZE_M)
         rows_mask = rows_off < n_rows
@@ -367,12 +369,12 @@ def _rmsnorm_bwd_kernel(
 
         tl.store(dX_ptr + rows_off[:, None] * dX_row_stride + cols_off[None, :], dX_block.to(X_dtype), mask=block_mask)
 
-    dW_ptr_prog = dW_ptr + pid * dW_row_stride + cols_off
+    dW_ptr_prog = dW_ptr + pid.to(tl.int64) * dW_row_stride + cols_off
     tl.store(dW_ptr_prog, dW_acc, mask=cols_mask)
 
 
 @libentry()
-@triton.jit
+@triton.jit(do_not_specialize=["n_rows"])
 def _rmsnorm_bwd_large_cols_kernel(
     dY_ptr,
     dY_row_stride,
@@ -396,10 +398,10 @@ def _rmsnorm_bwd_large_cols_kernel(
     pid = tl.program_id(axis=0)
     grid_size = tl.num_programs(axis=0)
 
-    num_row_tasks = (n_rows + BLOCK_SIZE_M - 1) // BLOCK_SIZE_M
+    num_row_tasks = tl.cdiv(n_rows.to(tl.int64), BLOCK_SIZE_M)
 
     for row_task_id in range(pid, num_row_tasks, grid_size):
-        block_start_row = row_task_id * BLOCK_SIZE_M
+        block_start_row = row_task_id.to(tl.int64) * BLOCK_SIZE_M
         rows_off = block_start_row + tl.arange(0, BLOCK_SIZE_M)
         rows_mask = rows_off < n_rows
 
@@ -467,7 +469,7 @@ def _rmsnorm_bwd_large_cols_kernel(
 
             # Each program owns one partial row. The first iteration starts at
             # zero; subsequent iterations accumulate in a fixed row-task order.
-            partial_ptr = dW_ptr + pid * dW_row_stride + cols_off
+            partial_ptr = dW_ptr + pid.to(tl.int64) * dW_row_stride + cols_off
             dW_existing = tl.load(partial_ptr, mask=cols_mask & (row_task_id != pid), other=0.0)
             tl.store(partial_ptr, dW_existing + dW_chunk_sum, mask=cols_mask)
 
@@ -483,7 +485,7 @@ def _rmsnorm_reduce_dw_kernel(
     BLOCK_SIZE_N: tl.constexpr,
 ):
     cols = tl.program_id(0) * BLOCK_SIZE_N + tl.arange(0, BLOCK_SIZE_N)
-    partials = tl.arange(0, BLOCK_PARTIALS)
+    partials = tl.arange(0, BLOCK_PARTIALS).to(tl.int64)
     values = tl.load(
         partial_ptr + partials[:, None] * n_cols + cols[None, :],
         mask=(partials[:, None] < num_partials) & (cols[None, :] < n_cols),
@@ -506,6 +508,12 @@ def rmsnorm_fwd_impl(
     W = W.contiguous()
     n_rows, n_cols = X_2d.shape
 
+    Y = torch.empty_like(X_2d)
+    rstd_dtype = torch.float32 if casting_mode_int in (0, 1) else X.dtype
+    RSTD = torch.empty(n_rows, dtype=rstd_dtype, device=X.device)
+    if n_rows == 0:
+        return Y.reshape(shape), RSTD
+
     if n_cols > COL_BLOCKING_THRESHOLD:
         BLOCK_SIZE_N = COL_BLOCKING_THRESHOLD
     else:
@@ -514,10 +522,6 @@ def rmsnorm_fwd_impl(
     num_programs = triton.runtime.driver.active.utils.get_device_properties("npu")["num_vectorcore"]
 
     grid = (num_programs,)
-    Y = torch.empty_like(X_2d)
-
-    rstd_dtype = torch.float32 if casting_mode_int in (0, 1) else X.dtype
-    RSTD = torch.empty(n_rows, dtype=rstd_dtype, device=X.device)
 
     _rmsnorm_fwd_kernel[grid](
         Y,
@@ -559,12 +563,14 @@ def rmsnorm_bwd_impl(
     RSTD = RSTD.reshape(-1).contiguous()
     n_rows, n_cols = dY_2d.shape
 
+    dX_2d = torch.empty_like(X_2d)
+    if n_rows == 0:
+        return dX_2d.reshape(shape), torch.zeros_like(W)
+
     num_programs = triton.runtime.driver.active.utils.get_device_properties("npu")["num_vectorcore"]
     X_dtype_triton = torch_to_triton_dtype[X_dtype]
 
     grid = (num_programs,)
-
-    dX_2d = torch.empty_like(X_2d)
 
     if n_cols <= COL_BLOCKING_THRESHOLD:
         _dW = torch.zeros((num_programs, n_cols), dtype=torch.float32, device=W.device)
@@ -586,11 +592,10 @@ def rmsnorm_bwd_impl(
             casting_mode_int,
             X_dtype_triton,
             BLOCK_SIZE_N=align(X_2d, n_cols, VEC_ALIGN_BYTES),
+            BLOCK_SIZE_M=_rmsnorm_bwd_block_size_m(n_rows, n_cols),
         )
         dW = _dW.sum(dim=0).to(W.dtype)
     else:
-        if n_rows == 0:
-            return dX_2d.reshape(*shape), torch.zeros_like(W)
         # Bound scratch to one FP32 partial row per active vector-core program,
         # independent of token count; every active program writes every column.
         num_partials = min(num_programs, ceil_div(n_rows, 2))
@@ -632,11 +637,31 @@ def rmsnorm_bwd_impl(
     return dX, dW
 
 
+def _use_a2_128_vendor_train_fwd(X: torch.Tensor, W: torch.Tensor, eps: float) -> bool:
+    # At 128 columns the measured A2 crossover is 866304 rows for these dtypes and epsilon.
+    return (
+        X.shape[-1] == 128
+        and X.numel() >= 866304 * 128
+        and X.is_contiguous()
+        and X.dtype in (torch.bfloat16, torch.float32)
+        and W.dtype == torch.bfloat16
+        and W.is_contiguous()
+        and eps == 1e-6
+    )
+
+
 def rmsnorm_train_fwd_impl(
     X: torch.Tensor,
     W: torch.Tensor,
     eps: float,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
+    if _use_a2_128_vendor_train_fwd(X, W, eps):
+        import torch_npu
+
+        # Match the training kernel's FP32 weight + offset, including signed zero.
+        weight = (W.float() + 0.0).to(X.dtype)
+        y, rstd = torch_npu.npu_rms_norm(X.view(-1, 128), weight, epsilon=eps)
+        return y.view_as(X), rstd.reshape(-1)
     return rmsnorm_fwd_impl(X, W, eps, offset=0.0, casting_mode_int=1)
 
 
@@ -695,7 +720,9 @@ def rms_norm_bwd_partial(
     )
     if cols <= COL_BLOCKING_THRESHOLD:
         _rmsnorm_bwd_kernel[(num_programs,)](
-            *args, BLOCK_SIZE_N=align(x, cols, VEC_ALIGN_BYTES),
+            *args,
+            BLOCK_SIZE_N=align(x, cols, VEC_ALIGN_BYTES),
+            BLOCK_SIZE_M=_rmsnorm_bwd_block_size_m(rows, cols),
         )
     else:
         _rmsnorm_bwd_large_cols_kernel[(num_programs,)](

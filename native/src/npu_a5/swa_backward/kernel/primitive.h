@@ -97,8 +97,8 @@ __aicore__ inline void split_copy_l1_to_b2_zn_trans(
     AscendC::LoadData2DParamsV2 params;
     params.mStartPosition = 0;
     params.kStartPosition = 0;
-    params.mStep = unit_rows;
-    params.kStep = unit_cols;
+    params.mStep = unit_cols;
+    params.kStep = unit_rows;
     params.srcStride = unit_cols * row_parts;
     params.dstStride = unit_cols;
     params.sid = 0;

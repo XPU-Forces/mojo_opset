@@ -10,7 +10,7 @@ from mojo_opset.functions._dispatch import resolve_implementation
 from tests.performance._workload import training
 
 
-@pytest.mark.api("modules.GroupGemm", ops=["group_gemm"])
+@pytest.mark.api("modules.GroupGemm", ops=["group_gemm", "group_gemm_wgrad"])
 @pytest.mark.parametrize(
     "groups,rows,k,n,trans_weight,distribution",
     [
