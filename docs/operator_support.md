@@ -8,6 +8,7 @@ supported shapes, dtypes and options.
 | --- | --- | --- |
 | `apply_penalties_temperature` | triton | triton |
 | `causal_conv1d` | triton | triton |
+| `causal_conv1d_update` | triton | triton |
 | `causal_conv1d_update_state_infer` | triton | triton |
 | `combine_topk_swa_indices` | triton | triton |
 | `dequant` | triton | triton |
