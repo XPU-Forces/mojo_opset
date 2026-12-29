@@ -26,6 +26,7 @@ from .layernorm_gated import RMSNormGated
 from .multimodal_rope_infer import MultimodalRoPEInfer
 from .multimodal_rope_infer import MultimodalRoPEInplaceInfer
 from .normalization import GroupRMSNormInfer
+from .normalization import KimiRMSNorm
 from .normalization import LayerNormInfer
 from .normalization import RMSNorm
 from .normalization import RMSNormInfer
@@ -70,6 +71,7 @@ __all__ = [
     "GroupRMSNormInfer",
     "Indexer",
     "JoinProbRejectSampling",
+    "KimiRMSNorm",
     "LayerNormGated",
     "LayerNormInfer",
     "LayerNormQuant",

@@ -12,6 +12,43 @@ from tests._checks import check_dual_reference
 
 from .._checks import assert_close
 
+
+@pytest.mark.api("modules.KimiRMSNorm", ops=["kimi_rms_norm"])
+@pytest.mark.accuracy
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+@pytest.mark.parametrize("fp32_weight", [False, True])
+def test_kimi_rms_norm_module(accuracy_backend, dtype, fp32_weight):
+    from tests._compile import compile_fullgraph
+
+    implementation, _, device = accuracy_backend
+    module = modules.KimiRMSNorm(513, device=device, dtype=torch.float32 if fp32_weight else dtype,
+                                     implementation=implementation).requires_grad_(False)
+    module.weight.normal_()
+    assert module.eps == 1e-6
+    assert list(module.state_dict()) == ["weight"]
+    assert "normalized_shape=513" in repr(module)
+    x = torch.randn(2, 3, 1026, dtype=dtype, device=device)[..., ::2].transpose(0, 1)
+
+    def run(x_in, w_in, *, implementation):
+        mod = modules.KimiRMSNorm(513, eps=module.eps, device=x_in.device, dtype=w_in.dtype,
+                                  implementation=implementation)
+        with torch.no_grad():
+            mod.weight.copy_(w_in)
+        return mod(x_in)
+
+    # FP32 golden of the upcast inputs: no input-dtype rounding of the normalized value.
+    def golden(x_in, w_in):
+        return w_in * (x_in * torch.rsqrt(x_in.pow(2).mean(-1, keepdim=True) + module.eps))
+
+    check_dual_reference(run, (x, module.weight.detach()), implementation=implementation, golden_fn=golden,
+                         backward=False)
+    actual = module(x)
+    assert actual.dtype == torch.promote_types(x.dtype, module.weight.dtype) and actual.is_contiguous()
+    torch.testing.assert_close(compile_fullgraph(module)(x), actual, rtol=0, atol=0)
+    with pytest.raises(ValueError):
+        modules.KimiRMSNorm(0)
+
+
 NORM_OPS = {
     "LayerNormInfer": "layer_norm_infer",
     "RMSNormInfer": "rms_norm_infer",
