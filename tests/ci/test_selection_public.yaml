@@ -876,6 +876,49 @@ operators:
             - tests/performance/functions/test_flex_attention_v2.py
           950/performance:
             - tests/performance/functions/test_flex_attention_v2.py
+  fused_engram_gate:
+    rules:
+      - paths:
+          - mojo_opset/functions/fused_engram_gate.py
+          - mojo_opset/kernels/_npu_triton_utils.py
+          - mojo_opset/kernels/torch/fused_engram_gate.py
+        jobs:
+          910b/performance:
+            - tests/performance/functions/test_fused_engram_gate.py
+          910b/triton:
+            - tests/functions/test_fused_engram_gate.py
+          950/performance:
+            - tests/performance/functions/test_fused_engram_gate.py
+          950/triton:
+            - tests/functions/test_fused_engram_gate.py
+      - paths:
+          - mojo_opset/kernels/npu_a2_triton/fused_engram_gate.py
+        jobs:
+          910b/performance:
+            - tests/performance/functions/test_fused_engram_gate.py
+          910b/triton:
+            - tests/functions/test_fused_engram_gate.py
+      - paths:
+          - mojo_opset/kernels/npu_a5_triton/fused_engram_gate.py
+        jobs:
+          950/performance:
+            - tests/performance/functions/test_fused_engram_gate.py
+          950/triton:
+            - tests/functions/test_fused_engram_gate.py
+      - paths:
+          - tests/functions/test_fused_engram_gate.py
+        jobs:
+          910b/triton:
+            - tests/functions/test_fused_engram_gate.py
+          950/triton:
+            - tests/functions/test_fused_engram_gate.py
+      - paths:
+          - tests/performance/functions/test_fused_engram_gate.py
+        jobs:
+          910b/performance:
+            - tests/performance/functions/test_fused_engram_gate.py
+          950/performance:
+            - tests/performance/functions/test_fused_engram_gate.py
   gelu:
     rules:
       - paths:
