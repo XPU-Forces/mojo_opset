@@ -16,6 +16,7 @@ from scripts.compressor.report import calibration
 from scripts.compressor.report import compare
 from scripts.compressor.report import grade
 from scripts.compressor.report import markdown
+from scripts.compressor.report import profiler_flush_bytes
 from scripts.compressor.report import reduce_capture
 
 HEADER = ["Device_id", "Stream ID", "Op Name", "Task Start Time(us)", " Task Duration (us) "]
@@ -38,7 +39,7 @@ def write_csv(path, rows, header=HEADER):
         writer.writerows(rows)
 
 
-def fixture(root):
+def fixture(root, flush_bytes=4096):
     env = dict(target="npu.a5.950pr", device_name="Ascend950PR_test", device_index=0, torch="test")
     cases = []
     for label, shape in SHAPES.items():
@@ -66,7 +67,7 @@ def fixture(root):
             triton="test",
             warmup=2,
             repeats=5,
-            flush_bytes=4096,
+            flush_bytes=flush_bytes,
         )
         (directory / "profile.json").write_text(json.dumps(data))
         write_csv(directory / "raw" / "op_summary_0.csv", trace(shape.references))
@@ -74,6 +75,7 @@ def fixture(root):
             data["wall_us"] = {"candidate": [8] * 7, "eager": [9] * 7}
             (directory / "wall.json").write_text(json.dumps(data))
     suite = dict(exitstatus=0, skipped=[], cases=cases, environment=env, host="test")
+    suite["measurement"] = {"cache": {"profiler": {"flush_bytes": flush_bytes}}}
     (root / "npu-smi.txt").write_text("unit-test stub")
     (root / "suite.json").write_text(json.dumps(suite))
     return suite
@@ -168,6 +170,30 @@ class CompressorProfileTest(unittest.TestCase):
         failed[-1][-1] = 1e8
         write_csv(self.root / "512x128-narrow/raw/op_summary_0.csv", failed)
         self.assertFalse(reduce_capture(self.root)["passed"])
+
+    def test_profile_cache_policy(self):
+        fixture(self.root)
+        cold = reduce_capture(self.root)
+        warm = self.root / "warm"
+        suite = fixture(warm, flush_bytes=0)
+        continuous = reduce_capture(warm)
+        self.assertIn("Profiler flush per call 0 bytes", markdown(continuous))
+        with self.assertRaisesRegex(ValueError, "different cache policy"):
+            compare(cold, continuous)
+        path = warm / "suite.json"
+        for invalid in (None, -4, 5, False, "0"):
+            suite["measurement"]["cache"]["profiler"]["flush_bytes"] = invalid
+            path.write_text(json.dumps(suite))
+            with self.assertRaises(ValueError):
+                profiler_flush_bytes(path)
+        suite["measurement"]["cache"]["profiler"]["flush_bytes"] = 4096
+        path.write_text(json.dumps(suite))
+        with self.assertRaisesRegex(ValueError, "differs from the suite"):
+            reduce_capture(warm)
+        del suite["measurement"]
+        path.write_text(json.dumps(suite))
+        with self.assertRaisesRegex(ValueError, "missing suite profiler"):
+            profiler_flush_bytes(path)
 
     def test_rejects_inconsistent_evidence(self):
         suite = fixture(self.root)

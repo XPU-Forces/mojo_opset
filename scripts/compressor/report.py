@@ -17,6 +17,17 @@ def read(path):
     return json.loads(path.read_text(encoding="utf-8"))
 
 
+def profiler_flush_bytes(path):
+    """Mirror the profiler policy recorded by the benchmark fixture."""
+    try:
+        size = read(path)["measurement"]["cache"]["profiler"]["flush_bytes"]
+    except KeyError as exc:
+        raise ValueError(f"{path}: missing suite profiler cache policy") from exc
+    if type(size) is not int or size < 0 or size % 4:
+        raise ValueError(f"{path}: invalid profiler flush size")
+    return size
+
+
 def calibration(path):
     """Read the suite fixture result, never a hand-entered bandwidth or span."""
     report = read(path)
@@ -67,6 +78,7 @@ def grade(shape, samples, bandwidth):
 
 def reduce_capture(root):
     env, host, bandwidth, spans = calibration(root / "suite.json")
+    flush_bytes = profiler_flush_bytes(root / "suite.json")
     if not (root / "npu-smi.txt").read_text(encoding="utf-8").strip():
         raise ValueError("Missing npu-smi information")
     rows = {}
@@ -74,6 +86,8 @@ def reduce_capture(root):
     for label, shape in SHAPES.items():
         directory = root / label
         info = read(directory / "profile.json")
+        if info["flush_bytes"] != flush_bytes:
+            raise ValueError(f"{label}: profiler cache policy differs from the suite")
         warmup, repeats = info["warmup"], info["repeats"]
         check_counts(warmup, repeats)
         identity = {
@@ -141,12 +155,14 @@ def compare(after, before):
 
 def markdown(result):
     run = result["run"]
+    flush_bytes = next(iter(result["rows"].values()))["flush_bytes"]
     lines = [
         "# compressor_from_projected on Ascend 950",
         "",
         f"{run['device_name']} · {run['provider']} · {run['cores']} vector cores · "
         f"{run['warmup']} warmup + {run['repeats']} measured calls per shape.",
-        f"BF16 copy bandwidth {result['bandwidth_bytes_per_s'] / 1e9:.4f} GB/s (5 + 30).",
+        f"BF16 copy bandwidth {result['bandwidth_bytes_per_s'] / 1e9:.4f} GB/s (5 + 30). "
+        f"Profiler flush per call {flush_bytes} bytes.",
         "K2 and K3 use mean Task Duration in µs. Relative limits use the sum of torch device tasks.",
         "",
         "| Shape | Stage | Bytes | Before µs | Mean µs | Speedup | MBU | Gate | Limit µs | Result |",

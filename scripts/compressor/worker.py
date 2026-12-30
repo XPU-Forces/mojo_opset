@@ -92,7 +92,7 @@ class Workload:
 
 
 def profile(work, warmup, repeats, flush_bytes):
-    flush = torch.empty(flush_bytes // 4, dtype=torch.float32, device="npu")
+    flush = torch.empty(flush_bytes // 4, dtype=torch.float32, device="npu") if flush_bytes else None
     scratch = torch.empty(32, dtype=torch.int32, device="npu")
     events = []
 
@@ -115,7 +115,8 @@ def profile(work, warmup, repeats, flush_bytes):
         for phase, fn in [("candidate", work.candidate)] + [(n, getattr(work, n)) for n in work.shape.references]:
             for i in range(warmup + repeats):
                 # Like the suite, flush outside the measured kernels, never between K2 and K3.
-                flush.fill_(i + 1)
+                if flush is not None:
+                    flush.fill_(i + 1)
                 torch.npu.synchronize()
                 if phase != "candidate":
                     _torch_boundary[(1,)](scratch)
@@ -151,6 +152,7 @@ def main():
     parser.add_argument("warmup", type=int)
     parser.add_argument("repeats", type=int)
     parser.add_argument("provider", choices=("mojo", "upstream"))
+    parser.add_argument("--flush-bytes", type=int, help="profiler policy from the suite JSON")
     args = parser.parse_args()
     check_counts(args.warmup, args.repeats)
 
@@ -164,7 +166,10 @@ def main():
     work = Workload(SHAPES[args.label], cores, args.provider)
     if args.phase == "profile":
         l2 = getattr(props, "L2_cache_size", None)
-        data = profile(work, args.warmup, args.repeats, 4 * int(l2) if l2 else 768 * 1024**2)
+        default = 4 * int(l2) if l2 and l2 > 0 else 768 * 1024**2
+        if args.flush_bytes not in (None, 0, default):
+            raise ValueError("Suite flush size differs from the local device policy")
+        data = profile(work, args.warmup, args.repeats, default if args.flush_bytes is None else args.flush_bytes)
     else:
         data = wall(work, args.warmup, args.repeats)
     data.update(

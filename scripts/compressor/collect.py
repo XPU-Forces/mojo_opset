@@ -12,6 +12,7 @@ from pathlib import Path
 from . import SHAPES
 from . import check_counts
 from .report import calibration
+from .report import profiler_flush_bytes
 
 
 def logged(cmd, path):
@@ -29,6 +30,7 @@ def main():
     args = parser.parse_args()
     check_counts(args.warmup, args.repeats)
     env, host, _, _ = calibration(args.suite)
+    flush_bytes = profiler_flush_bytes(args.suite)
     if host != socket.gethostname():
         raise ValueError("Run on the same host as the bandwidth fixture")
     if not shutil.which("msprof") or not shutil.which("npu-smi"):
@@ -54,6 +56,8 @@ def main():
             *worker,
             "profile",
             *config,
+            "--flush-bytes",
+            str(flush_bytes),
         ]
         (directory / "command.json").write_text(json.dumps(cmd, indent=2), encoding="utf-8")
         logged(cmd, directory / "msprof.log")
