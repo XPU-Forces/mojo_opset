@@ -23,6 +23,7 @@ OPS = {
     "lightning_indexer": "lightning_indexer",
     "store_lowrank": "store_lowrank",
     "store_paged_kv_cache": "kv_cache",
+    "get_compressed_slot_mapping": "get_compressed_slot_mapping",
     "rope_infer": "rope",
     "rope_quant_insert": "rope_quant_insert",
     "vision_rope_2d_infer": "vision_rope",
