@@ -56,6 +56,7 @@ from .paged_attention import paged_prefill_swa_infer
 from .paged_attention import prefill_gqa_infer
 from .position_embedding import rope_infer
 from .position_embedding import vision_rope_2d_infer
+from .prepare_indexer_indices import prepare_indexer_indices
 from .qk_norm_rope import qk_norm_rope
 from .qk_norm_rope import qk_norm_rope_infer
 from .quantization import dequant
@@ -132,6 +133,7 @@ __all__ = [
     "paged_prefill_gqa_infer",
     "paged_prefill_swa_infer",
     "prefill_gqa_infer",
+    "prepare_indexer_indices",
     "qk_norm_rope",
     "qk_norm_rope_infer",
     "quant_batch_gemm_reduce_sum",
