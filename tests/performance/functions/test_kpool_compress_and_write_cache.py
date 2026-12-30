@@ -2,9 +2,9 @@
 
 import pytest
 
+from tests.functions.test_kpool_compress_and_write_cache import MODEL_PREFILL_CASES
+from tests.functions.test_kpool_compress_and_write_cache import make_model_prefill_inputs
 from tests.functions.test_kpool_compress_and_write_cache import run_case
-from tests.functions.test_kpool_compress_model_prefill import MODEL_PREFILL_CASES
-from tests.functions.test_kpool_compress_model_prefill import make_model_prefill_inputs
 
 
 @pytest.mark.api("functions.kpool_compress_and_write_cache")
