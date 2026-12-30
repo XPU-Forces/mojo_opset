@@ -98,13 +98,18 @@ def _store_compressed_tile(
         scale_word_offset = first_page * (PAGE_STRIDE // 4) + PAGE * DIM // 4 + first_slot
         tl.store(cache_scale + scale_word_offset + tl.arange(0, ROW_TILE), scale_values)
     else:
+        # Keep one FP32 word at each 32-byte UB boundary for individual stores.
+        idx = tl.arange(0, ROW_TILE * 8)
+        repeated = tl.gather(scale, idx >> 3, axis=0)
+        staged = tl.where((idx & 7) == 0, repeated, 0.0)
+        scale_buf = bl.to_buffer(staged, al.ascend_address_space.UB)
         for j in tl.static_range(ROW_TILE):
             if j < valid_rows:
                 row_slice = al.extract_slice(selected, (j,), (1,), (1,))
                 row = tl.sum(row_slice, axis=0)
                 payload = al.extract_slice(encoded, (j, 0), (1, DIM), (1, 1)).reshape((DIM,))
-                scale_slice = al.extract_slice(scale, (j,), (1,), (1,))
-                row_scale = tl.sum(scale_slice, axis=0)
+                scale_slot = bl.subview(scale_buf, (j * 8,), (1,), (1,))
+                scale_word = bl.to_tensor(scale_slot, writable=False)
                 if WRITE:
                     location = tl.load(locations + row)
                     if SMALL_ADDRESS:
@@ -114,12 +119,12 @@ def _store_compressed_tile(
                     page = location // PAGE
                     page_row = location - page * PAGE
                     tl.store(cache_k + page * PAGE_STRIDE + page_row * DIM + lane, payload)
-                    tl.store(cache_scale + page * (PAGE_STRIDE // 4) + PAGE * DIM // 4 + page_row, row_scale)
+                    tl.store(cache_scale + page * (PAGE_STRIDE // 4) + PAGE * DIM // 4 + page_row + tl.arange(0, 1), scale_word)
                 if RETURN:
                     # The input-width gate also covers the narrower output rows.
                     result_row = row.to(tl.int64) if WIDE_INPUT else row
                     tl.store(result_k + result_row * DIM + lane, payload)
-                    tl.store(result_scale + row, row_scale)
+                    tl.store(result_scale + row + tl.arange(0, 1), scale_word)
 
 
 @triton.jit(do_not_specialize=["n_rows"])
