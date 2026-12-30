@@ -10,6 +10,7 @@ supported shapes, dtypes and options.
 | `causal_conv1d` | triton | triton |
 | `causal_conv1d_update_state_infer` | triton | triton |
 | `combine_topk_swa_indices` | triton | triton |
+| [`compressor_from_projected`](compressor_from_projected_a5.md) | — | triton |
 | `dequant` | triton | triton |
 | `dequant_swiglu_quant` | torch_npu | torch_npu |
 | `diffusion_attention` | triton | triton |

@@ -5,6 +5,7 @@ from mojo_opset.utils._exports import extend_bindings as _extend_bindings
 OPS = {
     "vision_pos_embed_interp": "vision_pos_embed_interp",
     "vision_pos_embed_interp_batch": "vision_pos_embed_interp",
+    "compressor_from_projected": "compressor",
     "swa_infer": "swa",
     "moe_dynamic_quant": "quant",
     "moe_finalize_routing": "moe_finalize_routing",
