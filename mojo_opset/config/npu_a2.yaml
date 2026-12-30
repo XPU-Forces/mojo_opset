@@ -1,6 +1,7 @@
 npu.a2:
   apply_penalties_temperature: triton
   causal_conv1d: triton
+  causal_conv1d_fwd: triton
   causal_conv1d_update_state_infer: triton
   combine_topk_swa_indices: triton
   dequant: triton
