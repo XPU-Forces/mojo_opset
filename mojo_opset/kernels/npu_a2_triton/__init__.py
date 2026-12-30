@@ -3,6 +3,8 @@
 from mojo_opset.utils._exports import extend_bindings as _extend_bindings
 
 OPS = {
+    "vision_pos_embed_interp": "vision_pos_embed_interp",
+    "vision_pos_embed_interp_batch": "vision_pos_embed_interp",
     "swa_infer": "swa",
     "moe_dynamic_quant": "quant",
     "moe_finalize_routing": "moe_finalize_routing",
@@ -24,6 +26,8 @@ OPS = {
     "rope_infer": "rope",
     "rope_quant_insert": "rope_quant_insert",
     "vision_rope_2d_infer": "vision_rope",
+    "qk_norm_rope": "qk_norm_rope",
+    "qk_norm_rope_infer": "qk_norm_rope",
     "paged_decode_gqa_infer": "flash_attention",
     "paged_prefill_gqa_infer": "flash_attention",
     "paged_prefill_swa_infer": "swa",
@@ -44,6 +48,7 @@ OPS = {
     "dynamic_quant": "quant",
     "causal_conv1d_update_state_infer": "convolution",
     "combine_topk_swa_indices": "combine_topk_swa_indices",
+    "layer_norm_gated": "layernorm_gated",
     "layer_norm_infer": "layernorm",
     "rms_norm_infer": "rmsnorm",
     "rms_norm_indexed_scale_shift": "rms_norm_indexed_scale_shift",

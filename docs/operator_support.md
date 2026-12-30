@@ -33,6 +33,7 @@ supported shapes, dtypes and options.
 | `indexer` | triton components | triton components |
 | `indexer_k_norm_rope_store` | — | triton |
 | `join_prob_reject_sampling` | triton | triton |
+| `layer_norm_gated` | triton | triton |
 | `layer_norm_infer` | triton | triton |
 | `layer_norm_quant` | torch_npu | torch_npu |
 | `lightning_indexer` | triton | triton |
@@ -49,6 +50,8 @@ supported shapes, dtypes and options.
 | `paged_prefill_gqa_infer` | triton, torch_npu | triton, torch_npu |
 | `paged_prefill_swa_infer` | triton, torch_npu | triton, torch_npu |
 | `prefill_gqa_infer` | torch_npu | torch_npu |
+| `qk_norm_rope` | triton, torch_npu | triton, torch_npu |
+| `qk_norm_rope_infer` | triton, torch_npu | triton, torch_npu |
 | `quant_batch_gemm_reduce_sum` | — | — |
 | `quant_gemm` | triton, torch_npu | triton, torch_npu |
 | `reject_sampling` | triton | triton |
@@ -79,5 +82,7 @@ supported shapes, dtypes and options.
 | `top_p_filter` | triton | triton |
 | `top_p_sampling` | triton | triton |
 | `varlen_fa_infer` | native | — |
+| `vision_pos_embed_interp` | triton | triton |
+| `vision_pos_embed_interp_batch` | triton | triton |
 | `vision_rope_2d_infer` | triton, torch_npu | triton, torch_npu |
 | `vision_rope_cos_sin_2d` | triton | triton |

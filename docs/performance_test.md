@@ -3,6 +3,8 @@
 ```sh
 pytest tests/performance
 pytest tests/performance -k rms_norm --mojo-implementation triton
+pytest tests/performance --perf-timers event --perf-regime peak --perf-output peak.json
+pytest tests/performance --perf-timers event --perf-regime sustained --no-perf-flush-l2 --perf-output hot.json
 pytest tests/performance --perf-timers e2e --perf-output after.json
 ```
 
@@ -31,7 +33,11 @@ the timed region; legacy hardware-specific MFU estimates are not reported.
 | `--perf-timers` | `profiler,e2e` | Comma-separated `profiler`, `e2e`, or `event` |
 | `--perf-warmup` | `10` | Warmup calls, at least 1 |
 | `--perf-repeats` | `20` | Samples per timer, at least 3 |
-| `--perf-instances` | `2` | Independent input/state instances for Event and E2E, at least 2; Profiler always uses one |
+| `--perf-instances` | `2` | Independent input/state instances for E2E rotation (at least 2 for E2E; Profiler and Event use 1) |
+| `--perf-regime` | `peak` | Adaptive Event timing regime: `peak` (unthrottled clock) or `sustained` (continuous TDP steady-state) |
+| `--perf-flush-l2` / `--no-perf-flush-l2` | `True` | Flush L2 before each measured sample for Event and Profiler timers |
+| `--perf-warmup-ms` | `1000.0` | Warmup duration (ms) for Event `sustained` regime |
+| `--perf-rep-ms` | `5000.0` | Measurement duration (ms) for Event `sustained` regime |
 | `--perf-output` | `tests/performance/results/current.json` | JSON output, overwritten each run |
 
 `MOJO_ACCURACY_IMPLEMENTATION` is no longer used. Select implementations through
@@ -43,18 +49,46 @@ config (including `MOJO_OPS_CONFIG_PATH`) or `--mojo-implementation`.
   end for one call, including gaps. Reports include individual kernel details;
   NPU backward kernels launched by autograd worker threads are included.
 - **E2E:** host wall time for one call followed by device synchronization.
-- **Event:** optional current-stream event time for one call, not all-stream time.
+- **Event (`adaptive_event_v2`):** pure-PyTorch adaptive current-stream Event
+  timing powered by `mojo_opset.utils.benchmark`, with built-in calibrated
+  hardware profiles (`npu.a5.950pr`, `npu.a2.910b2`, and a conservative
+  `default` fallback for other PyTorch accelerators). Supports orthogonal
+  `--perf-regime {peak,sustained}` and `--perf-flush-l2 / --no-perf-flush-l2`
+  controls, automatic microsecond hot-L2 batching and factory-backed Cold-L2
+  rotated-instance batching, DVFS-aware burst/paced scheduling, and low-outlier
+  filtering.
 - **Memory:** allocator peak/incremental memory, measured separately after timing.
   Allocations outside PyTorch's allocator may not be visible.
 
 Each input instance is initialized before measurement, and warmup is excluded.
-Profiler warms and measures the same workload instance. Before each sample it
-fills a separate 4×L2 buffer (768 MiB if the device reports no positive L2 size),
-synchronizes the device and, for multi-rank workloads, completes a host barrier.
-Event and E2E rotate through the configured instances without flushing L2.
-When timers run together, Profiler uses the first instance. Reports record
-the instance count and flush size per timer in `measurement.cache`.
+Profiler warms and measures one workload instance; when `--perf-flush-l2` is
+enabled (default), it fills a separate 4×L2 buffer (768 MiB if the device
+reports no positive L2 size), synchronizes the device and, for multi-rank
+workloads, completes a host barrier.
+Event warms and measures one workload instance by default; when `--perf-flush-l2`
+is enabled, it clears `>= 2×L2` via an `int32` `zero_()` buffer sized from device
+properties and the hardware timing profile, and for sub-25 µs workloads constructed
+via `factory` it automatically rotates `K` disjoint instances per Event pair behind
+a backlogged L2 flush to amortize fixed Event overhead without polluting Cold-L2
+semantics.
+E2E rotates through the configured instances without flushing L2.
+Reports record the instance count, flush size, and Event regime/profile in
+`measurement`.
 Stateful workloads must reset or otherwise bound state across repeated calls.
+
+## Standalone Python benchmarking API
+
+For standalone tuning scripts outside pytest, use `mojo_opset.utils.benchmark`
+directly:
+
+```python
+from mojo_opset.utils.benchmark import BenchmarkOptions, measure, measure_comparison
+
+timing = measure(fn, BenchmarkOptions(regime="peak", flush_l2=True))
+# Enable Cold-L2 rotated-instance batching for sub-25 us ops by passing fn=None with factory:
+tiny = measure(None, BenchmarkOptions(regime="peak", flush_l2=True), factory=make_fn)
+comp = measure_comparison({"baseline": fn_a, "candidate": fn_b}, BenchmarkOptions(regime="sustained"))
+```
 
 ## Comparing revisions
 

@@ -34,6 +34,7 @@ def validate(report):
     expected = {f"profiler_{reduction}_us" if name == "profiler" else f"{name}_us" for name in timers}
     if not isinstance(repeats, int) or repeats < 3:
         raise ValueError("Reports require at least 3 samples per metric")
+    adaptive_event = report["measurement"].get("event_timer") == "adaptive_event_v2"
     rows = {}
     for row in report.get("cases", []):
         name = row.get("id")
@@ -57,7 +58,8 @@ def validate(report):
             raise ValueError("Memory report requires a measurement contract")
         for metric in expected:
             samples = row.get("metrics", {}).get(metric, {}).get("samples", [])
-            if len(samples) != repeats or any(
+            valid_count = len(samples) >= 3 if (metric == "event_us" and adaptive_event) else len(samples) == repeats
+            if not valid_count or any(
                 isinstance(x, bool) or not isinstance(x, (int, float)) or not math.isfinite(x) or x <= 0
                 for x in samples
             ):

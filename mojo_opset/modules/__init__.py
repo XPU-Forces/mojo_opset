@@ -21,6 +21,8 @@ from .gemm import QuantGemm
 from .indexer import Indexer
 from .indexer import LightningIndexer
 from .kv_cache import StorePagedKVCache
+from .layernorm_gated import LayerNormGated
+from .layernorm_gated import RMSNormGated
 from .multimodal_rope_infer import MultimodalRoPEInfer
 from .multimodal_rope_infer import MultimodalRoPEInplaceInfer
 from .normalization import GroupRMSNormInfer
@@ -37,6 +39,7 @@ from .paged_attention import PagedDecodeSWAInfer
 from .paged_attention import PagedPrefillGQAInfer
 from .paged_attention import PagedPrefillSWAInfer
 from .paged_attention import PrefillGQAInfer
+from .qk_norm_rope import QkNormRope
 from .quantization import Dequant
 from .quantization import DynamicQuant
 from .quantization import StaticQuant
@@ -54,6 +57,7 @@ from .sampling import TopPFilter
 from .sampling import TopPSampling
 from .sdpa import Sdpa
 from .store_lowrank import StoreLowrank
+from .vision_pos_embed_interp import VisionPosEmbedInterp
 
 __all__ = [
     "ApplyPenaltiesTemperature",
@@ -66,6 +70,7 @@ __all__ = [
     "GroupRMSNormInfer",
     "Indexer",
     "JoinProbRejectSampling",
+    "LayerNormGated",
     "LayerNormInfer",
     "LayerNormQuant",
     "LightningIndexer",
@@ -80,9 +85,11 @@ __all__ = [
     "PagedPrefillGQAInfer",
     "PagedPrefillSWAInfer",
     "PrefillGQAInfer",
+    "QkNormRope",
     "QuantBatchGemmReduceSum",
     "QuantGemm",
     "RMSNorm",
+    "RMSNormGated",
     "RMSNormInfer",
     "RMSNormQuant",
     "RejectSampling",
@@ -106,6 +113,7 @@ __all__ = [
     "TopPFilter",
     "TopPSampling",
     "VarlenFAInfer",
+    "VisionPosEmbedInterp",
     "VisionRoPE2DInfer",
     "VisionRoPECosSin2D",
 ]

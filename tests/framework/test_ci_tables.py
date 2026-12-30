@@ -10,6 +10,7 @@ from pathlib import Path, PurePosixPath
 import pytest
 import yaml
 
+_YAML_LOADER = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
 ROOT = Path(__file__).resolve().parents[2]
 HARDWARE = ("910b", "950")
 IMPLEMENTATIONS = ("triton", "torch_npu", "native", "unic")
@@ -145,7 +146,7 @@ def _validate_table_text(text: str, *, scope: str, tracked: set[str], blocked: s
             continue
         if any(ch in stripped for ch in "[]{}") and not stripped.endswith((": []", ": {}")):
             raise ValueError(f"{scope} line {lineno}: use block '-' style instead of inline brackets: {line}")
-    data = yaml.safe_load(text)
+    data = yaml.load(text, Loader=_YAML_LOADER)
     if not isinstance(data, dict) or set(data) != {"common", "operators"}:
         raise ValueError(f"{scope}: table must define only 'common' and 'operators'")
     common, operators = data["common"], data["operators"]
@@ -200,9 +201,11 @@ def test_ci_tables_cover_all_npu_operator_bindings():
     from mojo_opset.kernels.torch import OPS as torch_ops
     from mojo_opset.utils._exports import additions
 
-    public = yaml.safe_load((ROOT / "tests/ci/test_selection_public.yaml").read_text(encoding="utf-8"))
+    public = yaml.load((ROOT / "tests/ci/test_selection_public.yaml").read_text(encoding="utf-8"), Loader=_YAML_LOADER)
     private_path = ROOT / "tests/ci/test_selection_private.yaml"
-    private = yaml.safe_load(private_path.read_text(encoding="utf-8")) if private_path.is_file() else None
+    private = (
+        yaml.load(private_path.read_text(encoding="utf-8"), Loader=_YAML_LOADER) if private_path.is_file() else None
+    )
     public_ops = set(public["operators"])
     private_ops = set(private["operators"]) if private is not None else set()
 

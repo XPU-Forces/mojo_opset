@@ -4,6 +4,7 @@ import ast
 import zipfile
 
 from concurrent.futures import ThreadPoolExecutor
+from functools import lru_cache
 from importlib import import_module
 from pathlib import Path
 from threading import Barrier
@@ -216,6 +217,7 @@ def test_group_gemm_override_pairs_group_gemm_wgrad(saved_config, tmp_path):
     assert resolve_implementation("group_gemm_wgrad", Target("npu", "a5")) == "native"
 
 
+@lru_cache(maxsize=None)
 def _wrapper_names(package, module):
     path = Path(import_module(package).__file__).parent.joinpath(*module.split(".")).with_suffix(".py")
     tree = ast.parse(path.read_text(encoding="utf-8"))

@@ -25,6 +25,7 @@ npu.a5:
   indexed_gate_infer: triton
   indexer_k_norm_rope_store: triton
   join_prob_reject_sampling: triton
+  layer_norm_gated: triton
   layer_norm_infer: triton
   layer_norm_quant: torch_npu
   lightning_indexer: triton
@@ -41,6 +42,9 @@ npu.a5:
   paged_prefill_gqa_infer: triton
   paged_prefill_swa_infer: triton
   prefill_gqa_infer: torch_npu
+  # Same persist+extract kernel as A2 (no Cube).
+  qk_norm_rope: triton
+  qk_norm_rope_infer: triton
   # Retained selection: original NPU tests skipped this path; the wrapper raises NotImplementedError.
   quant_batch_gemm_reduce_sum: torch_npu
   quant_gemm: triton
@@ -71,5 +75,7 @@ npu.a5:
   topk_infer: native
   top_p_filter: triton
   top_p_sampling: triton
+  vision_pos_embed_interp: triton
+  vision_pos_embed_interp_batch: triton
   vision_rope_2d_infer: triton
   vision_rope_cos_sin_2d: triton

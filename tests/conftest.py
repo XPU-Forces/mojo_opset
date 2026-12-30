@@ -1,3 +1,4 @@
+import argparse
 import os
 import pwd
 
@@ -75,10 +76,34 @@ def pytest_addoption(parser):
         "--perf-output", default="tests/performance/results/current.json", help="Machine-readable performance report."
     )
     perf.addoption("--perf-timers", default="profiler,e2e", help="Comma-separated profiler,event,e2e.")
-    perf.addoption("--perf-instances", type=int, default=2, help="Independent input instances for Event and E2E rotation.")
+    perf.addoption("--perf-instances", type=int, default=2, help="Independent input instances for E2E rotation.")
     perf.addoption("--perf-warmup", type=int, default=10)
     perf.addoption("--perf-repeats", type=int, default=20)
     perf.addoption("--perf-device", type=int, default=0)
+    perf.addoption(
+        "--perf-regime",
+        choices=("peak", "sustained"),
+        default="peak",
+        help="Adaptive Event timing regime: 'peak' (unthrottled clock) or 'sustained' (continuous TDP).",
+    )
+    perf.addoption(
+        "--perf-flush-l2",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Flush L2 cache before each measured sample for Event and Profiler timers (default: enabled).",
+    )
+    perf.addoption(
+        "--perf-warmup-ms",
+        type=float,
+        default=1_000.0,
+        help="Warmup duration in ms for Event 'sustained' regime.",
+    )
+    perf.addoption(
+        "--perf-rep-ms",
+        type=float,
+        default=5_000.0,
+        help="Measurement duration in ms for Event 'sustained' regime.",
+    )
 
 
 def pytest_ignore_collect(collection_path, config):
@@ -110,6 +135,20 @@ def pytest_collection_modifyitems(config, items):
         config.hook.pytest_deselected(items=deselected)
         excluded = set(deselected)
         items[:] = [item for item in items if item not in excluded]
+
+
+@pytest.fixture(scope="session", autouse=True)
+def _distributed_session_teardown():
+    yield
+    if int(os.getenv("WORLD_SIZE", "1")) > 1:
+        import torch.distributed as dist
+
+        try:
+            if hasattr(torch, "npu") and getattr(torch.npu, "is_initialized", lambda: False)():
+                torch.npu.synchronize()
+        finally:
+            if dist.is_initialized():
+                dist.destroy_process_group()
 
 
 @pytest.fixture(scope="session")
@@ -168,7 +207,8 @@ def ep_group(accuracy_backend):
     torch.npu.set_device(int(os.environ["LOCAL_RANK"]))
     dist.init_process_group("gloo")
     yield dist.group.WORLD
-    dist.destroy_process_group()
+    if dist.is_initialized():
+        dist.destroy_process_group()
 
 
 @pytest.fixture(scope="session")

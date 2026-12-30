@@ -35,6 +35,7 @@ from .hc_collapse import hc_collapse
 from .indexed_gate import indexed_gate_infer
 from .indexer import indexer
 from .indexer import lightning_indexer
+from .layernorm_gated import layer_norm_gated
 from .indexer_k_norm_rope_store import indexer_k_norm_rope_store
 from .kv_cache import store_paged_kv_cache
 from .mhc_post import mhc_post
@@ -56,6 +57,8 @@ from .paged_attention import paged_prefill_swa_infer
 from .paged_attention import prefill_gqa_infer
 from .position_embedding import rope_infer
 from .position_embedding import vision_rope_2d_infer
+from .qk_norm_rope import qk_norm_rope
+from .qk_norm_rope import qk_norm_rope_infer
 from .quantization import dequant
 from .quantization import dynamic_quant
 from .quantization import static_quant
@@ -79,6 +82,9 @@ from .situ_and_mul import situ_and_mul
 from .store_lowrank import store_lowrank
 from .swiglu import swiglu
 from .topk import topk_infer
+from .vision_pos_embed_interp import triton_pos_embed_interpolate  # noqa: F401 - vLLM compatibility
+from .vision_pos_embed_interp import vision_pos_embed_interp
+from .vision_pos_embed_interp import vision_pos_embed_interp_batch
 
 __all__ = [
     "gemm",
@@ -111,6 +117,7 @@ __all__ = [
     "indexer",
     "indexer_k_norm_rope_store",
     "join_prob_reject_sampling",
+    "layer_norm_gated",
     "layer_norm_infer",
     "layer_norm_quant",
     "lightning_indexer",
@@ -127,6 +134,8 @@ __all__ = [
     "paged_prefill_gqa_infer",
     "paged_prefill_swa_infer",
     "prefill_gqa_infer",
+    "qk_norm_rope",
+    "qk_norm_rope_infer",
     "quant_batch_gemm_reduce_sum",
     "quant_gemm",
     "reject_sampling",
@@ -157,6 +166,8 @@ __all__ = [
     "top_p_filter",
     "top_p_sampling",
     "varlen_fa_infer",
+    "vision_pos_embed_interp",
+    "vision_pos_embed_interp_batch",
     "vision_rope_2d_infer",
     "vision_rope_cos_sin_2d",
 ]
