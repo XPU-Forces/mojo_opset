@@ -1,3 +1,9 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# Adapted for Ascend NPU by the mojo_opset contributors.
+# Portions derived from vllm-ascend (Apache-2.0):
+# https://github.com/vllm-project/vllm-ascend/blob/fc871e304c2440be79a880d5f83cd0fd8f47e6f6/vllm_ascend/ops/triton/compressor/compressor_triton.py
+# (vllm-ascend 0.28.0rc1 snapshot; see vllm-ascend LICENSE).
 """Token-aligned pooling of projected C2 activations and ring-state upkeep."""
 
 from typing import Optional
